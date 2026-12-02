@@ -652,6 +652,11 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
     elevation_model: Any | None = None
     catastro_source: Any | None = None
 
+    def end_headers(self) -> None:
+        if not urlparse(self.path).path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _json_response(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)

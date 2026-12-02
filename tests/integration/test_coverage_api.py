@@ -13,6 +13,7 @@ from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from geozigzag.geometry import xy_to_ll
 from geozigzag.robot_coverage import coverage_request
 from geozigzag.web_server import REPO_ROOT, SemanticRequestHandler
 
@@ -78,6 +79,28 @@ class CoverageAPI(unittest.TestCase):
                 "mission.waypoints",
             ]:
                 self.assertTrue((out / name).is_file())
+
+    def test_zero_headland_rectangle_generates_aligned_rows_through_api(self):
+        payload = {
+            "vertices": [
+                xy_to_ll(x, y, 42, -5)
+                for x, y in [(0, 0), (14.3, 0), (14.3, 4.2), (0, 4.2)]
+            ],
+            "row_spacing_m": 0.75,
+            "point_spacing_m": 5,
+            "row_direction_deg": 90,
+            "robot": {
+                "kind": "differential",
+                "clearance_m": 0.4,
+                "headland_m": 0,
+            },
+        }
+        status, body = self.request("POST", "/api/coverage", json.dumps(payload))
+
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["rows"], 5)
+        self.assertAlmostEqual(result["metrics"]["average_row_length_m"], 13.5, places=2)
 
     def test_invalid_requests_and_unknown_route(self):
         for body, content_type in [

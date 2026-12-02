@@ -214,6 +214,31 @@ class RobotCoverageTests(unittest.TestCase):
                 robot=RobotProfile(kind="differential", headland_m=2),
             )
 
+    def test_zero_headland_rectangle_allows_boundary_pivots_along_long_side(self):
+        wide_rectangle = field_xy(
+            [(0, 0), (14.3, 0), (14.3, 4.2), (0, 4.2)]
+        )
+        profile = RobotProfile(
+            kind="differential", clearance_m=0.4, headland_m=0
+        )
+        result = generate_robot_coverage(
+            wide_rectangle, 0.75, 5, 90, robot=profile
+        )
+
+        self.assertEqual(result["rows"], 5)
+        self.assertAlmostEqual(result["metrics"]["average_row_length_m"], 13.5, places=2)
+        origin = result["origin_wgs84"]
+        allowed = Polygon(
+            [ll_to_xy(*point, *origin) for point in wide_rectangle]
+        ).buffer(-profile.clearance_m)
+        route = LineString(
+            [
+                ll_to_xy(w["latitude"], w["longitude"], *origin)
+                for w in result["waypoints"]
+            ]
+        )
+        self.assertTrue(allowed.buffer(1e-6).covers(route))
+
     def test_all_start_corners_and_arbitrary_bearing(self):
         for corner in ["nw", "ne", "sw", "se"]:
             result = self.plan(start_corner=corner)

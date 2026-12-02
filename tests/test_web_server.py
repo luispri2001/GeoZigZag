@@ -1,8 +1,12 @@
 import inspect
 import json
 import tempfile
+import threading
 import unittest
+from functools import partial
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.request import urlopen
 
 
 from geozigzag import web_server as osm
@@ -214,6 +218,24 @@ class OsmSemanticPreloadTests(unittest.TestCase):
         self.assertIn('"/api/catastro/buildings"', handler)
         self.assertIn("catastro_max_area_m2", handler)
         self.assertIn("geozigzag-catastro-buildings-response-v1", handler)
+
+    def test_static_app_files_are_not_cached(self) -> None:
+        handler = partial(
+            osm.SemanticRequestHandler,
+            directory=str(osm.REPO_ROOT),
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for path in ("/web/index.html", "/web/static/studio.js"):
+                with urlopen(f"http://127.0.0.1:{server.server_port}{path}") as response:
+                    response.read()
+                    self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
 
 if __name__ == "__main__":

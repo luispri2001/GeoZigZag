@@ -266,9 +266,13 @@ function markRoutePending(reason = "Pending changes.") {
   generationToken += 1;
   setGenerateBusy(false);
   setLoadingVisible(false);
+  resultLayer.clearLayers();
+  currentWaypoints = [];
   currentPlan = null;
   routeDirty = true;
   setDownloadsEnabled(false);
+  if (appMode === "coverage") updateLiveStats();
+  else updateStats(0, 0, "Mode", "—");
   setRunState("pending", "Pending changes", "Generate a route to apply these changes.");
   setStatus(reason, "pending");
   setTimingState("", "Processing time: —");
@@ -296,11 +300,15 @@ function finishGenerationState(statusClass) {
 function failGenerationState(message) {
   routeDirty = true;
   setDownloadsEnabled(false);
+  resultLayer.clearLayers();
+  currentWaypoints = [];
+  currentPlan = null;
+  if (appMode === "coverage") updateLiveStats();
+  else updateStats(0, 0, "Mode", "—");
   const elapsed = generationStartedAtMs ? performance.now() - generationStartedAtMs : lastProcessingMs;
   const suffix = elapsed ? ` · after ${formatProcessingTime(elapsed)}` : "";
   setRunState("err", "Route could not be generated", `Check route details.${suffix}`);
   setStatus(`Route could not be generated. ${message}`, "err");
-  currentPlan = null;
   setRouteDetails([message], "Error details");
   $("routeDetails").open = true;
   if (elapsed) setTimingState("err", `Time to error: ${formatProcessingTime(elapsed)}`);
@@ -3126,7 +3134,15 @@ function bindEvents() {
     btn.addEventListener("click", () => setFurrowBearing(btn.dataset.furrowBearing, true, "Furrow rotation changed."));
   });
   $("furrowAlignRectBtn").addEventListener("click", () => {
-    try { setFurrowBearing(rectMetricsFromCorners().bearing, true, "Furrows aligned to rectangle."); } catch (_) {}
+    try {
+      const poly = currentCoveragePolygon();
+      if (!poly) return;
+      setFurrowBearing(
+        longestEdgeBearing(poly, polygonOrigin(poly)),
+        true,
+        "Furrows aligned to the rectangle's long side."
+      );
+    } catch (_) {}
   });
   $("routeStrategy").addEventListener("change", () => { updateVisibleMissionSettings(); if (appMode === "mission") markRoutePending("Route strategy changed."); });
   $("routeSpacing").addEventListener("change", () => { if (appMode === "mission") markRoutePending("Waypoint spacing changed."); });

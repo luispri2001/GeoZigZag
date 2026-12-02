@@ -9,6 +9,7 @@ from .headland import dubins_words, pivot_connection, sample_dubins
 from .robot import RobotProfile
 
 MAX_WAYPOINTS = 100_000
+COVERAGE_TOLERANCE_M = 1e-6
 
 
 def generate_robot_coverage(
@@ -142,6 +143,10 @@ def generate_robot_coverage(
     if estimated > MAX_WAYPOINTS:
         raise ValueError("Route exceeds 100,000 waypoints. Increase waypoint spacing.")
     headland = allowed.difference(work.buffer(-0.001))
+    # Row endpoints can land a few floating-point units outside the inset
+    # boundary after polygon clipping. Allow a micrometre for that numerical
+    # noise while keeping checked pivot connectors within the headland.
+    checked_headland = headland.buffer(COVERAGE_TOLERANCE_M)
     poses, maneuvers = [], []
     route_length, row_length = 0.0, 0.0
 
@@ -203,7 +208,9 @@ def generate_robot_coverage(
                 word = "pivot"
                 connection = pivot_connection(previous, start, spacing)
                 distance = math.dist(previous[:2], start[:2])
-                if not headland.covers(LineString([p[:2] for p in connection])):
+                if not checked_headland.covers(
+                    LineString([p[:2] for p in connection])
+                ):
                     connection = None
             if connection is None:
                 raise ValueError(

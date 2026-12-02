@@ -20,6 +20,27 @@ class WebContractTests(unittest.TestCase):
         self.assertNotIn("route-stale", self.source)
         self.assertNotIn("downloadsRow", self.source)
 
+    def test_pending_changes_clear_stale_route_and_reset_coverage_stats(self) -> None:
+        pending = self.source.split("function markRoutePending", 1)[1].split(
+            "function finishGenerationState", 1
+        )[0]
+        self.assertIn("resultLayer.clearLayers()", pending)
+        self.assertIn("currentWaypoints = []", pending)
+        self.assertIn("updateLiveStats()", pending)
+
+    def test_failed_generation_cannot_leave_the_previous_route_visible(self) -> None:
+        failure = self.source.split("function failGenerationState", 1)[1].split(
+            "function llToXY", 1
+        )[0]
+        self.assertIn("resultLayer.clearLayers()", failure)
+        self.assertIn("currentWaypoints = []", failure)
+
+    def test_rectangle_alignment_uses_its_long_side(self) -> None:
+        alignment = self.source.split('$("furrowAlignRectBtn").addEventListener', 1)[1].split(
+            '$("routeStrategy").addEventListener', 1
+        )[0]
+        self.assertIn("longestEdgeBearing(poly, polygonOrigin(poly))", alignment)
+
     def test_status_and_snap_feedback_are_visible(self) -> None:
         for text in ("Generated with warnings", "Route could not be generated", "worstSnap.toFixed(1)"):
             self.assertIn(text, self.source)
