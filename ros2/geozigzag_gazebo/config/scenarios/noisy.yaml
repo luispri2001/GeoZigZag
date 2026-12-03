@@ -1,0 +1,9 @@
+# Simulation noise standard deviations, configurable for each run.
+name: noisy
+noise:
+  gnss_position_stddev_m: 0.08
+  gnss_velocity_stddev_mps: 0.02
+  imu_angular_velocity_stddev_rad_s: 0.005
+  imu_linear_acceleration_stddev_mps2: 0.03
+  rgb_stddev: 0.0
+  depth_stddev_m: 0.01
