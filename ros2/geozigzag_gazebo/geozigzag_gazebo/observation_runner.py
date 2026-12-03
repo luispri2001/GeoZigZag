@@ -22,13 +22,16 @@ from .observations import (
     ObservationController,
     OdometryPose,
     Observe,
+    is_newer_stamp,
     load_observation_profile,
     observation_event,
+    timestamp_is_fresh,
 )
 from .scenario import load_scenario_config
 
 
-_ODOMETRY_MAX_AGE_NS = 1_000_000_000
+_ODOMETRY_MAX_AGE_NS = 250_000_000
+_SENSOR_FUTURE_TOLERANCE_NS = 50_000_000
 _IMU_MAX_STAMP_DELTA_NS = 200_000_000
 _CONTROL_PERIOD_SECONDS = 0.05
 
@@ -82,9 +85,16 @@ class ObservationRunner(Node):
             return
         if message.orientation_covariance[0] == -1:
             return
+        now_ns = self.get_clock().now().nanoseconds
+        previous_stamp_ns = None if self._imu_yaw is None else self._imu_yaw[0]
+        stamp_ns = Time.from_msg(message.header.stamp).nanoseconds
+        if not is_newer_stamp(stamp_ns, previous_stamp_ns) or not timestamp_is_fresh(
+            stamp_ns, now_ns, _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
+        ):
+            return
         yaw = _quaternion_yaw(message.orientation)
         if yaw is not None:
-            self._imu_yaw = (Time.from_msg(message.header.stamp).nanoseconds, yaw)
+            self._imu_yaw = (stamp_ns, yaw)
 
     def _on_odometry(self, message: Odometry) -> None:
         if message.header.frame_id != self._frames["odom"]:
@@ -99,6 +109,11 @@ class ObservationRunner(Node):
         ):
             return
         stamp_ns = Time.from_msg(message.header.stamp).nanoseconds
+        now_ns = self.get_clock().now().nanoseconds
+        if not is_newer_stamp(stamp_ns, self._odometry_stamp_ns) or not timestamp_is_fresh(
+            stamp_ns, now_ns, _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
+        ):
+            return
         pose = OdometryPose(position.x, position.y, yaw)
         if self._heading_corrector is not None:
             if self._imu_yaw is None:
@@ -114,7 +129,9 @@ class ObservationRunner(Node):
         now_ns = self.get_clock().now().nanoseconds
         odom = self._odometry_pose
         stamp_ns = self._odometry_stamp_ns
-        if stamp_ns is None or now_ns - stamp_ns > _ODOMETRY_MAX_AGE_NS:
+        if stamp_ns is None or not timestamp_is_fresh(
+            stamp_ns, now_ns, _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
+        ):
             odom = None
         try:
             step = self._controller.advance(now_ns, odom)

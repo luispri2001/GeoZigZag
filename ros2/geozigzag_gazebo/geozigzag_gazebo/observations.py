@@ -27,6 +27,11 @@ _MAX_MOTION_SECONDS = 180
 _MAX_LINEAR_SPEED_MPS = 0.4
 _MAX_ANGULAR_SPEED_RAD_S = 0.9
 _MAX_DRIVE_DISTANCE_M = 16.0
+# The nominal Wildboar body is about 0.35 m wide. Keep 25% of the remaining
+# side clearance as margin and cap the lateral envelope at 0.20 m.
+_ROBOT_WIDTH_M = 0.35
+_MAX_CROSS_TRACK_M = 0.20
+_CROSS_TRACK_CLEARANCE_FRACTION = 0.75
 # Simulated GNSS measured 1.042-1.044 times the integrated encoder speed on straight runs.
 # Use 1.05 for the stock simulated Wildboar to keep a small margin for travel near field edges.
 _SIM_ENCODER_TRAVEL_SCALE = 1.05
@@ -220,6 +225,19 @@ def _bounded_angular_command(error: float, speed: float) -> float:
     return math.copysign(min(speed, 1.8 * abs(error)), error)
 
 
+def timestamp_is_fresh(
+    stamp_ns: int, now_ns: int, max_age_ns: int, future_tolerance_ns: int,
+) -> bool:
+    """Accept sensor stamps within bounded ROS-time age and future skew."""
+    age_ns = now_ns - stamp_ns
+    return -future_tolerance_ns <= age_ns <= max_age_ns
+
+
+def is_newer_stamp(stamp_ns: int, previous_stamp_ns: int | None) -> bool:
+    """Reject duplicate and out-of-order sensor messages."""
+    return previous_stamp_ns is None or stamp_ns > previous_stamp_ns
+
+
 class ObservationController:
     """Execute predefined stages from ROS time and encoder odometry samples."""
 
@@ -231,6 +249,19 @@ class ObservationController:
     ) -> None:
         self._profile = profile
         self._scenario = scenario
+        has_drive = any(isinstance(action, DriveDistance) for action in profile.actions)
+        available_side_clearance = (
+            scenario.rows.spacing_m - scenario.rows.thickness_m - _ROBOT_WIDTH_M
+        ) / 2.0
+        if has_drive and available_side_clearance <= 0.0:
+            raise ValueError("Row spacing is too narrow for the Wildboar motion profile")
+        self._cross_track_limit_m = (
+            min(
+                _MAX_CROSS_TRACK_M,
+                _CROSS_TRACK_CLEARANCE_FRACTION * available_side_clearance,
+            )
+            if has_drive else 0.0
+        )
         if initial_world_yaw_rad is None:
             _, _, initial_world_yaw_rad = transform_field_pose(
                 scenario, profile.initial_pose.x_m, profile.initial_pose.y_m,
@@ -246,6 +277,8 @@ class ObservationController:
         self._action_index = 0
         self._action_started_ns = None
         self._drive_start = None
+        self._route_x_m = None
+        self._route_y_m = None
 
     def _finish_action(self, now_ns: int, settle_ns: int) -> ObservationStep:
         self._action_index += 1
@@ -268,6 +301,7 @@ class ObservationController:
                 return ObservationStep()
             # Encoder odometry has its own origin. Align yaw to the ENU spawn pose.
             self._odom_offset = odom.yaw_rad - self._world_yaw
+            self._route_x_m, self._route_y_m = odom.x_m, odom.y_m
             self._ready_ns = now_ns + _STARTUP_SETTLE_NS
         if now_ns < self._ready_ns:
             return ObservationStep()
@@ -285,7 +319,9 @@ class ObservationController:
                     self._scenario, 0.0, 0.0, math.radians(action.yaw_deg),
                 )
             elif isinstance(action, DriveDistance):
-                self._drive_start = odom
+                # Track against the configured path accumulated from startup,
+                # not the measured position where this stage happens to begin.
+                self._drive_start = (self._route_x_m, self._route_y_m)
         elapsed_ns = now_ns - self._action_started_ns
         if isinstance(action, Observe):
             if elapsed_ns >= round(action.duration_s * _NANOSECONDS):
@@ -304,12 +340,19 @@ class ObservationController:
                 heading_error, action.speed_rad_s,
             ))
 
-        dx, dy = odom.x_m - self._drive_start.x_m, odom.y_m - self._drive_start.y_m
+        dx = odom.x_m - self._drive_start[0]
+        dy = odom.y_m - self._drive_start[1]
         cos_yaw, sin_yaw = math.cos(odom_heading), math.sin(odom_heading)
         remaining = action.distance_m - (dx * cos_yaw + dy * sin_yaw)
-        if remaining <= _POSITION_TOLERANCE_M:
-            return self._finish_action(now_ns, _MOTION_SETTLE_NS)
         cross_track = dy * cos_yaw - dx * sin_yaw
+        if abs(cross_track) > self._cross_track_limit_m:
+            raise ValueError(
+                "DriveDistance exceeded the Wildboar cross-track clearance envelope"
+            )
+        if remaining <= _POSITION_TOLERANCE_M:
+            self._route_x_m += action.distance_m * cos_yaw
+            self._route_y_m += action.distance_m * sin_yaw
+            return self._finish_action(now_ns, _MOTION_SETTLE_NS)
         steering_error = math.remainder(
             heading_error - math.atan2(cross_track, 0.7), math.tau,
         )

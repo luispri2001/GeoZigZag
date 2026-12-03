@@ -213,6 +213,69 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(step.linear_mps, 0)
         self.assertTrue(controller.advance(6 * NANOSECONDS, odom).done)
 
+    def test_drive_corrects_lateral_entry_against_the_nominal_profile_path(self):
+        profile = self.parse(self.document([
+            {"type": "drive_distance", "distance_m": 1.0, "speed_mps": 0.2, "timeout_s": 12},
+            {"type": "rotate_to", "yaw_deg": 0, "speed_rad_s": 0.5, "timeout_s": 12},
+            {"type": "drive_distance", "distance_m": 2.0, "speed_mps": 0.2, "timeout_s": 12},
+        ]))
+        controller = self.obs.ObservationController(profile, self.scenario)
+        on_lane = self.obs.OdometryPose(0, 0, 0)
+        controller.advance(2 * NANOSECONDS, on_lane)
+        controller.advance(2_600_000_000, on_lane)
+
+        biased_entry = self.obs.OdometryPose(1.0, 0.15, 0)
+        controller.advance(3 * NANOSECONDS, biased_entry)
+        controller.advance(3_400_000_000, biased_entry)
+        controller.advance(3_800_000_000, biased_entry)
+
+        step = controller.advance(3_850_000_000, biased_entry)
+        self.assertLess(step.angular_rad_s, 0.0)
+
+    def test_drive_aborts_at_longitudinal_target_outside_robot_clearance(self):
+        profile = self.parse(self.document([
+            {"type": "drive_distance", "distance_m": 1.0, "speed_mps": 0.2, "timeout_s": 12},
+        ]))
+        controller = self.obs.ObservationController(profile, self.scenario)
+        controller.advance(2 * NANOSECONDS, self.obs.OdometryPose(0, 0, 0))
+        controller.advance(2_600_000_000, self.obs.OdometryPose(0, 0, 0))
+
+        with self.assertRaisesRegex(ValueError, "cross-track clearance"):
+            controller.advance(3 * NANOSECONDS, self.obs.OdometryPose(1.0, 0.21, 0))
+
+    def test_active_drive_aborts_when_fresh_feedback_is_lost(self):
+        profile = self.parse(self.document([
+            {"type": "drive_distance", "distance_m": 1.0, "speed_mps": 0.2, "timeout_s": 12},
+        ]))
+        controller = self.obs.ObservationController(profile, self.scenario)
+        odom = self.obs.OdometryPose(0, 0, 0)
+        controller.advance(2 * NANOSECONDS, odom)
+        controller.advance(2_600_000_000, odom)
+
+        with self.assertRaisesRegex(TimeoutError, "Lost fresh odometry"):
+            controller.advance(2_650_000_000, None)
+
+    def test_sensor_stamp_freshness_bounds_old_and_future_samples(self):
+        now_ns = 10 * NANOSECONDS
+        self.assertTrue(self.obs.timestamp_is_fresh(
+            now_ns - 200_000_000, now_ns, 250_000_000, 50_000_000,
+        ))
+        self.assertFalse(self.obs.timestamp_is_fresh(
+            now_ns - 250_000_001, now_ns, 250_000_000, 50_000_000,
+        ))
+        self.assertTrue(self.obs.timestamp_is_fresh(
+            now_ns + 50_000_000, now_ns, 250_000_000, 50_000_000,
+        ))
+        self.assertFalse(self.obs.timestamp_is_fresh(
+            now_ns + 50_000_001, now_ns, 250_000_000, 50_000_000,
+        ))
+
+    def test_sensor_callbacks_accept_only_monotonic_timestamps(self):
+        self.assertTrue(self.obs.is_newer_stamp(100, None))
+        self.assertTrue(self.obs.is_newer_stamp(101, 100))
+        self.assertFalse(self.obs.is_newer_stamp(100, 100))
+        self.assertFalse(self.obs.is_newer_stamp(99, 100))
+
     def test_stalled_motion_times_out_in_ros_time(self):
         profile = self.parse(self.document([
             {"type": "drive_distance", "distance_m": 1.0, "speed_mps": 0.2, "timeout_s": 8},
