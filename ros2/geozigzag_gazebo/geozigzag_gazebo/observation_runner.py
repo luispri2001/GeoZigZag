@@ -24,6 +24,7 @@ from .observations import (
     Observe,
     is_newer_stamp,
     load_observation_profile,
+    motion_feedback_is_fresh,
     observation_event,
     timestamp_is_fresh,
 )
@@ -66,6 +67,7 @@ class ObservationRunner(Node):
         self._event_pub = self.create_publisher(String, topics["events"], 10)
         self._odometry_pose = None
         self._odometry_stamp_ns = None
+        self._odometry_imu_stamp_ns = None
         self._heading_corrector = None
         self._imu_yaw = None
         if any(not isinstance(action, Observe) for action in profile.actions):
@@ -119,9 +121,16 @@ class ObservationRunner(Node):
             if self._imu_yaw is None:
                 return
             imu_stamp_ns, imu_yaw = self._imu_yaw
-            if abs(stamp_ns - imu_stamp_ns) > _IMU_MAX_STAMP_DELTA_NS:
+            if (
+                abs(stamp_ns - imu_stamp_ns) > _IMU_MAX_STAMP_DELTA_NS
+                or not motion_feedback_is_fresh(
+                    stamp_ns, imu_stamp_ns, now_ns,
+                    _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
+                )
+            ):
                 return
             pose = self._heading_corrector.update(pose, imu_yaw, speed, stamp_ns)
+            self._odometry_imu_stamp_ns = imu_stamp_ns
         self._odometry_pose = pose
         self._odometry_stamp_ns = stamp_ns
 
@@ -129,9 +138,16 @@ class ObservationRunner(Node):
         now_ns = self.get_clock().now().nanoseconds
         odom = self._odometry_pose
         stamp_ns = self._odometry_stamp_ns
-        if stamp_ns is None or not timestamp_is_fresh(
-            stamp_ns, now_ns, _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
-        ):
+        if self._heading_corrector is None:
+            fresh = stamp_ns is not None and timestamp_is_fresh(
+                stamp_ns, now_ns, _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
+            )
+        else:
+            fresh = motion_feedback_is_fresh(
+                stamp_ns, self._odometry_imu_stamp_ns, now_ns,
+                _ODOMETRY_MAX_AGE_NS, _SENSOR_FUTURE_TOLERANCE_NS,
+            )
+        if not fresh:
             odom = None
         try:
             step = self._controller.advance(now_ns, odom)

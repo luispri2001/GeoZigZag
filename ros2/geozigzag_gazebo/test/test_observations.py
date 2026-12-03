@@ -243,6 +243,21 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cross-track clearance"):
             controller.advance(3 * NANOSECONDS, self.obs.OdometryPose(1.0, 0.21, 0))
 
+    def test_narrow_row_spacing_accounts_for_rotated_robot_footprint(self):
+        scenario = replace(
+            self.scenario,
+            rows=replace(self.scenario.rows, spacing_m=0.75),
+        )
+        profile = self.parse(self.document([
+            {"type": "drive_distance", "distance_m": 1.0, "speed_mps": 0.2, "timeout_s": 12},
+        ]))
+        controller = self.obs.ObservationController(profile, scenario)
+        controller.advance(2 * NANOSECONDS, self.obs.OdometryPose(0, 0, 0))
+        controller.advance(2_600_000_000, self.obs.OdometryPose(0, 0, 0))
+
+        with self.assertRaisesRegex(ValueError, "cross-track clearance"):
+            controller.advance(3 * NANOSECONDS, self.obs.OdometryPose(1.0, 0.08, 0))
+
     def test_active_drive_aborts_when_fresh_feedback_is_lost(self):
         profile = self.parse(self.document([
             {"type": "drive_distance", "distance_m": 1.0, "speed_mps": 0.2, "timeout_s": 12},
@@ -268,6 +283,20 @@ class ObservationTests(unittest.TestCase):
         ))
         self.assertFalse(self.obs.timestamp_is_fresh(
             now_ns + 50_000_001, now_ns, 250_000_000, 50_000_000,
+        ))
+
+    def test_motion_feedback_expires_when_imu_is_stale_even_if_odometry_is_fresh(self):
+        now_ns = 10 * NANOSECONDS
+        self.assertTrue(self.obs.motion_feedback_is_fresh(
+            now_ns - 200_000_000, now_ns - 200_000_000, now_ns,
+            250_000_000, 50_000_000,
+        ))
+        self.assertFalse(self.obs.motion_feedback_is_fresh(
+            now_ns - 250_000_000, now_ns - 450_000_000, now_ns,
+            250_000_000, 50_000_000,
+        ))
+        self.assertFalse(self.obs.motion_feedback_is_fresh(
+            now_ns - 200_000_000, None, now_ns, 250_000_000, 50_000_000,
         ))
 
     def test_sensor_callbacks_accept_only_monotonic_timestamps(self):

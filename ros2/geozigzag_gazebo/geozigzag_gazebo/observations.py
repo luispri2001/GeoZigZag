@@ -27,9 +27,10 @@ _MAX_MOTION_SECONDS = 180
 _MAX_LINEAR_SPEED_MPS = 0.4
 _MAX_ANGULAR_SPEED_RAD_S = 0.9
 _MAX_DRIVE_DISTANCE_M = 16.0
-# The nominal Wildboar body is about 0.35 m wide. Keep 25% of the remaining
-# side clearance as margin and cap the lateral envelope at 0.20 m.
-_ROBOT_WIDTH_M = 0.35
+# The installed Wildboar collision meshes have a maximum XY radius of 0.245 m.
+# Round up to 0.25 m, keep 25% of the remaining corridor as margin, and cap
+# the lateral envelope at 0.20 m.
+_ROBOT_FOOTPRINT_RADIUS_M = 0.25
 _MAX_CROSS_TRACK_M = 0.20
 _CROSS_TRACK_CLEARANCE_FRACTION = 0.75
 # Simulated GNSS measured 1.042-1.044 times the integrated encoder speed on straight runs.
@@ -238,6 +239,24 @@ def is_newer_stamp(stamp_ns: int, previous_stamp_ns: int | None) -> bool:
     return previous_stamp_ns is None or stamp_ns > previous_stamp_ns
 
 
+def motion_feedback_is_fresh(
+    odometry_stamp_ns: int | None,
+    imu_stamp_ns: int | None,
+    now_ns: int,
+    max_age_ns: int,
+    future_tolerance_ns: int,
+) -> bool:
+    """Require both timestamped motion feedback streams to be current."""
+    return (
+        odometry_stamp_ns is not None
+        and imu_stamp_ns is not None
+        and timestamp_is_fresh(
+            odometry_stamp_ns, now_ns, max_age_ns, future_tolerance_ns,
+        )
+        and timestamp_is_fresh(imu_stamp_ns, now_ns, max_age_ns, future_tolerance_ns)
+    )
+
+
 class ObservationController:
     """Execute predefined stages from ROS time and encoder odometry samples."""
 
@@ -251,8 +270,8 @@ class ObservationController:
         self._scenario = scenario
         has_drive = any(isinstance(action, DriveDistance) for action in profile.actions)
         available_side_clearance = (
-            scenario.rows.spacing_m - scenario.rows.thickness_m - _ROBOT_WIDTH_M
-        ) / 2.0
+            scenario.rows.spacing_m - scenario.rows.thickness_m
+        ) / 2.0 - _ROBOT_FOOTPRINT_RADIUS_M
         if has_drive and available_side_clearance <= 0.0:
             raise ValueError("Row spacing is too narrow for the Wildboar motion profile")
         self._cross_track_limit_m = (
