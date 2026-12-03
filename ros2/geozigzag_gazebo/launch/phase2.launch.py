@@ -224,7 +224,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "initial_z_m", default_value="",
-            description="Override extra spawn height above the grounded base pose in meters.",
+            description="Extra spawn height in meters. Camera height applies after settling.",
         ),
         DeclareLaunchArgument(
             "initial_yaw_deg", default_value="",

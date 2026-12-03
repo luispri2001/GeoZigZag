@@ -72,7 +72,9 @@ STOCK_DESCRIPTION = """<robot name="wildboar">
       <imu><angular_velocity><x><noise type="gaussian">
         <stddev>0.1</stddev><bias_mean>0.1</bias_mean>
       </noise></x></angular_velocity></imu>
-      <plugin filename="libgazebo_ros_imu_sensor.so" name="imu_controller"/>
+      <plugin filename="libgazebo_ros_imu_sensor.so" name="imu_controller">
+        <frame_name>imu_link</frame_name>
+      </plugin>
     </sensor>
   </gazebo>
   <gazebo reference="ublox_rtk_base_link">
@@ -88,6 +90,7 @@ STOCK_DESCRIPTION = """<robot name="wildboar">
     <plugin filename="libgazebo_ros_diff_drive.so" name="differential_drive">
       <left_joint>front_left_wheel</left_joint>
       <wheel_diameter>0.1651</wheel_diameter>
+      <robot_base_frame>base_link</robot_base_frame>
     </plugin>
   </gazebo>
 </robot>"""
@@ -124,7 +127,8 @@ class DescriptionOverlayTests(unittest.TestCase):
         self.assertAlmostEqual(WILDBOAR_GROUNDED_BASE_HEIGHT_M, 0.20755)
         stock = ET.fromstring(STOCK_DESCRIPTION)
         optical = "joint[@name='zed_camera_depth_optical_joint']"
-        for extra_z in (0.0, 0.05):
+        mounts = []
+        for extra_z in (0.0, 0.05, 0.25):
             with self.subTest(extra_z=extra_z):
                 self.config["robot_pose"]["z_m"] = extra_z
                 robot = ET.fromstring(self.overlay(STOCK_DESCRIPTION, self.config))
@@ -135,14 +139,24 @@ class DescriptionOverlayTests(unittest.TestCase):
                 )
                 mount = robot.find("joint[@name='zed_camera_link_joint']/origin")
                 x, y, z = map(float, mount.get("xyz").split())
+                mounts.append(dict(mount.attrib))
                 self.assertAlmostEqual(x, 0.0)
                 self.assertAlmostEqual(y, -0.180018)
-                self.assertAlmostEqual(0.20755 + extra_z + z, 0.20)
+                self.assertAlmostEqual(0.20755 + z, 0.20)
                 box = robot.find("joint[@name='base_link_joint']/origin")
                 box_yaw = float(box.get("rpy").split()[2])
                 yaw = float(mount.get("rpy").split()[2]) + box_yaw
                 self.assertAlmostEqual(math.cos(yaw), 1.0)
                 self.assertAlmostEqual(math.sin(yaw), 0.0)
+        self.assertEqual(mounts, [mounts[0]] * 3)
+
+    def test_existing_link_cannot_be_substituted_for_a_sensor_mount(self) -> None:
+        for key in ("imu", "gnss", "camera_optical", "base"):
+            with self.subTest(frame=key):
+                config = deepcopy(self.config)
+                config["mapping"]["frames"][key] = "box"
+                with self.assertRaises(ValueError):
+                    self.overlay(STOCK_DESCRIPTION, config)
 
     def test_existing_camera_uses_custom_topic_and_calibration_settings(self) -> None:
         self.mapping["topics"]["rgb"] = "trial_camera/color"

@@ -57,6 +57,14 @@ def _set(element: ET.Element, path: str, value: str | float | int) -> None:
     _ensure(element, path).text = str(value)
 
 
+def _validate_frame(
+    robot: ET.Element, frames: dict[str, str], key: str, expected: str | None
+) -> None:
+    if not expected or frames.get(key) != expected:
+        raise ValueError(f"frames.{key} must match the Wildboar simulation frame {expected!r}")
+    _required(robot, f"link[@name='{expected}']")
+
+
 def _replace_remaps(plugin: ET.Element, rules: dict[str, str]) -> None:
     ros = _required(plugin, "ros")
     for remapping in ros.findall("remapping"):
@@ -86,8 +94,8 @@ def _gaussian_noise(parent: ET.Element, stddev: float, *, camera: bool = False) 
 def overlay_robot_description(description_xml: str, config: dict[str, object]) -> str:
     """Apply scenario camera/noise settings and a topic/frame mapping to the stock rig.
 
-    Pass camera, noise and robot_pose sections from ScenarioConfig as dictionaries.
-    The namespace and mapping are the simulation namespace and YAML document.
+    Pass camera and noise sections from ScenarioConfig as dictionaries, with the
+    simulation namespace and mapping. Camera height applies to the grounded robot.
     """
     robot = ET.fromstring(description_xml)
     camera = CameraConfig(**config.get("camera", {}))
@@ -95,11 +103,10 @@ def overlay_robot_description(description_xml: str, config: dict[str, object]) -
     namespace = "/" + config["namespace"].strip("/")
     topics = config["mapping"]["topics"]
     frames = config["mapping"]["frames"]
-    spawn_base_z = WILDBOAR_GROUNDED_BASE_HEIGHT_M + config["robot_pose"]["z_m"]
-
     origin = _required(robot, "joint[@name='zed_camera_link_joint']/origin")
     x, y, _ = origin.attrib["xyz"].split()
-    origin.set("xyz", f"{x} {y} {camera.height_m - spawn_base_z:.12g}")
+    mount_z = camera.height_m - WILDBOAR_GROUNDED_BASE_HEIGHT_M
+    origin.set("xyz", f"{x} {y} {mount_z:.12g}")
 
     for plugin in robot.findall(".//plugin"):
         if not plugin.get("filename", "").startswith("libgazebo_ros_"):
@@ -134,8 +141,7 @@ def overlay_robot_description(description_xml: str, config: dict[str, object]) -
         _gaussian_noise(camera_sdf, noise.rgb_stddev, camera=True)
 
     rgbd = _required(robot, ".//sensor[@name='zed_camera_sensor']/plugin")
-    if rgbd.findtext("frame_name") != frames["camera_optical"]:
-        raise ValueError("The simulation mapping must preserve the Wildboar RGB-D optical frame")
+    _validate_frame(robot, frames, "camera_optical", rgbd.findtext("frame_name"))
     _set(rgbd, "ros/namespace", namespace)
     camera_name = rgbd.findtext("camera_name")
     depth_topic = RAW_DEPTH_TOPIC if noise.depth_stddev_m else topics["depth"]
@@ -164,11 +170,12 @@ def overlay_robot_description(description_xml: str, config: dict[str, object]) -
         for orientation in imu.findall("imu/orientation"):
             _required(imu, "imu").remove(orientation)
     imu_plugin = _required(robot, ".//sensor[@name='imu_sensor']/plugin")
+    _validate_frame(robot, frames, "imu", imu_plugin.findtext("frame_name"))
     _replace_remaps(imu_plugin, {"~/out": topics["imu"]})
-    _required(robot, f"link[@name='{frames['imu']}']")
-    _set(imu_plugin, "frame_name", frames["imu"])
 
-    gps = _required(robot, ".//sensor[@name='ublox_rtk_sensor']")
+    antenna_link = "ublox_rtk_base_link"
+    gps = _required(robot, f"gazebo[@reference='{antenna_link}']/sensor[@name='ublox_rtk_sensor']")
+    _validate_frame(robot, frames, "gnss", antenna_link)
     gps_sdf = _required(gps, "gps")
     stock_velocity = gps_sdf.find("vertical_sensing")
     if stock_velocity is not None:
@@ -181,12 +188,10 @@ def overlay_robot_description(description_xml: str, config: dict[str, object]) -
             _gaussian_noise(_ensure(gps_sdf, f"{channel}/{axis}"), stddev)
     gps_plugin = _required(gps, "plugin")
     _replace_remaps(gps_plugin, {"~/out": topics["gnss_fix"], "~/vel": topics["gnss_velocity"]})
-    _required(robot, f"link[@name='{frames['gnss']}']")
-    _set(gps_plugin, "frame_name", frames["gnss"])
+    _set(gps_plugin, "frame_name", antenna_link)
 
     drive = _required(robot, ".//plugin[@name='differential_drive']")
-    _required(robot, f"link[@name='{frames['base']}']")
-    _set(drive, "robot_base_frame", frames["base"])
+    _validate_frame(robot, frames, "base", drive.findtext("robot_base_frame"))
     _set(drive, "odometry_frame", frames["odom"])
     _set(drive, "odometry_source", 0)  # Encoder odometry, independent of Gazebo model pose.
     # robot_state_publisher publishes the wheel transforms from joint_states.
