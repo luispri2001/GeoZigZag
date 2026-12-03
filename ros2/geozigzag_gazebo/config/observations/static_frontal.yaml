@@ -1,0 +1,4 @@
+name: static_frontal
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: frontal, duration_s: 4.0}

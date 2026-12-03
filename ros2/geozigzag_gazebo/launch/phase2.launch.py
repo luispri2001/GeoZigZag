@@ -41,6 +41,7 @@ from geozigzag_gazebo.description_overlay import (
     resolve_topic,
     validate_domain_id,
 )
+from geozigzag_gazebo.observations import load_observation_profile, select_initial_pose
 from geozigzag_gazebo.scenario import (
     load_scenario_config,
     transform_field_pose,
@@ -84,7 +85,8 @@ def _launch_setup(context):
     if namespace == "/":
         raise ValueError("namespace must identify the simulated Wildboar")
     validate_namespace(namespace)
-    mapping = yaml.safe_load(Path(value("mapping")).read_text(encoding="utf-8"))
+    mapping_path = Path(value("mapping")).resolve()
+    mapping = yaml.safe_load(mapping_path.read_text(encoding="utf-8"))
     topics = mapping["topics"]
     resolved_topics = {resolve_topic(namespace, topic) for topic in topics.values()}
     for topic in resolved_topics:
@@ -93,14 +95,19 @@ def _launch_setup(context):
         if resolve_topic(namespace, topic) in resolved_topics:
             raise ValueError(f"{topic} is reserved for the internal depth-noise adapter")
 
-    scenario = load_scenario_config(Path(value("scenario")))
+    scenario_path = Path(value("scenario")).resolve()
+    scenario = load_scenario_config(scenario_path)
+    profile_path = Path(profile_arg).resolve() if (profile_arg := value("profile")) else None
+    profile = load_observation_profile(profile_path) if profile_path is not None else None
     pose_overrides = {
         parameter: float(override)
         for parameter in ("x_m", "y_m", "z_m", "yaw_deg")
         if (override := value(f"initial_{parameter}"))
     }
-    scenario = replace(scenario, robot_pose=replace(scenario.robot_pose, **pose_overrides))
-    pose = scenario.robot_pose
+    pose = select_initial_pose(
+        profile, scenario.robot_pose, value("observation_pose"), pose_overrides,
+    )
+    scenario = replace(scenario, robot_pose=pose)
     x, y, yaw = transform_field_pose(scenario, pose.x_m, pose.y_m, math.radians(pose.yaw_deg))
     z = WILDBOAR_GROUNDED_BASE_HEIGHT_M + pose.z_m
 
@@ -162,6 +169,18 @@ def _launch_setup(context):
         rsp,
         spawn,
     ]
+    if profile_path is not None:
+        actions.append(Node(
+            package="geozigzag_gazebo", executable="observation_runner", namespace=namespace,
+            parameters=[{
+                "profile_path": str(profile_path),
+                "scenario_path": str(scenario_path),
+                "mapping_path": str(mapping_path),
+                "initial_world_yaw_rad": yaw,
+                "use_sim_time": True,
+            }],
+            output="screen",
+        ))
     if scenario.noise.depth_stddev_m:
         actions.append(Node(
             package="geozigzag_gazebo", executable="depth_noise", namespace=namespace,
@@ -231,7 +250,10 @@ def generate_launch_description():
             description="Override yaw relative to the field heading in degrees.",
         ),
         DeclareLaunchArgument(
-            "profile", default_value="", description="Reserved observation profile YAML path.",
+            "profile", default_value="", description="Observation profile YAML path.",
+        ),
+        DeclareLaunchArgument(
+            "observation_pose", default_value="", description="Named initial pose in the profile.",
         ),
         DeclareLaunchArgument("record", default_value="false", choices=["true", "false"],
                               description="Reserved rosbag recording option."),

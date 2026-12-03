@@ -1,0 +1,9 @@
+name: partial_headland
+# Cross between the two baseline inter-row lanes behind the negative-x row ends.
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: negative_headland_right_lane, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: 90.0, speed_rad_s: 0.6, timeout_s: 16.0}
+  - {type: drive_distance, distance_m: 1.0, speed_mps: 0.25, timeout_s: 12.0}
+  - {type: rotate_to, yaw_deg: 0.0, speed_rad_s: 0.6, timeout_s: 16.0}
+  - {type: observe, label: negative_headland_left_lane, duration_s: 2.0}

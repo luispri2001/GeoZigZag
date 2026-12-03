@@ -1,0 +1,10 @@
+name: static_ranges
+# Select one stationary view per run with observation_pose:=near, mid or far.
+# Distances from base_link to the baseline negative-x row ends are 0.8, 1.5 and 2.3 m.
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+pose_presets:
+  near: {x_m: -5.8, y_m: -0.5, yaw_deg: 0.0}
+  mid: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+  far: {x_m: -7.3, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: frontal_range, duration_s: 4.0}

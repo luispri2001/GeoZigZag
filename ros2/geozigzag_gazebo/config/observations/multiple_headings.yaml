@@ -1,0 +1,8 @@
+name: multiple_headings
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: frontal, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: 25.0, speed_rad_s: 0.6, timeout_s: 12.0}
+  - {type: observe, label: oblique_left, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: -25.0, speed_rad_s: 0.6, timeout_s: 12.0}
+  - {type: observe, label: oblique_right, duration_s: 2.0}
