@@ -16,6 +16,9 @@ from .models import (
 )
 
 
+_MAX_REFINEMENT_ITERATIONS = 4
+
+
 @dataclass(frozen=True)
 class _SegmentCandidate:
     segment: object
@@ -93,14 +96,278 @@ def _orientation_consensus(fits, tolerance_deg, max_weight_m=1.0):
     return angle, support, spread
 
 
-def _cluster_offsets(candidates, tolerance_m):
+def _densest_offset_windows(offsets, weights, tolerance_m, max_windows):
+    """Extract disjoint offset modes by repeated densest-window search."""
+    order = sorted(range(len(offsets)), key=lambda index: offsets[index])
+    remaining = list(order)
+    windows = []
+    for _ in range(max_windows):
+        if not remaining:
+            break
+        best = None
+        end = 0
+        total = 0.0
+        for start in range(len(remaining)):
+            if end < start:
+                end = start
+                total = 0.0
+            while (
+                end < len(remaining)
+                and offsets[remaining[end]] - offsets[remaining[start]] <= tolerance_m
+            ):
+                total += weights[remaining[end]]
+                end += 1
+            if best is None or total > best[0]:
+                best = (total, start, end)
+            total -= weights[remaining[start]]
+        if best is None or best[0] <= 0.0:
+            break
+        _, start, end = best
+        windows.append(remaining[start:end])
+        remaining = remaining[:start] + remaining[end:]
+    return windows
+
+
+def _select_orientation(fits, config):
+    """Pick the parallel-line bearing that explains the most observed support.
+
+    Every candidate bearing is scored by the inlier weight of the strongest
+    disjoint offset modes it produces, so a bearing is never chosen because it
+    matches an expected geometry. Ties break towards the lowest angular spread.
+    """
+    if not fits:
+        raise InsufficientObservationsError("No valid wall line segments were observed.")
+    centroids = [
+        (
+            sum(point[0] for point in fit.inlier_points_enu_m)
+            / len(fit.inlier_points_enu_m),
+            sum(point[1] for point in fit.inlier_points_enu_m)
+            / len(fit.inlier_points_enu_m),
+        )
+        for _, fit in fits
+    ]
+    weights = [float(fit.inlier_count) for _, fit in fits]
+    max_windows = config.expected_wall_count + 2
+    minimum_support = config.expected_wall_count
+
+    def score(angle_deg):
+        theta = math.radians(angle_deg)
+        normal = math.cos(theta), -math.sin(theta)
+        offsets = []
+        selected_weights = []
+        selected_fits = []
+        for (segment, fit), centroid, weight in zip(fits, centroids, weights):
+            if (
+                _axial_difference_deg(fit.direction_deg, angle_deg)
+                > config.orientation_tolerance_deg
+            ):
+                continue
+            offsets.append(centroid[0] * normal[0] + centroid[1] * normal[1])
+            selected_weights.append(weight)
+            selected_fits.append((segment, fit))
+        if len(offsets) < minimum_support:
+            return None
+        windows = _densest_offset_windows(
+            offsets, selected_weights, config.wall_cluster_tolerance_m, max_windows
+        )
+        if len(windows) < config.expected_wall_count:
+            return None
+        ranked = sorted(
+            windows,
+            key=lambda window: -sum(selected_weights[index] for index in window),
+        )[: config.expected_wall_count]
+        members = [selected_fits[index] for window in ranked for index in window]
+        total_weight = sum(
+            selected_weights[index] for window in ranked for index in window
+        )
+        spread = math.sqrt(
+            sum(
+                _axial_difference_deg(fit.direction_deg, angle_deg) ** 2
+                for _, fit in members
+            )
+            / len(members)
+        )
+        return (total_weight, -spread), members
+
+    best = None
+    for step, span in ((1.0, 180.0), (0.1, 1.0)):
+        if best is None:
+            candidates = [index * step for index in range(int(span / step))]
+        else:
+            center = best[1]
+            candidates = [
+                center + offset * step
+                for offset in range(-int(span / step), int(span / step) + 1)
+            ]
+        for angle_deg in candidates:
+            result = score(angle_deg % 180.0)
+            if result is None:
+                continue
+            value, members = result
+            if best is None or value > best[0]:
+                best = (value, angle_deg % 180.0, members)
+    if best is None:
+        raise InsufficientObservationsError(
+            f"Expected {config.expected_wall_count} wall clusters, but no parallel "
+            f"orientation could explain the observed segments."
+        )
+    return best[1], best[2]
+
+
+def _build_candidates(members, angle_deg, config):
+    theta = math.radians(angle_deg)
+    along = math.sin(theta), math.cos(theta)
+    normal = math.cos(theta), -math.sin(theta)
+    candidates = []
+    for segment, fit in members:
+        if (
+            _axial_difference_deg(fit.direction_deg, angle_deg)
+            > config.orientation_tolerance_deg
+        ):
+            continue
+        offsets = [
+            point[0] * normal[0] + point[1] * normal[1]
+            for point in fit.inlier_points_enu_m
+        ]
+        along_values = [
+            point[0] * along[0] + point[1] * along[1]
+            for point in fit.inlier_points_enu_m
+        ]
+        candidates.append(
+            _SegmentCandidate(
+                segment=segment,
+                fit=fit,
+                offset_m=_median(offsets),
+                start_m=min(along_values),
+                end_m=max(along_values),
+            )
+        )
+    return candidates
+
+
+def _cluster_offsets_bounded(candidates, tolerance_m):
+    """Cluster offsets without chaining: no cluster may exceed the tolerance."""
     groups = []
     for candidate in sorted(candidates, key=lambda item: item.offset_m):
-        if not groups or candidate.offset_m - groups[-1][-1].offset_m > tolerance_m:
-            groups.append([candidate])
-        else:
+        if groups and candidate.offset_m - groups[-1][0].offset_m <= tolerance_m:
             groups[-1].append(candidate)
+            continue
+        groups.append([candidate])
     return groups
+
+
+def _filter_group_by_residual(group, angle_deg, threshold_m):
+    """Drop observations whose points stray from the wall line beyond the threshold."""
+    theta = math.radians(angle_deg)
+    normal = math.cos(theta), -math.sin(theta)
+    kept = list(group)
+    for _ in range(_MAX_REFINEMENT_ITERATIONS):
+        if not kept:
+            break
+        center = _median(
+            [
+                point[0] * normal[0] + point[1] * normal[1]
+                for item in kept
+                for point in item.fit.inlier_points_enu_m
+            ]
+        )
+        survivors = []
+        for item in kept:
+            residuals = [
+                abs(point[0] * normal[0] + point[1] * normal[1] - center)
+                for point in item.fit.inlier_points_enu_m
+            ]
+            if max(residuals) <= threshold_m:
+                survivors.append(item)
+        if len(survivors) == len(kept):
+            break
+        kept = survivors
+    return kept
+
+
+def _enforce_width_bound(group, tolerance_m):
+    """Trim a group until its accepted offsets fit inside the width bound."""
+    kept = list(group)
+    while len(kept) > 1:
+        offsets = [item.offset_m for item in kept]
+        if max(offsets) - min(offsets) <= tolerance_m:
+            break
+        center = _median(offsets)
+        worst = max(kept, key=lambda item: abs(item.offset_m - center))
+        kept = [item for item in kept if item is not worst]
+    return kept
+
+
+def _refine_wall_association(groups, angle_deg, config):
+    """Refit each wall, then re-filter and re-bound its accepted observations."""
+    threshold_m = config.point_inlier_threshold_m
+    for _ in range(_MAX_REFINEMENT_ITERATIONS):
+        group_fits = [
+            fit_segment_line(
+                [point for item in group for point in item.fit.inlier_points_enu_m],
+                config,
+            )
+            for group in groups
+        ]
+        cos_sum = sin_sum = 0.0
+        for fit in group_fits:
+            weight = fit.longitudinal_extent_m[1] - fit.longitudinal_extent_m[0]
+            doubled = math.radians(2.0 * fit.direction_deg)
+            cos_sum += weight * math.cos(doubled)
+            sin_sum += weight * math.sin(doubled)
+        refined_angle = (math.degrees(0.5 * math.atan2(sin_sum, cos_sum))) % 180.0
+        theta = math.radians(refined_angle)
+        along = math.sin(theta), math.cos(theta)
+        normal = math.cos(theta), -math.sin(theta)
+        refined_groups = []
+        for group in groups:
+            rebuilt = []
+            for item in group:
+                offsets = [
+                    point[0] * normal[0] + point[1] * normal[1]
+                    for point in item.fit.inlier_points_enu_m
+                ]
+                along_values = [
+                    point[0] * along[0] + point[1] * along[1]
+                    for point in item.fit.inlier_points_enu_m
+                ]
+                rebuilt.append(
+                    _SegmentCandidate(
+                        segment=item.segment,
+                        fit=item.fit,
+                        offset_m=_median(offsets),
+                        start_m=min(along_values),
+                        end_m=max(along_values),
+                    )
+                )
+            filtered = _filter_group_by_residual(rebuilt, refined_angle, threshold_m)
+            refined_groups.append(
+                _enforce_width_bound(filtered, config.wall_cluster_tolerance_m)
+            )
+        for group in refined_groups:
+            if not group:
+                raise InsufficientObservationsError(
+                    f"Expected {config.expected_wall_count} wall clusters, but "
+                    f"refinement rejected every observation on a wall."
+                )
+        converged = abs(
+            _axial_difference_deg(refined_angle, angle_deg)
+        ) < 1e-6 and all(
+            len(before) == len(after)
+            for before, after in zip(groups, refined_groups)
+        )
+        angle_deg = refined_angle
+        groups = refined_groups
+        if converged:
+            break
+    group_fits = [
+        fit_segment_line(
+            [point for item in group for point in item.fit.inlier_points_enu_m],
+            config,
+        )
+        for group in groups
+    ]
+    return angle_deg, groups, group_fits
 
 
 def _choose_equal_spaced_clusters(groups, expected_count, tolerance_m):
@@ -343,99 +610,24 @@ def estimate_field(
             f"{len(fits)} line segments were usable."
         )
 
-    angle, orientation_support, orientation_spread = _orientation_consensus(
-        [fit for _, fit in fits],
-        config.orientation_tolerance_deg,
-        config.max_orientation_weight_m,
-    )
-    theta = math.radians(angle)
-    along = math.sin(theta), math.cos(theta)
-    normal = math.cos(theta), -math.sin(theta)
-    candidates = []
-    supported_ids = {id(fit) for fit in orientation_support}
-    for segment, fit in fits:
-        if id(fit) not in supported_ids:
-            continue
-        offsets = [
-            point[0] * normal[0] + point[1] * normal[1]
-            for point in fit.inlier_points_enu_m
-        ]
-        along_values = [
-            point[0] * along[0] + point[1] * along[1]
-            for point in fit.inlier_points_enu_m
-        ]
-        candidates.append(
-            _SegmentCandidate(
-                segment=segment,
-                fit=fit,
-                offset_m=_median(offsets),
-                start_m=min(along_values),
-                end_m=max(along_values),
-            )
-        )
-    groups = _cluster_offsets(candidates, config.wall_cluster_tolerance_m)
+    angle, orientation_members = _select_orientation(fits, config)
+    candidates = _build_candidates(orientation_members, angle, config)
+    groups = _cluster_offsets_bounded(candidates, config.wall_cluster_tolerance_m)
     selected_groups, row_spacing, spacing_residual = _choose_equal_spaced_clusters(
         groups, config.expected_wall_count, config.equal_spacing_tolerance_m
     )
     # Short camera views carry noisy direction estimates. Refit each associated
-    # wall using its full surveyed span before fixing the common row bearing.
-    group_fits = [
-        fit_segment_line(
-            [
-                point
-                for item in group
-                for point in item.fit.inlier_points_enu_m
-            ],
-            config,
-        )
-        for group in selected_groups
-    ]
-    cos_sum = sin_sum = 0.0
-    for fit in group_fits:
-        weight = fit.longitudinal_extent_m[1] - fit.longitudinal_extent_m[0]
-        doubled = math.radians(2.0 * fit.direction_deg)
-        cos_sum += weight * math.cos(doubled)
-        sin_sum += weight * math.sin(doubled)
-    angle = (math.degrees(0.5 * math.atan2(sin_sum, cos_sum))) % 180.0
-    group_weights = [
-        fit.longitudinal_extent_m[1] - fit.longitudinal_extent_m[0]
-        for fit in group_fits
-    ]
-    orientation_spread = math.sqrt(
-        sum(
-            weight * _axial_difference_deg(fit.direction_deg, angle) ** 2
-            for fit, weight in zip(group_fits, group_weights)
-        )
-        / sum(group_weights)
+    # wall using its full surveyed span, then re-filter and re-bound the accepted
+    # observations against the refined wall lines.
+    angle, selected_groups, group_fits = _refine_wall_association(
+        selected_groups, angle, config
     )
-    theta = math.radians(angle)
-    along = math.sin(theta), math.cos(theta)
-    normal = math.cos(theta), -math.sin(theta)
-    refined = []
-    for group, group_fit in zip(selected_groups, group_fits):
-        refined_group = []
-        for item in group:
-            offsets = [
-                point[0] * normal[0] + point[1] * normal[1]
-                for point in item.fit.inlier_points_enu_m
-            ]
-            along_values = [
-                point[0] * along[0] + point[1] * along[1]
-                for point in item.fit.inlier_points_enu_m
-            ]
-            refined_group.append(
-                _SegmentCandidate(
-                    segment=item.segment,
-                    fit=item.fit,
-                    offset_m=_median(offsets),
-                    start_m=min(along_values),
-                    end_m=max(along_values),
-                )
-            )
-        refined.append((refined_group, group_fit))
-    refined.sort(key=lambda item: _median([candidate.offset_m for candidate in item[0]]))
-    selected_groups = [item[0] for item in refined]
-    group_fits = [item[1] for item in refined]
+    ordered = sorted(
+        zip(selected_groups, group_fits),
+        key=lambda item: _median([candidate.offset_m for candidate in item[0]]),
+    )
+    selected_groups = [item[0] for item in ordered]
+    group_fits = [item[1] for item in ordered]
     wall_offsets = tuple(
         _median([item.offset_m for item in group]) for group in selected_groups
     )
@@ -451,6 +643,20 @@ def estimate_field(
         raise InsufficientObservationsError(
             "Refined wall offsets do not support equally spaced crop rows."
         )
+    group_weights = [
+        fit.longitudinal_extent_m[1] - fit.longitudinal_extent_m[0]
+        for fit in group_fits
+    ]
+    orientation_spread = math.sqrt(
+        sum(
+            weight * _axial_difference_deg(fit.direction_deg, angle) ** 2
+            for fit, weight in zip(group_fits, group_weights)
+        )
+        / sum(group_weights)
+    )
+    theta = math.radians(angle)
+    along = math.sin(theta), math.cos(theta)
+    normal = math.cos(theta), -math.sin(theta)
     wall_estimates = tuple(
         _wall_estimate(
             group,
