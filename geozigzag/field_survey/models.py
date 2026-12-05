@@ -85,6 +85,9 @@ class EndpointEvidence:
     notes: str = ""
     camera_odom_xyz_m: Point3 | None = None
     outside_odom_xyz_m: Point3 | None = None
+    mask_source: str | None = None
+    inside_is_target: bool | None = None
+    outside_is_target: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.endpoint_class, str) or not self.endpoint_class.strip():
@@ -143,6 +146,28 @@ class EndpointEvidence:
             raise ValueError("Endpoint evidence must identify local_start or local_end.")
         if not isinstance(self.boundary_pair, dict):
             raise ValueError("Endpoint evidence boundary pair must be a mapping.")
+        if self.mask_source not in {None, "authoritative", "rgb_approximation"}:
+            raise ValueError("Endpoint evidence mask source is unsupported.")
+        for label, decision in (
+            ("inside", self.inside_is_target),
+            ("outside", self.outside_is_target),
+        ):
+            if decision is not None and type(decision) is not bool:
+                raise ValueError(f"Endpoint {label} mask decision must be bool or None.")
+        if self.mask_source is None and (
+            self.inside_is_target is not None or self.outside_is_target is not None
+        ):
+            raise ValueError("Endpoint mask decisions need an explicit source.")
+        if self.mask_source == "authoritative" and (
+            self.inside_is_target is None and self.outside_is_target is None
+        ):
+            raise ValueError("Authoritative endpoint mask evidence needs at least one decision.")
+        if self.endpoint_class == "physical_endpoint" and self.mask_source is not None and (
+            self.inside_is_target is not True or self.outside_is_target is not False
+        ):
+            raise ValueError(
+                "Physical endpoint evidence requires a complete target-mask transition."
+            )
         if self.endpoint_class == "physical_endpoint":
             boundary = self.boundary_pair
             inside_uv = boundary.get("inside_pixel_uv")

@@ -517,7 +517,19 @@ def _classified_endpoint_claim(
             or float(outside_depth) - float(inside_depth) < MIN_DEPTH_BOUNDARY_M
         ):
             continue
-        if requests_color_mask(inside_rgb) is not True or requests_color_mask(outside_rgb) is not False:
+        if item.mask_source is None:
+            # Compatibility for older evidence that predates mask-decision
+            # provenance. New evidence must retain and consume its original
+            # decision rather than being reclassified from RGB samples.
+            has_target_transition = (
+                requests_color_mask(inside_rgb) is True
+                and requests_color_mask(outside_rgb) is False
+            )
+        else:
+            has_target_transition = (
+                item.inside_is_target is True and item.outside_is_target is False
+            )
+        if not has_target_transition:
             continue
         offset = item.odom_xyz_m[0] * normal[0] + item.odom_xyz_m[1] * normal[1]
         if abs(offset - normal_offset_m) > endpoint_candidate_tolerance_m:
@@ -607,6 +619,9 @@ def _endpoint_provenance_record(claim, candidate, extent_s_m, tolerance_m):
                     "visibility": item.visibility,
                     "boundary_pair": dict(item.boundary_pair),
                     "image_border_clearance_px": item.image_border_clearance_px,
+                    "mask_source": item.mask_source,
+                    "inside_is_target": item.inside_is_target,
+                    "outside_is_target": item.outside_is_target,
                     "notes": item.notes,
                 }
             )

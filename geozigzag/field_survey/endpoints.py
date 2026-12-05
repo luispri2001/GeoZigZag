@@ -50,9 +50,71 @@ MAX_ENDPOINT_UNCERTAINTY_M = 0.15
 
 DEFAULT_HSV = {"h_low": 5, "h_high": 35, "s_low": 80, "v_low": 40}
 
+# Provenance labels for the colour-mask decision carried by endpoint evidence.
+MASK_SOURCE_APPROXIMATION = "rgb_approximation"
+MASK_SOURCE_AUTHORITATIVE = "authoritative"
+MASK_SOURCES = (MASK_SOURCE_APPROXIMATION, MASK_SOURCE_AUTHORITATIVE)
+
+
+def normalize_mask_decision(value, label="mask decision"):
+    """Normalize a colour-mask decision to ``True``, ``False`` or ``None``.
+
+    Callers reach this module from very different runtimes. A Python ``bool``,
+    a NumPy boolean scalar, and the ``uint8`` 0/255 value that OpenCV masks
+    actually produce all mean the same thing. Comparing them by identity would
+    turn a genuine mask transition into a false segmentation boundary, so the
+    decision is normalized here instead.
+
+    ``None`` means "no decision available". Any other value that cannot be
+    interpreted as a mask decision raises ``ValueError`` rather than being
+    silently coerced, because a malformed decision must not be mistaken for a
+    real one.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    # NumPy scalars expose ``item()``; use it to reach the Python scalar
+    # without importing NumPy into this standard-library-only package.
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            value = item()
+        except Exception as exc:  # pragma: no cover - defensive
+            raise ValueError(f"{label} could not be converted to a Python scalar.") from exc
+        if isinstance(value, bool):
+            return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        if value == 255:
+            return True
+        raise ValueError(
+            f"{label} must be a boolean or an OpenCV 0/255 mask value, got {value!r}."
+        )
+    if isinstance(value, float):
+        if value in (0.0, 1.0):
+            return bool(value)
+        raise ValueError(
+            f"{label} must be a boolean or an OpenCV 0/255 mask value, got {value!r}."
+        )
+    raise ValueError(
+        f"{label} must be a boolean or an OpenCV 0/255 mask value, got {type(value).__name__}."
+    )
+
 
 def requests_color_mask(rgb, hsv=None):
-    """Return True when an RGB triple falls inside the orange target mask."""
+    """Return True when an RGB triple falls inside the orange target mask.
+
+    This is a pure-standard-library approximation of the OpenCV
+    ``COLOR_RGB2HSV`` conversion used by the reconstruction validator. It
+    agrees with OpenCV on all but a few hundred of the 16.7 million 8-bit RGB
+    triples, and every disagreement sits exactly on a hue threshold boundary.
+    Callers that already have OpenCV available should compute the mask decision
+    themselves and pass it to :func:`classify_terminal` through
+    ``inside_is_target``/``outside_is_target`` so the authoritative decision is
+    used instead of this approximation.
+    """
     if rgb is None:
         return None
     hsv = hsv or DEFAULT_HSV
@@ -125,6 +187,8 @@ def classify_terminal(
     width,
     height,
     hsv=None,
+    inside_is_target=None,
+    outside_is_target=None,
 ):
     """Classify why a segmented wall patch stopped at ``inside_uv``.
 
@@ -132,8 +196,19 @@ def classify_terminal(
     boundary pair actually sampled, the border clearance and the reasons that
     drove the decision. The caller is responsible for attaching the odometry
     point and the timestamp provenance.
+
+    ``inside_is_target`` and ``outside_is_target`` let a caller that owns an
+    authoritative colour-mask implementation (for example OpenCV) supply the
+    mask decision directly. Accepted values are Python ``bool``, NumPy boolean
+    scalars and the ``uint8`` 0/255 values OpenCV masks produce; they are
+    normalized by :func:`normalize_mask_decision`. Both sides must be supplied
+    together: a partial decision is reported as unknown rather than having the
+    missing side recomputed, because recomputing would discard the supplied
+    value. When neither side is supplied the pure-Python approximation is used.
     """
     hsv = hsv or DEFAULT_HSV
+    inside_is_target = normalize_mask_decision(inside_is_target, "inside mask decision")
+    outside_is_target = normalize_mask_decision(outside_is_target, "outside mask decision")
     u, v = int(inside_uv[0]), int(inside_uv[1])
     clearance = image_border_clearance(u, v, width, height)
     outside_uv = adjacent_outside_pixel(inside_uv, reference_uv, width, height)
@@ -191,8 +266,41 @@ def classify_terminal(
             "reasons": reasons,
         }
 
-    inside_is_target = requests_color_mask(inside_rgb, hsv)
-    outside_is_target = requests_color_mask(outside_rgb, hsv)
+    if inside_is_target is None and outside_is_target is None:
+        # No authoritative decision was supplied, so fall back to the
+        # approximation for both sides.
+        inside_is_target = requests_color_mask(inside_rgb, hsv)
+        outside_is_target = requests_color_mask(outside_rgb, hsv)
+        mask_source = MASK_SOURCE_APPROXIMATION
+        mask_metadata = {
+            "mask_source": mask_source,
+            "inside_is_target": inside_is_target,
+            "outside_is_target": outside_is_target,
+        }
+    elif inside_is_target is None or outside_is_target is None:
+        # A partial authoritative decision is not enough to establish a
+        # transition. Recomputing the missing side would silently discard the
+        # supplied value, so the terminal stays unknown instead.
+        reasons.append("partial_authoritative_mask_decision")
+        return {
+            "endpoint_class": ENDPOINT_CLASS_UNKNOWN,
+            "status": "ambiguous",
+            "visibility": "unknown",
+            "boundary_pair": boundary_pair,
+            "image_border_clearance_px": clearance,
+            "reasons": reasons,
+            "mask_source": MASK_SOURCE_AUTHORITATIVE,
+            "inside_is_target": inside_is_target,
+            "outside_is_target": outside_is_target,
+        }
+    else:
+        mask_source = MASK_SOURCE_AUTHORITATIVE
+        mask_metadata = {
+            "mask_source": mask_source,
+            "inside_is_target": inside_is_target,
+            "outside_is_target": outside_is_target,
+        }
+
     if inside_is_target is None or outside_is_target is None:
         reasons.append("boundary_pair_rgb_invalid")
         return {
@@ -202,6 +310,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
+            **mask_metadata,
         }
     if inside_is_target is not True:
         reasons.append("terminal_pixel_not_target_colour")
@@ -218,6 +327,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
+            **mask_metadata,
         }
 
     if (
@@ -236,6 +346,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
+            **mask_metadata,
         }
 
     depth_delta = float(outside_depth_m) - float(inside_depth_m)
@@ -248,6 +359,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
+            **mask_metadata,
         }
     if depth_delta <= -MIN_DEPTH_BOUNDARY_M:
         reasons.append("surface_behind_terminal_is_nearer_occluder")
@@ -258,6 +370,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
+            **mask_metadata,
         }
     reasons.append("depth_step_below_boundary_threshold")
     return {
@@ -267,6 +380,7 @@ def classify_terminal(
         "boundary_pair": boundary_pair,
         "image_border_clearance_px": clearance,
         "reasons": reasons,
+        **mask_metadata,
     }
 
 
@@ -321,6 +435,9 @@ def build_endpoint_evidence(
             if outside_odom_xyz_m is not None
             else None
         ),
+        mask_source=classification.get("mask_source"),
+        inside_is_target=classification.get("inside_is_target"),
+        outside_is_target=classification.get("outside_is_target"),
     )
 
 
@@ -331,4 +448,21 @@ def physical_endpoint_candidates(evidence):
         for item in evidence
         if item.endpoint_class == ENDPOINT_CLASS_PHYSICAL_ENDPOINT
         and item.status == "observed"
+        and has_physical_mask_transition(item)
     )
+
+
+def has_physical_mask_transition(evidence):
+    """Check that physical endpoint evidence has an orange-to-non-orange edge.
+
+    New records retain their original authoritative or approximate mask
+    decisions. Older records without mask provenance are checked from their
+    stored RGB boundary samples for compatibility.
+    """
+    if evidence.mask_source is None:
+        boundary = evidence.boundary_pair
+        return (
+            requests_color_mask(boundary.get("inside_rgb")) is True
+            and requests_color_mask(boundary.get("outside_rgb")) is False
+        )
+    return evidence.inside_is_target is True and evidence.outside_is_target is False

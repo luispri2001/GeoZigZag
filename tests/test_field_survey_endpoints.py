@@ -3,6 +3,7 @@
 import math
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 
 from geozigzag.field_survey.endpoints import (
     ENDPOINT_CLASS_IMAGE_BOUNDARY,
@@ -151,6 +152,125 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result["visibility"], "visible")
         self.assertEqual(result["boundary_pair"]["outside_pixel_uv"], [401, 240])
 
+    def test_caller_supplied_mask_decision_overrides_the_approximation(self):
+        # A caller that owns an authoritative colour mask (OpenCV) must be able
+        # to supply the decision, because the pure-Python approximation can
+        # disagree with OpenCV exactly on a hue threshold boundary.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=True,
+            outside_is_target=False,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_PHYSICAL_ENDPOINT)
+        self.assertEqual(result["status"], "observed")
+
+    def test_caller_supplied_mask_decision_can_downgrade_to_segmentation(self):
+        # The authoritative mask says the colour did not transition, so the
+        # terminal is a segmentation artefact even though the depth step is
+        # large enough for a physical endpoint.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=True,
+            outside_is_target=True,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_SEGMENTATION_BOUNDARY)
+        self.assertNotEqual(result["status"], "observed")
+
+    def test_partial_authoritative_mask_injection_stays_unknown(self):
+        # A caller-supplied mask value is authoritative. Recomputing the
+        # missing side from RGB could discard that value and create a false
+        # physical endpoint.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=True,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_UNKNOWN)
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertEqual(result["mask_source"], "authoritative")
+        self.assertIs(result["inside_is_target"], True)
+        self.assertIsNone(result["outside_is_target"])
+        self.assertEqual(result["boundary_pair"]["outside_pixel_uv"], [401, 240])
+
+    def test_partial_authoritative_negative_cannot_be_overridden_by_rgb(self):
+        # The RGB approximation sees orange/grey, but the authoritative mask
+        # says the terminal is not target colour. Keep it unknown without the
+        # corresponding outside-mask decision.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=False,
+        )
+
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_UNKNOWN)
+        self.assertNotEqual(result["status"], "observed")
+        self.assertIs(result["inside_is_target"], False)
+        self.assertIsNone(result["outside_is_target"])
+
+    def test_opencv_numpy_mask_scalars_are_normalized(self):
+        import numpy as np
+
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=np.uint8(255),
+            outside_is_target=np.uint8(0),
+        )
+
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_PHYSICAL_ENDPOINT)
+        self.assertIs(result["inside_is_target"], True)
+        self.assertIs(result["outside_is_target"], False)
+        self.assertEqual(result["mask_source"], "authoritative")
+
+    def test_malformed_mask_scalar_is_rejected(self):
+        import numpy as np
+
+        with self.assertRaisesRegex(ValueError, "OpenCV 0/255"):
+            classify_terminal(
+                inside_uv=(400, 240),
+                reference_uv=(390, 240),
+                inside_rgb=ORANGE,
+                inside_depth_m=3.0,
+                outside_rgb=GREY,
+                outside_depth_m=6.0,
+                width=WIDTH,
+                height=HEIGHT,
+                inside_is_target=np.uint8(17),
+                outside_is_target=np.uint8(0),
+            )
+
     def test_occlusion_boundary_when_surface_behind_is_nearer(self):
         result = classify_terminal(
             inside_uv=(400, 240),
@@ -276,6 +396,22 @@ class UncertaintyTests(unittest.TestCase):
 
 
 class EvidenceConstructionTests(unittest.TestCase):
+    def test_physical_evidence_requires_a_complete_authoritative_transition(self):
+        evidence = _evidence(
+            observation_id="frame-1",
+            timestamp_ns=123,
+            which="local_end",
+            odom_xyz_m=(1.0, 2.0, 3.0),
+        )
+
+        with self.assertRaisesRegex(ValueError, "complete target-mask transition"):
+            replace(
+                evidence,
+                mask_source="authoritative",
+                inside_is_target=True,
+                outside_is_target=None,
+            )
+
     def test_build_endpoint_evidence_preserves_provenance(self):
         classification = classify_terminal(
             inside_uv=(400, 240),
@@ -308,6 +444,38 @@ class EvidenceConstructionTests(unittest.TestCase):
         self.assertEqual(evidence.boundary_pair["outside_pixel_uv"], (401, 240))
         self.assertEqual(evidence.camera_odom_xyz_m, (0.0, 0.0, 0.0))
         self.assertEqual(evidence.outside_odom_xyz_m, (1.2, 2.0, 3.0))
+
+    def test_build_endpoint_evidence_preserves_authoritative_mask_decisions(self):
+        import numpy as np
+
+        classification = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=np.bool_(True),
+            outside_is_target=np.uint8(0),
+        )
+        evidence = build_endpoint_evidence(
+            classification,
+            observation_id="opencv-obs",
+            timestamp_ns=123,
+            which="local_end",
+            pixel_uv=(400, 240),
+            depth_m=3.0,
+            odom_xyz_m=(1.0, 2.0, 3.0),
+            tf_lookup_stamp_ns=123,
+            camera_info_stamp_ns=123,
+            line_rmse_m=0.01,
+        )
+
+        self.assertEqual(evidence.mask_source, "authoritative")
+        self.assertIs(evidence.inside_is_target, True)
+        self.assertIs(evidence.outside_is_target, False)
 
     def test_tf_lookup_must_use_the_observation_timestamp(self):
         classification = classify_terminal(
@@ -349,6 +517,18 @@ class EvidenceConstructionTests(unittest.TestCase):
         )
         candidates = physical_endpoint_candidates((physical, occluded))
         self.assertEqual(candidates, ((1.0, 0.0),))
+
+    def test_partial_authoritative_transition_cannot_be_a_candidate(self):
+        invalid = SimpleNamespace(
+            endpoint_class=ENDPOINT_CLASS_PHYSICAL_ENDPOINT,
+            status="observed",
+            mask_source="authoritative",
+            inside_is_target=True,
+            outside_is_target=None,
+            odom_xyz_m=(1.0, 0.0, 3.0),
+        )
+
+        self.assertEqual(physical_endpoint_candidates((invalid,)), ())
 
     def test_segment_rejects_evidence_from_a_different_capture(self):
         evidence = _evidence(
@@ -508,6 +688,50 @@ class EstimatorEndpointPromotionTests(unittest.TestCase):
         )
         statuses = {wall.endpoint_status for wall in estimate.walls}
         self.assertIn(("observed", "observed"), statuses)
+
+    def test_authoritative_mask_decisions_survive_multiview_estimator_promotion(self):
+        def authoritative_evidence(index, stamp, wall_index):
+            if index not in (0, 1, 4, 5):
+                return ()
+            which = "local_start" if index < 2 else "local_end"
+            x = -self.SPAN_M if index < 2 else self.SPAN_M
+            outside_x = x - 0.2 if which == "local_start" else x + 0.2
+            classification = classify_terminal(
+                inside_uv=(400, 240),
+                reference_uv=(390, 240),
+                inside_rgb=ORANGE,
+                inside_depth_m=3.0,
+                outside_rgb=ORANGE,
+                outside_depth_m=6.0,
+                width=WIDTH,
+                height=HEIGHT,
+                inside_is_target=True,
+                outside_is_target=False,
+            )
+            return (
+                build_endpoint_evidence(
+                    classification,
+                    observation_id=f"obs-{index}-{wall_index}",
+                    timestamp_ns=stamp,
+                    which=which,
+                    pixel_uv=(400, 240),
+                    depth_m=3.0,
+                    odom_xyz_m=(x, self.WALL_OFFSETS[wall_index], 0.5),
+                    tf_lookup_stamp_ns=stamp,
+                    camera_info_stamp_ns=stamp,
+                    line_rmse_m=0.01,
+                    camera_odom_xyz_m=(index * 0.5, 0.0, 1.0),
+                    outside_odom_xyz_m=(outside_x, self.WALL_OFFSETS[wall_index], 0.5),
+                ),
+            )
+
+        estimate = estimate_field(
+            self._dataset(authoritative_evidence), EstimatorConfig(expected_wall_count=2)
+        )
+
+        self.assertTrue(
+            all(wall.endpoint_status == ("observed", "observed") for wall in estimate.walls)
+        )
 
     def test_axial_orientation_reversal_keeps_both_physical_ends_observed(self):
         case = make_parallel_wall_case(
