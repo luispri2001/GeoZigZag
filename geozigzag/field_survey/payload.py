@@ -195,6 +195,9 @@ def estimate_diagnostics(estimate: FieldEstimate) -> dict:
                 "normal_offset_m": wall.normal_offset_m,
                 "endpoints_enu_m": [list(point) for point in wall.endpoints_enu_m],
                 "endpoint_status": list(wall.endpoint_status),
+                "endpoint_provenance": [
+                    dict(record) for record in wall.endpoint_provenance
+                ],
                 "observation_count": wall.observation_count,
                 "mean_line_residual_m": wall.mean_residual_m,
                 "observed_coverage_intervals_m": [

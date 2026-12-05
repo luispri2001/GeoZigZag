@@ -17,6 +17,7 @@ from .models import (
 
 
 _MAX_REFINEMENT_ITERATIONS = 4
+_MIN_ENDPOINT_VIEW_POSE_SEPARATION_M = 0.25
 
 
 @dataclass(frozen=True)
@@ -454,6 +455,175 @@ def _point_coverage_intervals(points, along, maximum_gap_m):
     return tuple(intervals)
 
 
+def _classified_endpoint_claim(
+    evidence_items,
+    along,
+    normal,
+    normal_offset_m,
+    extreme_s_m,
+    terminal_sign,
+    endpoint_candidate_tolerance_m,
+    endpoint_support_consistency_tolerance_m,
+):
+    """Return a physical endpoint claim only when repeated views agree.
+
+    A claim needs at least two distinct captures whose terminal points agree
+    within the support-consistency tolerance, whose longitudinal position sits
+    at the wall track extreme, and whose boundary evidence shows the wall
+    surface ending rather than being clipped, occluded or merely re-segmented.
+    """
+    from .endpoints import (
+        ENDPOINT_CLASS_PHYSICAL_ENDPOINT,
+        MIN_DEPTH_BOUNDARY_M,
+        MIN_PIXEL_CLEARANCE_PX,
+        requests_color_mask,
+    )
+
+    usable = []
+    for item in evidence_items:
+        if item.endpoint_class != ENDPOINT_CLASS_PHYSICAL_ENDPOINT:
+            continue
+        if item.status != "observed" or item.visibility != "visible":
+            continue
+        if item.image_border_clearance_px < MIN_PIXEL_CLEARANCE_PX:
+            continue
+        if item.camera_odom_xyz_m is None or item.outside_odom_xyz_m is None:
+            continue
+        boundary = item.boundary_pair
+        inside_uv = boundary.get("inside_pixel_uv")
+        outside_uv = boundary.get("outside_pixel_uv")
+        inside_depth = boundary.get("inside_depth_m", item.depth_m)
+        outside_depth = boundary.get("outside_depth_m")
+        inside_rgb = boundary.get("inside_rgb")
+        outside_rgb = boundary.get("outside_rgb")
+        outside_clearance = boundary.get("outside_image_border_clearance_px", -1)
+        if (
+            not isinstance(inside_uv, (list, tuple))
+            or tuple(inside_uv) != tuple(item.pixel_uv)
+            or not isinstance(outside_uv, (list, tuple))
+        ):
+            continue
+        if (
+            isinstance(outside_clearance, bool)
+            or not isinstance(outside_clearance, int)
+            or outside_clearance < MIN_PIXEL_CLEARANCE_PX
+        ):
+            continue
+        if (
+            not isinstance(inside_depth, (int, float))
+            or not isinstance(outside_depth, (int, float))
+            or not math.isfinite(float(inside_depth))
+            or not math.isfinite(float(outside_depth))
+            or float(outside_depth) - float(inside_depth) < MIN_DEPTH_BOUNDARY_M
+        ):
+            continue
+        if requests_color_mask(inside_rgb) is not True or requests_color_mask(outside_rgb) is not False:
+            continue
+        offset = item.odom_xyz_m[0] * normal[0] + item.odom_xyz_m[1] * normal[1]
+        if abs(offset - normal_offset_m) > endpoint_candidate_tolerance_m:
+            continue
+        s_value = item.odom_xyz_m[0] * along[0] + item.odom_xyz_m[1] * along[1]
+        if abs(s_value - extreme_s_m) > endpoint_candidate_tolerance_m:
+            continue
+        # A reported physical edge cannot sit well inside the continuously
+        # observed wall support. Permit only a small penetration explained by
+        # that capture's stated endpoint uncertainty.
+        interior_distance = (
+            s_value - extreme_s_m
+            if terminal_sign < 0.0
+            else extreme_s_m - s_value
+        )
+        interior_slack = min(
+            endpoint_candidate_tolerance_m,
+            max(item.uncertainty_1sigma_m * 3.0, 0.02),
+        )
+        if interior_distance > interior_slack:
+            continue
+        outside_s = (
+            item.outside_odom_xyz_m[0] * along[0]
+            + item.outside_odom_xyz_m[1] * along[1]
+        )
+        if terminal_sign * (outside_s - s_value) <= 0.0:
+            continue
+        usable.append((s_value, item))
+    if len(usable) < 2:
+        return None
+    if len({item.timestamp_ns for _, item in usable}) < 2:
+        return None
+    if len({item.source_observation_id for _, item in usable}) < 2:
+        return None
+    points = [(item.odom_xyz_m[0], item.odom_xyz_m[1]) for _, item in usable]
+    spread = max(
+        (math.dist(first, second) for first, second in itertools.combinations(points, 2)),
+        default=0.0,
+    )
+    if spread > endpoint_support_consistency_tolerance_m:
+        return None
+    positions = [item.camera_odom_xyz_m[:2] for _, item in usable]
+    separation = max(
+        (
+            math.dist(first, second)
+            for first, second in itertools.combinations(positions, 2)
+        ),
+        default=0.0,
+    )
+    if separation < _MIN_ENDPOINT_VIEW_POSE_SEPARATION_M:
+        return None
+    sigma = max(item.uncertainty_1sigma_m for _, item in usable)
+    sigma = max(sigma, spread / 2.0)
+    if sigma > endpoint_candidate_tolerance_m:
+        return None
+    mean_s = sum(s_value for s_value, _ in usable) / len(usable)
+    point = (
+        mean_s * along[0] + normal_offset_m * normal[0],
+        mean_s * along[1] + normal_offset_m * normal[1],
+    )
+    return {
+        "point": point,
+        "s_m": mean_s,
+        "sigma_m": sigma,
+        "evidence": tuple(item for _, item in usable),
+        "method": "multi_view_visible_terminal_edge",
+    }
+
+
+def _endpoint_provenance_record(claim, candidate, extent_s_m, tolerance_m):
+    """Serialize one wall end into the validator's endpoint_provenance shape."""
+    if claim is not None:
+        evidence = []
+        for item in claim["evidence"]:
+            evidence.append(
+                {
+                    "evidence_type": "visible_terminal_edge",
+                    "source_observation_id": item.source_observation_id,
+                    "timestamp_ns": item.timestamp_ns,
+                    "pixel_uv": list(item.pixel_uv),
+                    "depth_m": item.depth_m,
+                    "odom_xyz_m": list(item.odom_xyz_m),
+                    "camera_odom_xyz_m": list(item.camera_odom_xyz_m),
+                    "outside_odom_xyz_m": list(item.outside_odom_xyz_m),
+                    "tf_lookup_stamp_ns": item.tf_lookup_stamp_ns,
+                    "camera_info_stamp_ns": item.camera_info_stamp_ns,
+                    "visibility": item.visibility,
+                    "boundary_pair": dict(item.boundary_pair),
+                    "image_border_clearance_px": item.image_border_clearance_px,
+                    "notes": item.notes,
+                }
+            )
+        return {
+            "status": "observed",
+            "method": claim["method"],
+            "uncertainty_1sigma_m": claim["sigma_m"],
+            "evidence": evidence,
+        }
+    return {
+        "status": "inferred",
+        "method": "insufficient_physical_endpoint_evidence",
+        "uncertainty_1sigma_m": tolerance_m,
+        "evidence": [],
+    }
+
+
 def _wall_estimate(
     group,
     angle_deg,
@@ -483,46 +653,46 @@ def _wall_estimate(
     coverage = _merge_intervals(observed_intervals, max_unobserved_gap_m)
     supported_start = min(interval[0] for interval in coverage)
     supported_end = max(interval[1] for interval in coverage)
-    endpoint_candidates = [
-        candidate
-        for item in group
-        for candidate in item.segment.endpoint_candidates_enu_m
-        if abs(candidate[0] * normal[0] + candidate[1] * normal[1] - normal_offset_m)
-        <= endpoint_candidate_tolerance_m
-    ]
-    candidate_values = [
-        (candidate[0] * along[0] + candidate[1] * along[1], candidate)
-        for candidate in endpoint_candidates
-    ]
-    start_candidate = min(
-        (
-            entry
-            for entry in candidate_values
-            if abs(entry[0] - start_m) <= endpoint_candidate_tolerance_m
-        ),
-        key=lambda entry: abs(entry[0] - start_m),
-        default=None,
+    has_classified_evidence = any(
+        item.segment.endpoint_evidence for item in group
     )
-    end_candidate = min(
-        (
-            entry
-            for entry in candidate_values
-            if abs(entry[0] - end_m) <= endpoint_candidate_tolerance_m
-        ),
-        key=lambda entry: abs(entry[0] - end_m),
-        default=None,
-    )
-    if (
-        start_candidate is not None
-        and start_candidate[0]
-        > supported_start + endpoint_support_consistency_tolerance_m
-    ):
+    start_claim = end_claim = None
+    if has_classified_evidence:
+        endpoint_items = [
+            evidence
+            for item in group
+            for evidence in item.segment.endpoint_evidence
+        ]
+        start_claim = _classified_endpoint_claim(
+            endpoint_items,
+            along,
+            normal,
+            normal_offset_m,
+            start_m,
+            -1.0,
+            endpoint_candidate_tolerance_m,
+            endpoint_support_consistency_tolerance_m,
+        )
+        end_claim = _classified_endpoint_claim(
+            endpoint_items,
+            along,
+            normal,
+            normal_offset_m,
+            end_m,
+            1.0,
+            endpoint_candidate_tolerance_m,
+            endpoint_support_consistency_tolerance_m,
+        )
+        start_candidate = (
+            (start_claim["s_m"], start_claim["point"]) if start_claim else None
+        )
+        end_candidate = (
+            (end_claim["s_m"], end_claim["point"]) if end_claim else None
+        )
+    else:
+        # Legacy 2D coordinates have no boundary class, raw-frame reference,
+        # or uncertainty. They may not establish an observed physical end.
         start_candidate = None
-    if (
-        end_candidate is not None
-        and end_candidate[0]
-        < supported_end - endpoint_support_consistency_tolerance_m
-    ):
         end_candidate = None
     start_extent_m = (
         min(start_m, start_candidate[0])
@@ -554,6 +724,20 @@ def _wall_estimate(
         start_extent_m,
         end_extent_m,
     )
+    provenance = (
+        _endpoint_provenance_record(
+            start_claim,
+            start_candidate,
+            start_extent_m,
+            endpoint_candidate_tolerance_m,
+        ),
+        _endpoint_provenance_record(
+            end_claim,
+            end_candidate,
+            end_extent_m,
+            endpoint_candidate_tolerance_m,
+        ),
+    )
     return WallEstimate(
         normal_offset_m=normal_offset_m,
         endpoints_enu_m=(tuple(start_point), tuple(end_point)),
@@ -565,6 +749,7 @@ def _wall_estimate(
         observation_count=len(group),
         mean_residual_m=group_fit.rmse_m,
         observed_coverage_intervals_m=coverage,
+        endpoint_provenance=provenance,
     )
 
 

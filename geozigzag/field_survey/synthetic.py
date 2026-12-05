@@ -6,7 +6,14 @@ import math
 import random
 from dataclasses import dataclass
 
-from .models import Point2, PointLL, SurveyDataset, TimedRobotPose, WallSegmentObservation
+from .models import (
+    EndpointEvidence,
+    Point2,
+    PointLL,
+    SurveyDataset,
+    TimedRobotPose,
+    WallSegmentObservation,
+)
 
 
 @dataclass(frozen=True)
@@ -44,7 +51,7 @@ def make_parallel_wall_case(
     endpoint_evidence: bool = True,
     origin_wgs84: PointLL = (42.0, -5.0),
 ) -> SyntheticCase:
-    """Create segmented, noisy 3D points in local ENU without exposing truth."""
+    """Create noisy local points and explicitly synthetic endpoint fixtures."""
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError("Synthetic seed must be an integer.")
     if isinstance(wall_count, bool) or not isinstance(wall_count, int) or wall_count < 2:
@@ -157,12 +164,74 @@ def make_parallel_wall_case(
                         + rng.gauss(0.0, noise_std_m),
                     )
                 )
+            endpoint_evidence_items = []
+            endpoint_sides = []
+            if endpoint_evidence and frame_index < min(3, interval_count):
+                endpoint_sides.append(("local_start", start))
+            if endpoint_evidence and frame_index >= max(0, interval_count - 3):
+                endpoint_sides.append(("local_end", wall_length_m / 2.0))
+            for side_index, (which, terminal_s) in enumerate(endpoint_sides):
+                u = 200 + wall_index * 20 + frame_index % 10
+                v = 180 + wall_index * 10 + side_index * 2
+                outside_u = u - 1 if which == "local_start" else u + 1
+                inside_depth_m = 2.0
+                outside_depth_m = 3.0
+                endpoint_xy = (
+                    offset * normal[0] + terminal_s * along[0]
+                    + rng.gauss(0.0, noise_std_m),
+                    offset * normal[1] + terminal_s * along[1]
+                    + rng.gauss(0.0, noise_std_m),
+                )
+                outside_s = terminal_s - 0.2 if which == "local_start" else terminal_s + 0.2
+                outside_xy = (
+                    offset * normal[0] + outside_s * along[0],
+                    offset * normal[1] + outside_s * along[1],
+                )
+                clearance = min(u, v, 639 - u, 479 - v)
+                outside_clearance = min(
+                    outside_u, v, 639 - outside_u, 479 - v
+                )
+                sigma = min(max(math.hypot(noise_std_m, 0.02), 0.02), 0.15)
+                endpoint_evidence_items.append(
+                    EndpointEvidence(
+                        endpoint_class="physical_endpoint",
+                        status="observed",
+                        uncertainty_1sigma_m=sigma,
+                        source_observation_id=(
+                            f"wall-{wall_index + 1}-frame-{frame_index + 1}"
+                        ),
+                        timestamp_ns=stamp,
+                        pixel_uv=(u, v),
+                        depth_m=inside_depth_m,
+                        odom_xyz_m=(*endpoint_xy, 0.5),
+                        tf_lookup_stamp_ns=stamp,
+                        camera_info_stamp_ns=stamp,
+                        visibility="visible",
+                        boundary_pair={
+                            "inside_pixel_uv": [u, v],
+                            "outside_pixel_uv": [outside_u, v],
+                            "inside_depth_m": inside_depth_m,
+                            "outside_depth_m": outside_depth_m,
+                            "inside_rgb": [230, 120, 20],
+                            "outside_rgb": [120, 120, 120],
+                            "outside_image_border_clearance_px": outside_clearance,
+                            "image_width_px": 640,
+                            "image_height_px": 480,
+                        },
+                        image_border_clearance_px=clearance,
+                        which=which,
+                        notes="synthetic_fixture_endpoint",
+                        camera_odom_xyz_m=(*robot_position, 1.0),
+                        outside_odom_xyz_m=(*outside_xy, 0.5),
+                    )
+                )
             segments.append(
                 WallSegmentObservation(
                     observation_id=f"wall-{wall_index + 1}-frame-{frame_index + 1}",
                     timestamp_ns=stamp,
                     points_enu_m=tuple(points),
                     endpoint_candidates_enu_m=tuple(endpoint_candidates),
+                    endpoint_evidence=tuple(endpoint_evidence_items),
                 )
             )
 

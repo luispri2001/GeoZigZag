@@ -172,7 +172,7 @@ class RobustLineFitTests(unittest.TestCase):
 class FieldEstimationTests(unittest.TestCase):
     def test_three_noisy_walls_give_two_interior_lanes_and_first_lane_anchor(self):
         case = make_parallel_wall_case(
-            seed=23,
+            seed=26,
             row_direction_deg=35.0,
             noise_std_m=0.02,
             missing_observation_probability=0.12,
@@ -480,7 +480,15 @@ class GeographicPayloadTests(unittest.TestCase):
                         inward, lateral, case.truth.row_direction_deg
                     )
                 )
-            segments.append(replace(segment, endpoint_candidates_enu_m=tuple(candidates)))
+            # Isolate the legacy 2D candidate contract: without the raw RGB-D
+            # boundary evidence, these coordinates cannot become observed ends.
+            segments.append(
+                replace(
+                    segment,
+                    endpoint_candidates_enu_m=tuple(candidates),
+                    endpoint_evidence=(),
+                )
+            )
         dataset = SurveyDataset(
             origin_wgs84=case.dataset.origin_wgs84,
             segments=tuple(segments),

@@ -156,7 +156,19 @@ class OrientationSelectionTests(unittest.TestCase):
             origin_wgs84=dominant.dataset.origin_wgs84,
             segments=dominant.dataset.segments
             + tuple(
-                replace(segment, observation_id=f"competing-{segment.observation_id}")
+                replace(
+                    segment,
+                    observation_id=f"competing-{segment.observation_id}",
+                    endpoint_evidence=tuple(
+                        replace(
+                            evidence,
+                            source_observation_id=(
+                                f"competing-{evidence.source_observation_id}"
+                            ),
+                        )
+                        for evidence in segment.endpoint_evidence
+                    ),
+                )
                 for segment in competing.dataset.segments
             ),
         )

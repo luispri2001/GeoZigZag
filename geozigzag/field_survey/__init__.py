@@ -1,6 +1,7 @@
 """Offline field survey geometry, independent of ROS and sensor drivers."""
 
 from .models import (
+    EndpointEvidence,
     EstimatorConfig,
     PlannerSettings,
     SurveyDataset,
@@ -9,6 +10,7 @@ from .models import (
 )
 
 __all__ = [
+    "EndpointEvidence",
     "EstimatorConfig",
     "PlannerSettings",
     "SurveyDataset",
