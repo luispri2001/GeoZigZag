@@ -85,6 +85,13 @@ class EndpointEvidence:
     notes: str = ""
     camera_odom_xyz_m: Point3 | None = None
     outside_odom_xyz_m: Point3 | None = None
+    # Colour-mask provenance. ``mask_source`` records whether the decisions
+    # came from an authoritative mask (for example OpenCV) or from the
+    # pure-Python approximation, so the estimator can consume the same decision
+    # instead of silently recomputing it from RGB.
+    mask_source: str | None = None
+    inside_is_target: bool | None = None
+    outside_is_target: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.endpoint_class, str) or not self.endpoint_class.strip():
@@ -252,6 +259,19 @@ class EndpointEvidence:
             )
         object.__setattr__(self, "uncertainty_1sigma_m", float(self.uncertainty_1sigma_m))
         object.__setattr__(self, "depth_m", float(self.depth_m))
+        if self.mask_source is not None:
+            if self.mask_source not in {"rgb_approximation", "authoritative"}:
+                raise ValueError(
+                    "Endpoint mask source must be 'rgb_approximation', 'authoritative' or None."
+                )
+        for label, decision in (
+            ("inside", self.inside_is_target),
+            ("outside", self.outside_is_target),
+        ):
+            if decision is not None and not isinstance(decision, bool):
+                raise ValueError(
+                    f"Endpoint {label} mask decision must be a bool or None."
+                )
         object.__setattr__(
             self, "image_border_clearance_px", int(self.image_border_clearance_px)
         )

@@ -517,7 +517,16 @@ def _classified_endpoint_claim(
             or float(outside_depth) - float(inside_depth) < MIN_DEPTH_BOUNDARY_M
         ):
             continue
-        if requests_color_mask(inside_rgb) is not True or requests_color_mask(outside_rgb) is not False:
+        # Consume the mask decision recorded with the evidence. An authoritative
+        # OpenCV decision must not be replaced by the pure-Python approximation
+        # here, because the two can disagree exactly on a hue threshold.
+        if item.inside_is_target is not None and item.outside_is_target is not None:
+            inside_decision = item.inside_is_target
+            outside_decision = item.outside_is_target
+        else:
+            inside_decision = requests_color_mask(inside_rgb)
+            outside_decision = requests_color_mask(outside_rgb)
+        if inside_decision is not True or outside_decision is not False:
             continue
         offset = item.odom_xyz_m[0] * normal[0] + item.odom_xyz_m[1] * normal[1]
         if abs(offset - normal_offset_m) > endpoint_candidate_tolerance_m:
@@ -607,6 +616,9 @@ def _endpoint_provenance_record(claim, candidate, extent_s_m, tolerance_m):
                     "visibility": item.visibility,
                     "boundary_pair": dict(item.boundary_pair),
                     "image_border_clearance_px": item.image_border_clearance_px,
+                    "mask_source": item.mask_source,
+                    "inside_is_target": item.inside_is_target,
+                    "outside_is_target": item.outside_is_target,
                     "notes": item.notes,
                 }
             )

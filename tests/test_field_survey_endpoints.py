@@ -4,6 +4,8 @@ import math
 import unittest
 from dataclasses import replace
 
+import numpy as np
+
 from geozigzag.field_survey.endpoints import (
     ENDPOINT_CLASS_IMAGE_BOUNDARY,
     ENDPOINT_CLASS_OCCLUSION_BOUNDARY,
@@ -16,6 +18,7 @@ from geozigzag.field_survey.endpoints import (
     classify_terminal,
     endpoint_uncertainty,
     image_border_clearance,
+    normalize_mask_decision,
     physical_endpoint_candidates,
     requests_color_mask,
 )
@@ -103,6 +106,83 @@ class ColorMaskTests(unittest.TestCase):
         self.assertIsNone(requests_color_mask(None))
 
 
+class MaskDecisionNormalizationTests(unittest.TestCase):
+    def test_python_bools_pass_through(self):
+        self.assertIs(normalize_mask_decision(True), True)
+        self.assertIs(normalize_mask_decision(False), False)
+
+    def test_none_means_no_decision(self):
+        self.assertIsNone(normalize_mask_decision(None))
+
+    def test_opencv_uint8_mask_values_are_accepted(self):
+        # OpenCV masks are uint8 0/255, not Python bools.
+        self.assertIs(normalize_mask_decision(np.uint8(255)), True)
+        self.assertIs(normalize_mask_decision(np.uint8(0)), False)
+
+    def test_numpy_boolean_scalars_are_accepted(self):
+        self.assertIs(normalize_mask_decision(np.bool_(True)), True)
+        self.assertIs(normalize_mask_decision(np.bool_(False)), False)
+
+    def test_plain_integers_zero_and_one_are_accepted(self):
+        self.assertIs(normalize_mask_decision(1), True)
+        self.assertIs(normalize_mask_decision(0), False)
+
+    def test_malformed_values_are_rejected(self):
+        for value in (2, 128, 1.5, "true", object()):
+            with self.assertRaises(ValueError):
+                normalize_mask_decision(value)
+
+    def test_opencv_uint8_decision_is_not_a_false_segmentation_boundary(self):
+        # A genuine transition expressed as uint8 255/0 must classify as a
+        # physical endpoint, not as a segmentation artefact.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=np.uint8(255),
+            outside_is_target=np.uint8(0),
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_PHYSICAL_ENDPOINT)
+        self.assertEqual(result["status"], "observed")
+        self.assertEqual(result["mask_source"], "authoritative")
+        self.assertIs(result["inside_is_target"], True)
+        self.assertIs(result["outside_is_target"], False)
+
+    def test_numpy_bool_decision_is_not_a_false_segmentation_boundary(self):
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=np.bool_(True),
+            outside_is_target=np.bool_(False),
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_PHYSICAL_ENDPOINT)
+        self.assertEqual(result["mask_source"], "authoritative")
+
+    def test_approximation_path_is_labelled(self):
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+        )
+        self.assertEqual(result["mask_source"], "rgb_approximation")
+
+
 class BorderClearanceTests(unittest.TestCase):
     def test_clearance_measures_nearest_border(self):
         self.assertEqual(image_border_clearance(0, 240, WIDTH, HEIGHT), 0)
@@ -150,6 +230,83 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result["status"], "observed")
         self.assertEqual(result["visibility"], "visible")
         self.assertEqual(result["boundary_pair"]["outside_pixel_uv"], [401, 240])
+
+    def test_caller_supplied_mask_decision_overrides_the_approximation(self):
+        # A caller that owns an authoritative colour mask (OpenCV) must be able
+        # to supply the decision, because the pure-Python approximation can
+        # disagree with OpenCV exactly on a hue threshold boundary.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=True,
+            outside_is_target=False,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_PHYSICAL_ENDPOINT)
+        self.assertEqual(result["status"], "observed")
+
+    def test_caller_supplied_mask_decision_can_downgrade_to_segmentation(self):
+        # The authoritative mask says the colour did not transition, so the
+        # terminal is a segmentation artefact even though the depth step is
+        # large enough for a physical endpoint.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=True,
+            outside_is_target=True,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_SEGMENTATION_BOUNDARY)
+        self.assertNotEqual(result["status"], "observed")
+
+    def test_partial_mask_injection_never_discards_an_authoritative_negative(self):
+        # The review's contradictory case: an explicit negative inside decision
+        # plus orange/grey RGB and a large depth step. Recomputing the missing
+        # side would discard the negative and false-promote a physical endpoint.
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=False,
+            outside_is_target=None,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_UNKNOWN)
+        self.assertNotEqual(result["status"], "observed")
+        self.assertIn("partial_authoritative_mask_decision", result["reasons"])
+        self.assertIs(result["inside_is_target"], False)
+        self.assertIsNone(result["outside_is_target"])
+
+    def test_partial_mask_injection_with_a_positive_side_stays_unknown(self):
+        result = classify_terminal(
+            inside_uv=(400, 240),
+            reference_uv=(390, 240),
+            inside_rgb=ORANGE,
+            inside_depth_m=3.0,
+            outside_rgb=GREY,
+            outside_depth_m=6.0,
+            width=WIDTH,
+            height=HEIGHT,
+            inside_is_target=True,
+        )
+        self.assertEqual(result["endpoint_class"], ENDPOINT_CLASS_UNKNOWN)
+        self.assertNotEqual(result["status"], "observed")
+        self.assertIs(result["inside_is_target"], True)
+        self.assertIsNone(result["outside_is_target"])
 
     def test_occlusion_boundary_when_surface_behind_is_nearer(self):
         result = classify_terminal(
@@ -799,6 +956,107 @@ class EstimatorEndpointPromotionTests(unittest.TestCase):
                 self.assertGreaterEqual(
                     item["image_border_clearance_px"], MIN_PIXEL_CLEARANCE_PX
                 )
+
+    def test_authoritative_mask_decision_survives_estimator_promotion(self):
+        # The RGB samples are deliberately ambiguous for the approximation: the
+        # inside pixel is grey and the outside pixel is orange, so recomputing
+        # the mask from RGB would reject the evidence. The authoritative
+        # decisions recorded with the evidence must be consumed instead.
+        def evidence(index, stamp, wall_index):
+            if index not in (0, 1, 4, 5):
+                return ()
+            which = "local_start" if index < 2 else "local_end"
+            x = -self.SPAN_M if index < 2 else self.SPAN_M
+            item = _evidence(
+                observation_id=f"obs-{index}-{wall_index}",
+                timestamp_ns=stamp,
+                which=which,
+                odom_xyz_m=(x, self.WALL_OFFSETS[wall_index], 0.5),
+                camera_odom_xyz_m=(index * 0.5, 0.0, 1.0),
+            )
+            boundary = dict(item.boundary_pair)
+            boundary["inside_rgb"] = [120, 120, 120]
+            boundary["outside_rgb"] = [230, 120, 20]
+            return (
+                replace(
+                    item,
+                    boundary_pair=boundary,
+                    mask_source="authoritative",
+                    inside_is_target=True,
+                    outside_is_target=False,
+                ),
+            )
+
+        estimate = estimate_field(
+            self._dataset(evidence), EstimatorConfig(expected_wall_count=2)
+        )
+        statuses = {wall.endpoint_status for wall in estimate.walls}
+        self.assertIn(("observed", "observed"), statuses)
+
+    def test_approximation_is_used_when_no_mask_decision_was_recorded(self):
+        # Same ambiguous RGB, but no recorded decision: the approximation must
+        # reject it, so the endpoint stays inferred.
+        def evidence(index, stamp, wall_index):
+            if index not in (0, 1, 4, 5):
+                return ()
+            which = "local_start" if index < 2 else "local_end"
+            x = -self.SPAN_M if index < 2 else self.SPAN_M
+            item = _evidence(
+                observation_id=f"obs-{index}-{wall_index}",
+                timestamp_ns=stamp,
+                which=which,
+                odom_xyz_m=(x, self.WALL_OFFSETS[wall_index], 0.5),
+                camera_odom_xyz_m=(index * 0.5, 0.0, 1.0),
+            )
+            boundary = dict(item.boundary_pair)
+            boundary["inside_rgb"] = [120, 120, 120]
+            boundary["outside_rgb"] = [230, 120, 20]
+            return (replace(item, boundary_pair=boundary),)
+
+        estimate = estimate_field(
+            self._dataset(evidence), EstimatorConfig(expected_wall_count=2)
+        )
+        for wall in estimate.walls:
+            self.assertNotEqual(wall.endpoint_status, ("observed", "observed"))
+
+    def test_mask_provenance_is_serialized_in_diagnostics(self):
+        def evidence(index, stamp, wall_index):
+            if index not in (0, 1, 4, 5):
+                return ()
+            which = "local_start" if index < 2 else "local_end"
+            x = -self.SPAN_M if index < 2 else self.SPAN_M
+            item = _evidence(
+                observation_id=f"obs-{index}-{wall_index}",
+                timestamp_ns=stamp,
+                which=which,
+                odom_xyz_m=(x, self.WALL_OFFSETS[wall_index], 0.5),
+                camera_odom_xyz_m=(index * 0.5, 0.0, 1.0),
+            )
+            return (
+                replace(
+                    item,
+                    mask_source="authoritative",
+                    inside_is_target=True,
+                    outside_is_target=False,
+                ),
+            )
+
+        estimate = estimate_field(
+            self._dataset(evidence), EstimatorConfig(expected_wall_count=2)
+        )
+        diagnostics = estimate_diagnostics(estimate)
+        observed = [
+            record
+            for wall in diagnostics["walls"]
+            for record in wall["endpoint_provenance"]
+            if record["status"] == "observed"
+        ]
+        self.assertTrue(observed)
+        for record in observed:
+            for item in record["evidence"]:
+                self.assertEqual(item["mask_source"], "authoritative")
+                self.assertIs(item["inside_is_target"], True)
+                self.assertIs(item["outside_is_target"], False)
 
 
 if __name__ == "__main__":
