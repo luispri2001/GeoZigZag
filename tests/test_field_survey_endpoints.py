@@ -487,6 +487,64 @@ class EstimatorEndpointPromotionTests(unittest.TestCase):
             robot_poses=tuple(poses),
         )
 
+    def test_outside_support_alignment_gate_does_not_inflate_repeated_view_spread(self):
+        candidate_x = {0: 2.50, 1: 2.54, 2: 2.62}
+
+        def evidence(index, stamp, wall_index):
+            if index not in candidate_x:
+                return ()
+            x = candidate_x[index]
+            return (
+                _evidence(
+                    observation_id=f"obs-{index}-{wall_index}",
+                    timestamp_ns=stamp,
+                    which="local_end",
+                    odom_xyz_m=(x, self.WALL_OFFSETS[wall_index], 0.5),
+                    camera_odom_xyz_m=(index * 0.5, 0.0, 1.0),
+                ),
+            )
+
+        estimate = estimate_field(
+            self._dataset(evidence),
+            EstimatorConfig(expected_wall_count=2),
+        )
+
+        for wall in estimate.walls:
+            self.assertEqual(wall.endpoint_status[1], "observed")
+            evidence_ids = {
+                item["source_observation_id"]
+                for item in wall.endpoint_provenance[1]["evidence"]
+            }
+            self.assertEqual(len(evidence_ids), 2)
+            self.assertTrue(
+                all(item_id.split("-")[1] in {"0", "1"} for item_id in evidence_ids)
+            )
+
+    def test_lateral_support_misalignment_cannot_promote_physical_endpoint(self):
+        candidate_x = {0: 2.50, 1: 2.54}
+
+        def evidence(index, stamp, wall_index):
+            if index not in candidate_x:
+                return ()
+            x = candidate_x[index]
+            return (
+                _evidence(
+                    observation_id=f"obs-{index}-{wall_index}",
+                    timestamp_ns=stamp,
+                    which="local_end",
+                    odom_xyz_m=(x, self.WALL_OFFSETS[wall_index] + 0.12, 0.5),
+                    camera_odom_xyz_m=(index * 0.5, 0.0, 1.0),
+                ),
+            )
+
+        estimate = estimate_field(
+            self._dataset(evidence),
+            EstimatorConfig(expected_wall_count=2),
+        )
+
+        for wall in estimate.walls:
+            self.assertEqual(wall.endpoint_status[1], "inferred")
+
     def test_repeated_physical_evidence_promotes_endpoint(self):
         def evidence(index, stamp, wall_index):
             if index not in (0, 1, 4, 5):

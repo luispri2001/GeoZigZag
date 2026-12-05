@@ -523,7 +523,20 @@ def _classified_endpoint_claim(
         if abs(offset - normal_offset_m) > endpoint_candidate_tolerance_m:
             continue
         s_value = item.odom_xyz_m[0] * along[0] + item.odom_xyz_m[1] * along[1]
-        if abs(s_value - extreme_s_m) > endpoint_candidate_tolerance_m:
+        # Candidate-to-support alignment is a strict 2D gate, separate from the
+        # looser per-candidate uncertainty tolerance. Axial and lateral error
+        # both matter when assigning a boundary to this support endpoint.
+        support_alignment_tolerance_m = min(
+            endpoint_candidate_tolerance_m,
+            endpoint_support_consistency_tolerance_m,
+        )
+        if abs(s_value - extreme_s_m) > support_alignment_tolerance_m:
+            continue
+        support_alignment_error_m = math.hypot(
+            s_value - extreme_s_m,
+            offset - normal_offset_m,
+        )
+        if support_alignment_error_m > support_alignment_tolerance_m:
             continue
         # A reported physical edge cannot sit well inside the continuously
         # observed wall support. Permit only a small penetration explained by
