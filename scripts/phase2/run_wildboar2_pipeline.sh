@@ -55,7 +55,7 @@ if [[ -n "$from_jetson" ]]; then
   fi
   echo "[wildboar2] Copying read-only rosbag (${remote_kb} KiB) from $jetson_host:$from_jetson -> $dest_dir" >&2
   scp -r -p "$jetson_host:$from_jetson" "$dest_dir"
-  chmod 444 "$dest_dir"/* || true
+  find "$dest_dir" -type f -exec chmod 444 {} + || true
   pass_args+=(--bag "$dest_dir")
 fi
 

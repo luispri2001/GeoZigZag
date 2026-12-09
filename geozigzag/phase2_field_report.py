@@ -150,8 +150,10 @@ def generate_field_evaluation_report(
         for w in geom.get("walls", []):
             st = w.get("endpoint_status", ["inferred", "inferred"])
             unc = w.get("endpoint_uncertainty_1sigma_m", [None, None])
+            s_unc_txt = f"`{unc[0]:.3f}` m" if unc[0] is not None else "`n/a (inferred)`"
+            e_unc_txt = f"`{unc[1]:.3f}` m" if unc[1] is not None else "`n/a (inferred)`"
             lines.append(
-                f"| W{w['wall_index']} | `{st[0]}` (σ=`{unc[0]:.3f}` m) | `{st[1]}` (σ=`{unc[1]:.3f}` m) |"
+                f"| W{w['wall_index']} | `{st[0]}` (σ={s_unc_txt}) | `{st[1]}` (σ={e_unc_txt}) |"
             )
     else:
         lines.append("- No hay paredes aceptadas sobre las que evaluar extremos físicos.")
@@ -180,12 +182,13 @@ def generate_field_evaluation_report(
         lines.extend([
             "```json",
             json.dumps({
+                "frame_id": planner_req.get("frame_id"),
                 "row_spacing_m": planner_req.get("row_spacing_m"),
                 "row_direction_deg": planner_req.get("row_direction_deg"),
                 "lane_count": planner_req.get("lane_count"),
                 "point_spacing_m": planner_req.get("point_spacing_m"),
                 "start_corner": planner_req.get("start_corner"),
-                "crop_wall_count": len(planner_req.get("crop_walls", [])),
+                "crop_wall_count": len(planner_req.get("crop_walls_xy") or planner_req.get("crop_walls") or []),
                 "robot": planner_req.get("robot"),
             }, indent=2),
             "```",

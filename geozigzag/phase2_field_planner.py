@@ -1,14 +1,14 @@
-"""Data-driven field geometry estimation and GeoZigZag planner integration."""
+"""Data-driven field geometry estimation and local-metric GeoZigZag planner integration."""
 
 from __future__ import annotations
 
 import json
 import math
 import statistics
+from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
-
-from shapely.geometry import LineString
 
 from .field_survey.estimator import (
     _axial_difference_deg,
@@ -18,13 +18,9 @@ from .field_survey.estimator import (
     _point_coverage_intervals,
 )
 from .field_survey.geography import point_from_row_coordinates, row_basis
-from .field_survey.models import EndpointEvidence, PlannerSettings
-from .geometry import ll_to_xy, xy_to_ll
-from .phase2_pipeline import parameter_record
-from .robot import RobotProfile
-from .robot_coverage import coverage_request
-
-NEUTRAL_ORIGIN_WGS84 = (42.6, -5.57)
+from .field_survey.models import EndpointEvidence
+from .phase2_contracts import parameter_record
+from .robot_coverage import local_coverage_request
 
 
 def _point_projection(point: list[float] | tuple[float, ...], axis: tuple[float, float]) -> float:
@@ -57,6 +53,21 @@ def _load_observations_points(observations_jsonl: Path | None) -> dict[str, list
     return result
 
 
+def _extract_observation_points(
+    record: dict[str, Any],
+    obs_points_map: dict[str, list[tuple[float, float, float]]] | None = None,
+) -> list[tuple[float, float, float]]:
+    obs_id = str(record.get("observation_id", ""))
+    pts = obs_points_map.get(obs_id) if obs_points_map else None
+    if pts:
+        return pts
+    return [
+        (float(e["point_odom_xy"][0]), float(e["point_odom_xy"][1]), 0.0)
+        for e in record.get("endpoint_extrema", [])
+        if isinstance(e.get("point_odom_xy"), (list, tuple))
+    ]
+
+
 def _discover_orientation_families(
     records: list[dict[str, Any]],
     *,
@@ -64,6 +75,7 @@ def _discover_orientation_families(
     offset_cluster_gap_m: float,
     minimum_observations_per_wall: int,
     min_wall_span_m: float,
+    obs_points_map: dict[str, list[tuple[float, float, float]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Find distinct parallel-wall orientation families without presupposing direction or count."""
     if not records:
@@ -76,19 +88,17 @@ def _discover_orientation_families(
         ]
         if len(members) < minimum_observations_per_wall * 2:
             return None
-        _, normal = row_basis(angle_deg)
-        along, _ = row_basis(angle_deg)
+        along, normal = row_basis(angle_deg)
         with_offset = []
         for r in members:
-            extrema = r.get("endpoint_extrema", [])
-            pts = [e.get("point_odom_xy") for e in extrema if isinstance(e.get("point_odom_xy"), (list, tuple))]
+            pts = _extract_observation_points(r, obs_points_map)
             if pts:
                 off = statistics.median(_point_projection(p, normal) for p in pts)
             else:
                 off = float(r["normal_offset_local_odom_m"])
-            with_offset.append((off, r))
+            with_offset.append((off, pts, r))
         with_offset.sort(key=lambda item: item[0])
-        clusters: list[list[tuple[float, dict[str, Any]]]] = []
+        clusters: list[list[tuple[float, list[tuple[float, float, float]], dict[str, Any]]]] = []
         for item in with_offset:
             if not clusters or item[0] - clusters[-1][0][0] > offset_cluster_gap_m:
                 clusters.append([item])
@@ -98,12 +108,7 @@ def _discover_orientation_families(
         for grp in clusters:
             if len(grp) < minimum_observations_per_wall:
                 continue
-            s_vals = [
-                _point_projection(e["point_odom_xy"], along)
-                for _, r in grp
-                for e in r.get("endpoint_extrema", [])
-                if isinstance(e.get("point_odom_xy"), (list, tuple))
-            ]
+            s_vals = [_point_projection(p, along) for _, pts, _ in grp for p in pts]
             span = (max(s_vals) - min(s_vals)) if s_vals else 0.0
             if span >= min_wall_span_m:
                 valid_clusters.append((grp, span))
@@ -115,7 +120,7 @@ def _discover_orientation_families(
             sum(
                 _axial_difference_deg(float(r["direction_deg_local_odom"]), angle_deg) ** 2
                 for grp, _ in valid_clusters
-                for _, r in grp
+                for _, _, r in grp
             )
             / total_obs
         )
@@ -195,18 +200,27 @@ def _build_evidence_objects(record: dict[str, Any]) -> list[EndpointEvidence]:
     return items
 
 
-def estimate_field_and_plan(
+def _configured_planner_parameters(planner_cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "clearance_m": parameter_record(float(planner_cfg.get("clearance_m", 0.30)), "configured", "configuration.planner.clearance_m"),
+        "headland_m": parameter_record(float(planner_cfg.get("headland_m", 0.50)), "configured", "configuration.planner.headland_m"),
+        "point_spacing_m": parameter_record(float(planner_cfg.get("point_spacing_m", 0.50)), "configured", "configuration.planner.point_spacing_m"),
+        "lateral_field_margin_m": parameter_record(float(planner_cfg.get("lateral_field_margin_m", 0.75)), "configured", "configuration.planner.lateral_field_margin_m"),
+        "robot_kind": parameter_record(str(planner_cfg.get("robot_kind", "differential")), "configured", "configuration.planner.robot_kind"),
+        "wheelbase_m": parameter_record(float(planner_cfg.get("wheelbase_m", 1.0)), "configured", "configuration.planner.wheelbase_m"),
+        "max_steering_deg": parameter_record(float(planner_cfg.get("max_steering_deg", 35.0)), "configured", "configuration.planner.max_steering_deg"),
+        "start_corner": parameter_record(str(planner_cfg.get("start_corner", "se")), "configured", "configuration.planner.start_corner"),
+    }
+
+
+def estimate_field_geometry(
     frame_processing: dict[str, Any],
     *,
     config: dict[str, Any],
     observations_jsonl: Path | None = None,
     odom_poses: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """Reconstruct crop walls from RGB-D observations and call GeoZigZag planner.
-
-    Distinguishes ``detected``, ``inferred``, and ``configured`` parameters and
-    abstains cleanly when field evidence is insufficient or ambiguous.
-    """
+    """Reconstruct parallel crop walls and uncertainties in local metric odom coordinates."""
     recon_cfg = config.get("reconstruction", {})
     planner_cfg = config.get("planner", {})
 
@@ -224,7 +238,13 @@ def estimate_field_and_plan(
     endpoint_cons_tol_m = float(recon_cfg.get("endpoint_group_gap_m", 0.10))
     max_unobserved_gap_m = float(recon_cfg.get("max_unobserved_gap_m", 0.75))
 
-    # Compute robot travel from odom poses if supplied
+    configured_params = _configured_planner_parameters(planner_cfg)
+    base_params = lambda det=None, inf=None, cfg=None: {
+        "detected": det or {},
+        "inferred": inf or {},
+        "configured": cfg if cfg is not None else dict(configured_params),
+    }
+
     survey_travel_m = None
     if odom_poses and len(odom_poses) >= 2:
         survey_travel_m = sum(
@@ -232,7 +252,7 @@ def estimate_field_and_plan(
             for a, b in zip(odom_poses, odom_poses[1:])
         )
 
-    base_diagnostics = {
+    base_diagnostics: dict[str, Any] = {
         "total_line_observations": len(raw_records),
         "survey_travel_m": survey_travel_m,
         "minimum_survey_travel_m": min_survey_travel_m,
@@ -246,7 +266,7 @@ def estimate_field_and_plan(
                 f"{min_survey_travel_m:.2f} m required to observe field rows."
             ),
             "diagnostics": base_diagnostics,
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+            "parameters_by_status": base_params(),
         }
 
     configured_axis = recon_cfg.get("row_direction_deg")
@@ -258,6 +278,7 @@ def estimate_field_and_plan(
         offset_cluster_gap_m=offset_gap,
         minimum_observations_per_wall=min_obs_wall,
         min_wall_span_m=min_wall_span_m,
+        obs_points_map=obs_points_map,
     )
     base_diagnostics["orientation_families"] = families
 
@@ -267,7 +288,7 @@ def estimate_field_and_plan(
                 "status": "ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY",
                 "reason": "No parallel multi-wall orientation family met minimum observation and span thresholds.",
                 "diagnostics": base_diagnostics,
-                "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+                "parameters_by_status": base_params(),
             }
         if len(families) >= 2:
             top, second = families[0], families[1]
@@ -280,7 +301,7 @@ def estimate_field_and_plan(
                         f"({second['observation_count']} obs) are within ambiguity margin."
                     ),
                     "diagnostics": base_diagnostics,
-                    "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+                    "parameters_by_status": base_params(),
                 }
         row_direction_deg = float(families[0]["angle_deg"])
         direction_spread_deg = float(families[0]["angular_spread_deg"])
@@ -289,33 +310,38 @@ def estimate_field_and_plan(
         row_direction_deg = float(configured_axis) % 180.0
         direction_spread_deg = None
         direction_status = "configured"
+        configured_params["row_direction_deg"] = parameter_record(
+            float(row_direction_deg),
+            "configured",
+            "configuration.reconstruction.row_direction_deg",
+        )
 
-    # Filter observations belonging to the selected orientation
     selected = [
         r for r in raw_records
         if _axial_difference_deg(float(r["direction_deg_local_odom"]), row_direction_deg) <= orientation_tol
     ]
     if len(selected) < min_obs_wall * 2:
+        det_partial = {}
+        if direction_status == "detected":
+            det_partial["row_direction_deg"] = parameter_record(
+                float(row_direction_deg),
+                "detected",
+                "data-driven parallel wall orientation consensus",
+                method="angular consensus over RGB-D line segments",
+                uncertainty=float(direction_spread_deg or 0.0),
+            )
         return {
             "status": "ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY",
             "reason": f"Only {len(selected)} observations match row direction {row_direction_deg:.2f} deg.",
             "diagnostics": base_diagnostics,
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+            "parameters_by_status": base_params(det=det_partial),
         }
 
     along, normal = row_basis(row_direction_deg)
 
-    # Recompute exact normal offsets from full points (or endpoint extrema) along selected axis
     enriched = []
     for r in selected:
-        obs_id = str(r["observation_id"])
-        pts = obs_points_map.get(obs_id)
-        if not pts:
-            pts = [
-                (float(e["point_odom_xy"][0]), float(e["point_odom_xy"][1]), 0.0)
-                for e in r.get("endpoint_extrema", [])
-                if isinstance(e.get("point_odom_xy"), (list, tuple))
-            ]
+        pts = _extract_observation_points(r, obs_points_map)
         if not pts:
             continue
         offsets = [_point_projection(p, normal) for p in pts]
@@ -337,7 +363,6 @@ def estimate_field_and_plan(
         else:
             clusters[-1].append(item)
 
-    # Filter valid wall modes
     walls: list[dict[str, Any]] = []
     for grp in clusters:
         if len(grp) < min_obs_wall:
@@ -349,6 +374,7 @@ def estimate_field_and_plan(
         if s_hi - s_lo < min_wall_span_m:
             continue
         offset_med = statistics.median(all_n)
+        offset_mad = statistics.median(abs(v - offset_med) for v in all_n)
         coverage = _merge_intervals(
             _point_coverage_intervals(all_pts, along, max_unobserved_gap_m),
             max_unobserved_gap_m,
@@ -359,20 +385,42 @@ def estimate_field_and_plan(
             for ev in _build_evidence_objects(item["record"])
         ]
         start_claim = _classified_endpoint_claim(
-            evidence_items, along, normal, offset_med, min(all_s), -1.0,
-            endpoint_cand_tol_m, endpoint_cons_tol_m,
+            evidence_items,
+            along,
+            normal,
+            offset_med,
+            min(all_s),
+            -1.0,
+            endpoint_cand_tol_m,
+            endpoint_cons_tol_m,
         ) if evidence_items else None
         end_claim = _classified_endpoint_claim(
-            evidence_items, along, normal, offset_med, max(all_s), 1.0,
-            endpoint_cand_tol_m, endpoint_cons_tol_m,
+            evidence_items,
+            along,
+            normal,
+            offset_med,
+            max(all_s),
+            1.0,
+            endpoint_cand_tol_m,
+            endpoint_cons_tol_m,
         ) if evidence_items else None
 
         start_s = float(start_claim["s_m"]) if start_claim else float(s_lo)
         end_s = float(end_claim["s_m"]) if end_claim else float(s_hi)
         start_status = "observed" if start_claim else "inferred"
         end_status = "observed" if end_claim else "inferred"
-        start_sigma = float(start_claim["sigma_m"]) if start_claim else endpoint_cand_tol_m
-        end_sigma = float(end_claim["sigma_m"]) if end_claim else endpoint_cand_tol_m
+        start_sigma = float(start_claim["sigma_m"]) if start_claim else None
+        end_sigma = float(end_claim["sigma_m"]) if end_claim else None
+        length_m = max(0.0, end_s - start_s)
+        covered_len_m = sum(max(0.0, float(hi - lo)) for lo, hi in coverage)
+        covered_fraction = min(1.0, covered_len_m / length_m) if length_m > 1e-9 else 0.0
+        terminal_counts = dict(
+            Counter(
+                str(c.get("endpoint_class", "unknown"))
+                for item in grp
+                for c in item["record"].get("endpoint_classifications", [])
+            )
+        )
         start_xy = list(point_from_row_coordinates(start_s, offset_med, row_direction_deg))
         end_xy = list(point_from_row_coordinates(end_s, offset_med, row_direction_deg))
         residuals = [abs(_point_projection(p, normal) - offset_med) for p in all_pts]
@@ -380,33 +428,86 @@ def estimate_field_and_plan(
         walls.append({
             "wall_index": len(walls),
             "offset_m": float(offset_med),
+            "offset_mad_m": float(offset_mad),
             "s_interval_m": [start_s, end_s],
             "robust_s_interval_m": [float(s_lo), float(s_hi)],
+            "length_m": float(length_m),
             "endpoints_xy_odom_m": [start_xy, end_xy],
             "endpoint_status": [start_status, end_status],
             "endpoint_uncertainty_1sigma_m": [start_sigma, end_sigma],
             "observation_count": len(grp),
             "unique_frame_count": len({int(item["record"]["frame_index"]) for item in grp}),
             "line_rmse_m": float(rmse),
-            "observed_coverage_intervals_m": [list(iv) for iv in coverage],
+            "observed_coverage_intervals_m": [[float(lo), float(hi)] for lo, hi in coverage],
+            "observed_coverage_fraction": float(covered_fraction),
+            "terminal_class_counts": terminal_counts,
         })
 
     if len(walls) < 2:
+        det_partial = {}
+        if direction_status == "detected":
+            det_partial["row_direction_deg"] = parameter_record(
+                float(row_direction_deg),
+                "detected",
+                "data-driven parallel wall orientation consensus",
+                method="angular consensus over RGB-D line segments",
+                uncertainty=float(direction_spread_deg or 0.0),
+            )
         return {
             "status": "ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY",
             "reason": f"Found only {len(walls)} valid parallel wall(s); need at least 2 walls to form 1 navigation lane.",
             "diagnostics": {**base_diagnostics, "candidate_walls": walls},
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+            "parameters_by_status": base_params(det=det_partial),
         }
 
     walls.sort(key=lambda w: w["offset_m"])
     for idx, w in enumerate(walls):
         w["wall_index"] = idx
 
-    # Refine direction from wall cluster medians if auto
-    spacings = [b["offset_m"] - a["offset_m"] for a, b in zip(walls, walls[1:])]
+    spacings = [float(b["offset_m"] - a["offset_m"]) for a, b in zip(walls, walls[1:])]
     row_spacing_m = statistics.mean(spacings)
     spacing_rms = math.sqrt(sum((s - row_spacing_m) ** 2 for s in spacings) / len(spacings))
+
+    detected_base: dict[str, Any] = {
+        "row_spacing_m": parameter_record(
+            float(row_spacing_m),
+            "detected",
+            "RGB-D wall cluster normal offsets in local odom",
+            method="bounded-width clustering + adjacent differences",
+            uncertainty=float(spacing_rms),
+        ),
+        "spacings_m": parameter_record(
+            spacings,
+            "detected",
+            "pairwise gaps between adjacent detected wall clusters",
+        ),
+        "wall_offsets_m": parameter_record(
+            [float(w["offset_m"]) for w in walls],
+            "detected",
+            "RGB-D wall cluster medians in local odom",
+            method="bounded-width offset clustering",
+            uncertainty=float(max(w["offset_mad_m"] for w in walls)),
+        ),
+        "wall_count": parameter_record(
+            len(walls),
+            "detected",
+            "repeated parallel RGB-D wall clusters",
+        ),
+        "wall_lengths_m": parameter_record(
+            [float(w["length_m"]) for w in walls],
+            "detected",
+            "wall spans along detected row direction",
+        ),
+    }
+    if direction_status == "detected":
+        detected_base["row_direction_deg"] = parameter_record(
+            float(row_direction_deg),
+            "detected",
+            "data-driven parallel wall orientation consensus",
+            method="angular consensus over RGB-D line segments",
+            uncertainty=float(direction_spread_deg or 0.0),
+        )
+
     if len(spacings) >= 2 and max(abs(s - row_spacing_m) for s in spacings) > equal_spacing_tol_m:
         return {
             "status": "ABSTAINED_SPACING_INCONSISTENT",
@@ -415,205 +516,95 @@ def estimate_field_and_plan(
                 "equal-spacing tolerance."
             ),
             "diagnostics": {**base_diagnostics, "walls": walls, "spacings_m": spacings},
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+            "parameters_by_status": base_params(det=detected_base),
         }
 
     common_lo = max(w["s_interval_m"][0] for w in walls)
     common_hi = min(w["s_interval_m"][1] for w in walls)
     common_span = common_hi - common_lo
+
+    common_intervals = tuple((float(a), float(b)) for a, b in walls[0]["observed_coverage_intervals_m"])
+    for wall in walls[1:]:
+        common_intervals = _intersect_interval_sets(
+            common_intervals,
+            [(float(a), float(b)) for a, b in wall["observed_coverage_intervals_m"]],
+        )
+    common_observed_span_m = sum(max(0.0, float(b - a)) for a, b in common_intervals)
+
     if common_span < min_common_span_m:
         return {
             "status": "ABSTAINED_INSUFFICIENT_COMMON_SUPPORT",
             "reason": f"Common observed span across walls is {common_span:.3f} m < {min_common_span_m:.2f} m.",
-            "diagnostics": {**base_diagnostics, "walls": walls, "common_span_m": common_span},
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
+            "diagnostics": {
+                **base_diagnostics,
+                "walls": walls,
+                "common_span_m": common_span,
+                "common_observed_coverage_intervals_m": [[float(a), float(b)] for a, b in common_intervals],
+            },
+            "parameters_by_status": base_params(det=detected_base),
         }
 
     lane_offsets = [(a["offset_m"] + b["offset_m"]) / 2.0 for a, b in zip(walls, walls[1:])]
     lane_count = len(lane_offsets)
-    clearance_m = float(planner_cfg.get("clearance_m", 0.30))
-    headland_m = float(planner_cfg.get("headland_m", 0.50))
-    lateral_margin_m = float(planner_cfg.get("lateral_field_margin_m", 0.75))
-    point_spacing_m = float(planner_cfg.get("point_spacing_m", 0.50))
-    wheelbase_m = float(planner_cfg.get("wheelbase_m", 1.0))
-    max_steering_deg = float(planner_cfg.get("max_steering_deg", 35.0))
-    robot_kind = str(planner_cfg.get("robot_kind", "differential"))
-    start_corner = str(planner_cfg.get("start_corner", "se"))
-
-    # Check lateral clearance of every lane to adjacent walls
-    min_half_lane = min(spacings) / 2.0
-    if min_half_lane <= clearance_m + 1e-6:
-        return {
-            "status": "ABSTAINED_CLEARANCE_UNSAFE",
-            "reason": f"Half row spacing ({min_half_lane:.3f} m) does not exceed robot clearance ({clearance_m:.3f} m).",
-            "diagnostics": {**base_diagnostics, "walls": walls, "spacings_m": spacings},
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
-        }
-
-    # Build GeoZigZag planner payload in neutral local-metric WGS84 bridge.
-    # Mirror field_survey.payload.build_planner_payload margins so headland turns
-    # clear every crop wall buffer by at least clearance_m + turn_clearance_margin_m.
-    turn_clearance_margin_m = float(planner_cfg.get("turn_clearance_margin_m", 0.1))
-    furthest_wall_start = min(w["s_interval_m"][0] for w in walls)
-    furthest_wall_end = max(w["s_interval_m"][1] for w in walls)
-    base_end_margin = headland_m + 2.0 * clearance_m + turn_clearance_margin_m
-    start_margin = base_end_margin + max(0.0, common_lo - furthest_wall_start)
-    end_margin = base_end_margin + max(0.0, furthest_wall_end - common_hi)
-    side_margin = max(lateral_margin_m, clearance_m + headland_m)
-    field_s_lo = common_lo - start_margin
-    field_s_hi = common_hi + end_margin
-    field_n_lo = walls[0]["offset_m"] - side_margin
-    field_n_hi = walls[-1]["offset_m"] + side_margin
-
-    def to_geo(s_val: float, n_val: float) -> list[float]:
-        xy = point_from_row_coordinates(s_val, n_val, row_direction_deg)
-        return list(xy_to_ll(xy[0], xy[1], *NEUTRAL_ORIGIN_WGS84))
-
     anchor_s = (common_lo + common_hi) / 2.0
     row_anchor_xy = point_from_row_coordinates(anchor_s, lane_offsets[0], row_direction_deg)
-    crop_walls_geo = [
-        [list(xy_to_ll(w["endpoints_xy_odom_m"][0][0], w["endpoints_xy_odom_m"][0][1], *NEUTRAL_ORIGIN_WGS84)),
-         list(xy_to_ll(w["endpoints_xy_odom_m"][1][0], w["endpoints_xy_odom_m"][1][1], *NEUTRAL_ORIGIN_WGS84))]
-        for w in walls
-    ]
-
-    planner_request = {
-        "vertices": [
-            to_geo(field_s_lo, field_n_lo),
-            to_geo(field_s_hi, field_n_lo),
-            to_geo(field_s_hi, field_n_hi),
-            to_geo(field_s_lo, field_n_hi),
-        ],
-        "row_spacing_m": float(row_spacing_m),
-        "point_spacing_m": point_spacing_m,
-        "row_direction_deg": float(row_direction_deg),
-        "start_corner": start_corner,
-        "row_anchor": list(xy_to_ll(row_anchor_xy[0], row_anchor_xy[1], *NEUTRAL_ORIGIN_WGS84)),
-        "lane_count": int(lane_count),
-        "crop_walls": crop_walls_geo,
-        "robot": {
-            "kind": robot_kind,
-            "clearance_m": clearance_m,
-            "headland_m": headland_m,
-            "wheelbase_m": wheelbase_m,
-            "max_steering_deg": max_steering_deg,
-        },
-    }
-
-    try:
-        planner_response = coverage_request(planner_request)
-    except ValueError as exc:
-        return {
-            "status": "ABSTAINED_PLANNER_INFEASIBLE",
-            "reason": str(exc),
-            "geometry_model": {
-                "status": "PLANNER_INFEASIBLE",
-                "coordinate_frame": frame_processing.get("odom_frame", "odom"),
-                "units": "m",
-                "row_direction_deg": float(row_direction_deg),
-                "row_direction_status": direction_status,
-                "row_spacing_m": float(row_spacing_m),
-                "spacing_residual_rms_m": float(spacing_rms),
-                "wall_count": len(walls),
-                "lane_count": int(lane_count),
-                "lane_offsets_m": [float(v) for v in lane_offsets],
-                "common_longitudinal_extent_m": [float(common_lo), float(common_hi)],
-                "row_anchor_xy_odom_m": [float(row_anchor_xy[0]), float(row_anchor_xy[1])],
-                "walls": walls,
-                "endpoints_all_observed": all(w["endpoint_status"] == ["observed", "observed"] for w in walls),
-                "diagnostics": base_diagnostics,
-            },
-            "planner_request": planner_request,
-            "diagnostics": base_diagnostics,
-            "parameters_by_status": {"detected": {}, "inferred": {}, "configured": {}},
-        }
-    raw_waypoints = planner_response.get("waypoints", [])
-    waypoints_odom: list[dict[str, Any]] = []
-    for idx, wp in enumerate(raw_waypoints):
-        x_m, y_m = ll_to_xy(float(wp["latitude"]), float(wp["longitude"]), *NEUTRAL_ORIGIN_WGS84)
-        waypoints_odom.append({
-            "sequence": idx,
-            "x_m": float(x_m),
-            "y_m": float(y_m),
-            "action": str(wp.get("action", "drive")),
-            "phase": str(wp.get("phase", "row")),
-        })
-    # Populate heading yaw_rad from consecutive waypoints
-    for idx, wp in enumerate(waypoints_odom):
-        if idx + 1 < len(waypoints_odom):
-            dx = waypoints_odom[idx + 1]["x_m"] - wp["x_m"]
-            dy = waypoints_odom[idx + 1]["y_m"] - wp["y_m"]
-            wp["yaw_rad"] = math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-9 else (waypoints_odom[idx - 1]["yaw_rad"] if idx > 0 else 0.0)
-        elif idx > 0:
-            wp["yaw_rad"] = waypoints_odom[idx - 1]["yaw_rad"]
-        else:
-            wp["yaw_rad"] = 0.0
-
-    row_paths_odom = [
-        [list(ll_to_xy(float(pt[0]), float(pt[1]), *NEUTRAL_ORIGIN_WGS84)) for pt in path]
-        for path in planner_response.get("row_paths", [])
-    ]
-
-    route_line = LineString([(wp["x_m"], wp["y_m"]) for wp in waypoints_odom]) if len(waypoints_odom) >= 2 else None
-    wall_lines = [LineString(w["endpoints_xy_odom_m"]) for w in walls]
-    wall_clearances = [float(route_line.distance(wl)) for wl in wall_lines] if route_line else []
-    min_clearance = min(wall_clearances) if wall_clearances else None
-    route_length_m = sum(
-        math.hypot(b["x_m"] - a["x_m"], b["y_m"] - a["y_m"])
-        for a, b in zip(waypoints_odom, waypoints_odom[1:])
-    )
 
     all_endpoints_observed = all(w["endpoint_status"] == ["observed", "observed"] for w in walls)
-
-    detected_params = {
-        "row_spacing_m": parameter_record(
-            float(row_spacing_m), "detected", "RGB-D wall cluster normal offsets in local odom",
-            method="bounded-width clustering + adjacent differences", uncertainty=float(spacing_rms),
-        ),
-        "wall_offsets_m": parameter_record(
-            [float(w["offset_m"]) for w in walls], "detected", "RGB-D wall cluster medians in local odom",
-            method="bounded-width offset clustering",
-        ),
-        "wall_count": parameter_record(
-            len(walls), "detected", "repeated parallel RGB-D wall clusters",
-        ),
-    }
-    if direction_status == "detected":
-        detected_params["row_direction_deg"] = parameter_record(
-            float(row_direction_deg), "detected", "data-driven parallel wall orientation consensus",
-            method="angular consensus over RGB-D line segments", uncertainty=float(direction_spread_deg or 0.0),
-        )
     observed_ends = [
-        {"wall_index": w["wall_index"], "which": side, "s_m": w["s_interval_m"][pos], "sigma_m": w["endpoint_uncertainty_1sigma_m"][pos]}
+        {
+            "wall_index": w["wall_index"],
+            "which": side,
+            "s_m": w["s_interval_m"][pos],
+            "sigma_m": w["endpoint_uncertainty_1sigma_m"][pos],
+        }
         for w in walls
         for pos, side in ((0, "start"), (1, "end"))
         if w["endpoint_status"][pos] == "observed"
     ]
     if observed_ends:
-        detected_params["observed_wall_endpoints"] = {
+        detected_base["observed_wall_endpoints"] = {
             "value": observed_ends,
             "status": "detected",
             "source": "repeated multi-view RGB-D terminal depth+mask evidence",
         }
+    if all_endpoints_observed:
+        detected_base["common_longitudinal_extent_m"] = parameter_record(
+            [float(common_lo), float(common_hi)],
+            "detected",
+            "intersection of directly observed wall extents",
+        )
 
-    inferred_params = {
+    inferred_params: dict[str, Any] = {
         "lane_count": parameter_record(
-            int(lane_count), "inferred", "derived as detected wall_count - 1",
+            int(lane_count),
+            "inferred",
+            "derived as detected wall_count - 1",
         ),
         "lane_offsets_m": parameter_record(
-            [float(v) for v in lane_offsets], "inferred", "midpoints between adjacent detected wall offsets",
-        ),
-        "common_longitudinal_extent_m": parameter_record(
-            [float(common_lo), float(common_hi)], "inferred" if not all_endpoints_observed else "detected",
-            "intersection of observed/inferred wall extents",
+            [float(v) for v in lane_offsets],
+            "inferred",
+            "midpoints between adjacent detected wall offsets",
         ),
         "row_anchor_xy_odom_m": parameter_record(
-            [float(row_anchor_xy[0]), float(row_anchor_xy[1])], "inferred",
+            [float(row_anchor_xy[0]), float(row_anchor_xy[1])],
+            "inferred",
             "midpoint of first inferred navigation lane over common longitudinal extent",
         ),
     }
+    if not all_endpoints_observed:
+        inferred_params["common_longitudinal_extent_m"] = parameter_record(
+            [float(common_lo), float(common_hi)],
+            "inferred",
+            "intersection of observed/inferred wall extents",
+        )
+
     inferred_ends = [
-        {"wall_index": w["wall_index"], "which": side, "s_m": w["s_interval_m"][pos], "sigma_m": w["endpoint_uncertainty_1sigma_m"][pos]}
+        {
+            "wall_index": w["wall_index"],
+            "which": side,
+            "s_m": w["s_interval_m"][pos],
+            "sigma_m": w["endpoint_uncertainty_1sigma_m"][pos],
+        }
         for w in walls
         for pos, side in ((0, "start"), (1, "end"))
         if w["endpoint_status"][pos] != "observed"
@@ -625,70 +616,333 @@ def estimate_field_and_plan(
             "source": "robust 1st-99th percentile of observed RGB-D point coverage along wall",
         }
 
-    configured_params = {
-        "clearance_m": parameter_record(clearance_m, "configured", "configuration.planner.clearance_m"),
-        "headland_m": parameter_record(headland_m, "configured", "configuration.planner.headland_m"),
-        "point_spacing_m": parameter_record(point_spacing_m, "configured", "configuration.planner.point_spacing_m"),
-        "lateral_field_margin_m": parameter_record(lateral_margin_m, "configured", "configuration.planner.lateral_field_margin_m"),
-        "robot_kind": parameter_record(robot_kind, "configured", "configuration.planner.robot_kind"),
-        "wheelbase_m": parameter_record(wheelbase_m, "configured", "configuration.planner.wheelbase_m"),
-        "max_steering_deg": parameter_record(max_steering_deg, "configured", "configuration.planner.max_steering_deg"),
-        "start_corner": parameter_record(start_corner, "configured", "configuration.planner.start_corner"),
+    observed_sigmas = [
+        float(u)
+        for w in walls
+        for st, u in zip(w["endpoint_status"], w["endpoint_uncertainty_1sigma_m"])
+        if st == "observed" and u is not None
+    ]
+    endpoint_summary = {
+        "total_endpoints": 2 * len(walls),
+        "observed_endpoints": sum(
+            1 for w in walls for st in w["endpoint_status"] if st == "observed"
+        ),
+        "inferred_endpoints": sum(
+            1 for w in walls for st in w["endpoint_status"] if st != "observed"
+        ),
+        "all_observed": all_endpoints_observed,
+        "observed_sigma_min_m": min(observed_sigmas) if observed_sigmas else None,
+        "observed_sigma_max_m": max(observed_sigmas) if observed_sigmas else None,
     }
-    if direction_status == "configured":
-        configured_params["row_direction_deg"] = parameter_record(
-            float(row_direction_deg), "configured", "configuration.reconstruction.row_direction_deg",
-        )
 
+    parameters_by_status = base_params(det=detected_base, inf=inferred_params)
+    coord_frame = str(frame_processing.get("odom_frame", "odom"))
     geometry_model = {
-        "status": "GEOMETRY_READY_ALL_ENDPOINTS_OBSERVED" if all_endpoints_observed else "PROVISIONAL_GEOMETRY_WITH_INFERRED_EXTENTS",
-        "coordinate_frame": frame_processing.get("odom_frame", "odom"),
+        "status": (
+            "GEOMETRY_READY_ALL_ENDPOINTS_OBSERVED"
+            if all_endpoints_observed
+            else "PROVISIONAL_GEOMETRY_WITH_INFERRED_EXTENTS"
+        ),
+        "coordinate_frame": coord_frame,
         "units": "m",
         "row_direction_deg": float(row_direction_deg),
+        "row_direction_uncertainty_deg": (
+            float(direction_spread_deg) if direction_spread_deg is not None else None
+        ),
         "row_direction_status": direction_status,
         "row_spacing_m": float(row_spacing_m),
+        "spacings_m": spacings,
         "spacing_residual_rms_m": float(spacing_rms),
         "wall_count": len(walls),
         "lane_count": int(lane_count),
         "lane_offsets_m": [float(v) for v in lane_offsets],
         "common_longitudinal_extent_m": [float(common_lo), float(common_hi)],
+        "common_observed_coverage_intervals_m": [[float(a), float(b)] for a, b in common_intervals],
+        "common_observed_coverage_span_m": float(common_observed_span_m),
         "row_anchor_xy_odom_m": [float(row_anchor_xy[0]), float(row_anchor_xy[1])],
         "walls": walls,
         "endpoints_all_observed": all_endpoints_observed,
-        "parameters_by_status": {
-            "detected": detected_params,
-            "inferred": inferred_params,
-            "configured": configured_params,
-        },
+        "endpoint_evidence_summary": endpoint_summary,
+        "parameters_by_status": parameters_by_status,
         "diagnostics": base_diagnostics,
     }
+    return {
+        "status": "GEOMETRY_READY",
+        "geometry_model": geometry_model,
+        "diagnostics": base_diagnostics,
+        "parameters_by_status": parameters_by_status,
+    }
+
+
+def plan_mission_from_geometry(
+    geometry_model: dict[str, Any],
+    *,
+    config: dict[str, Any],
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a local-metric GeoZigZag mission candidate directly from reconstructed field geometry."""
+    if not isinstance(geometry_model, dict) or not geometry_model.get("walls"):
+        raise ValueError("A reconstructed geometry_model with at least two walls is required.")
+
+    planner_cfg = config.get("planner", {})
+    allowed_overrides = {
+        "row_direction_deg",
+        "row_spacing_m",
+        "clearance_m",
+        "headland_m",
+        "point_spacing_m",
+        "lateral_field_margin_m",
+        "wheelbase_m",
+        "max_steering_deg",
+        "robot_kind",
+        "start_corner",
+    }
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise ValueError("Planner overrides must be a JSON object.")
+        unknown = set(overrides) - allowed_overrides
+        if unknown:
+            raise ValueError(f"Unsupported planner override key(s): {sorted(unknown)}")
+    overrides = dict(overrides or {})
+
+    clearance_m = float(overrides.get("clearance_m", planner_cfg.get("clearance_m", 0.30)))
+    headland_m = float(overrides.get("headland_m", planner_cfg.get("headland_m", 0.50)))
+    lateral_margin_m = float(
+        overrides.get("lateral_field_margin_m", planner_cfg.get("lateral_field_margin_m", 0.75))
+    )
+    point_spacing_m = float(overrides.get("point_spacing_m", planner_cfg.get("point_spacing_m", 0.50)))
+    wheelbase_m = float(overrides.get("wheelbase_m", planner_cfg.get("wheelbase_m", 1.0)))
+    max_steering_deg = float(
+        overrides.get("max_steering_deg", planner_cfg.get("max_steering_deg", 35.0))
+    )
+    robot_kind = str(overrides.get("robot_kind", planner_cfg.get("robot_kind", "differential")))
+    start_corner = str(overrides.get("start_corner", planner_cfg.get("start_corner", "se")))
+    turn_clearance_margin_m = float(planner_cfg.get("turn_clearance_margin_m", 0.1))
+
+    params_by_status = deepcopy(
+        geometry_model.get("parameters_by_status")
+        or {"detected": {}, "inferred": {}, "configured": _configured_planner_parameters(planner_cfg)}
+    )
+    det_params = params_by_status.setdefault("detected", {})
+    inf_params = params_by_status.setdefault("inferred", {})
+    cfg_params = params_by_status.setdefault("configured", {})
+
+    for key, val, typ in (
+        ("clearance_m", clearance_m, float),
+        ("headland_m", headland_m, float),
+        ("point_spacing_m", point_spacing_m, float),
+        ("lateral_field_margin_m", lateral_margin_m, float),
+        ("wheelbase_m", wheelbase_m, float),
+        ("max_steering_deg", max_steering_deg, float),
+        ("robot_kind", robot_kind, str),
+        ("start_corner", start_corner, str),
+    ):
+        if key in overrides and overrides[key] is not None:
+            prev = cfg_params.get(key, {}).get("value")
+            entry = parameter_record(val, "configured", "user_override")
+            if prev is not None:
+                entry["original_configured_value"] = prev
+            cfg_params[key] = entry
+        elif key not in cfg_params:
+            cfg_params[key] = parameter_record(val, "configured", f"configuration.planner.{key}")
+
+    walls = geometry_model["walls"]
+    row_direction_deg = float(geometry_model["row_direction_deg"])
+    direction_overridden = (
+        "row_direction_deg" in overrides and overrides["row_direction_deg"] is not None
+    )
+    if direction_overridden:
+        new_dir = float(overrides["row_direction_deg"]) % 180.0
+        orig_status = geometry_model.get("row_direction_status", "detected")
+        orig_val = float(geometry_model["row_direction_deg"])
+        det_params.pop("row_direction_deg", None)
+        entry = parameter_record(new_dir, "configured", "user_override")
+        entry[f"original_{orig_status}_value"] = orig_val
+        cfg_params["row_direction_deg"] = entry
+        row_direction_deg = new_dir
+
+    row_spacing_m = float(geometry_model["row_spacing_m"])
+    spacing_overridden = "row_spacing_m" in overrides and overrides["row_spacing_m"] is not None
+    if spacing_overridden:
+        new_spacing = float(overrides["row_spacing_m"])
+        if not math.isfinite(new_spacing) or new_spacing < 0.1:
+            raise ValueError("Overridden row_spacing_m must be finite and at least 0.1 m.")
+        det_params.pop("row_spacing_m", None)
+        entry = parameter_record(new_spacing, "configured", "user_override")
+        entry["original_detected_value"] = row_spacing_m
+        cfg_params["row_spacing_m"] = entry
+        row_spacing_m = new_spacing
+        spacings_for_guard = [row_spacing_m]
+    else:
+        spacings_for_guard = list(geometry_model.get("spacings_m") or [row_spacing_m])
+
+    min_half_lane = min(spacings_for_guard) / 2.0
+    if min_half_lane <= clearance_m + 1e-6:
+        return {
+            "status": "ABSTAINED_CLEARANCE_UNSAFE",
+            "reason": (
+                f"Half row spacing ({min_half_lane:.3f} m) does not exceed "
+                f"robot clearance ({clearance_m:.3f} m)."
+            ),
+            "geometry_model": geometry_model,
+            "parameters_by_status": params_by_status,
+            "diagnostics": geometry_model.get("diagnostics", {}),
+        }
+
+    along, normal = row_basis(row_direction_deg)
+    if direction_overridden:
+        wall_proj_s = [
+            _point_projection(pt, along)
+            for w in walls
+            for pt in w["endpoints_xy_odom_m"]
+        ]
+        wall_proj_n = [
+            _point_projection(pt, normal)
+            for w in walls
+            for pt in w["endpoints_xy_odom_m"]
+        ]
+        furthest_wall_start = min(wall_proj_s)
+        furthest_wall_end = max(wall_proj_s)
+        common_lo, common_hi = furthest_wall_start, furthest_wall_end
+        field_n_lo_base = min(wall_proj_n)
+        field_n_hi_base = max(wall_proj_n)
+        anchor_s = (common_lo + common_hi) / 2.0
+        first_lane_n = field_n_lo_base + row_spacing_m / 2.0
+        row_anchor_xy = point_from_row_coordinates(anchor_s, first_lane_n, row_direction_deg)
+    else:
+        common_lo, common_hi = geometry_model["common_longitudinal_extent_m"]
+        furthest_wall_start = min(w["s_interval_m"][0] for w in walls)
+        furthest_wall_end = max(w["s_interval_m"][1] for w in walls)
+        field_n_lo_base = min(float(w["offset_m"]) for w in walls)
+        field_n_hi_base = max(float(w["offset_m"]) for w in walls)
+        row_anchor_xy = tuple(float(v) for v in geometry_model["row_anchor_xy_odom_m"])
+
+    lane_count = int(geometry_model["lane_count"])
+    base_end_margin = headland_m + 2.0 * clearance_m + turn_clearance_margin_m
+    start_margin = base_end_margin + max(0.0, common_lo - furthest_wall_start)
+    end_margin = base_end_margin + max(0.0, furthest_wall_end - common_hi)
+    side_margin = max(lateral_margin_m, clearance_m + headland_m)
+    field_s_lo = common_lo - start_margin
+    field_s_hi = common_hi + end_margin
+    field_n_lo = field_n_lo_base - side_margin
+    field_n_hi = field_n_hi_base + side_margin
+
+    frame_id = str(geometry_model.get("coordinate_frame", "odom"))
+    crop_walls_xy = [
+        [[float(p[0]), float(p[1])] for p in w["endpoints_xy_odom_m"]]
+        for w in walls
+    ]
+    vertices_xy = [
+        list(point_from_row_coordinates(field_s_lo, field_n_lo, row_direction_deg)),
+        list(point_from_row_coordinates(field_s_hi, field_n_lo, row_direction_deg)),
+        list(point_from_row_coordinates(field_s_hi, field_n_hi, row_direction_deg)),
+        list(point_from_row_coordinates(field_s_lo, field_n_hi, row_direction_deg)),
+    ]
+
+    planner_request = {
+        "vertices_xy": vertices_xy,
+        "row_spacing_m": float(row_spacing_m),
+        "point_spacing_m": point_spacing_m,
+        "row_direction_deg": float(row_direction_deg),
+        "start_corner": start_corner,
+        "row_anchor_xy": [float(row_anchor_xy[0]), float(row_anchor_xy[1])],
+        "lane_count": lane_count,
+        "crop_walls_xy": crop_walls_xy,
+        "frame_id": frame_id,
+        "robot": {
+            "kind": robot_kind,
+            "clearance_m": clearance_m,
+            "headland_m": headland_m,
+            "wheelbase_m": wheelbase_m,
+            "max_steering_deg": max_steering_deg,
+        },
+    }
+
+    try:
+        planner_response = local_coverage_request(planner_request)
+    except ValueError as exc:
+        infeasible_geom = dict(geometry_model)
+        infeasible_geom["status"] = "PLANNER_INFEASIBLE"
+        infeasible_geom["parameters_by_status"] = params_by_status
+        return {
+            "status": "ABSTAINED_PLANNER_INFEASIBLE",
+            "reason": str(exc),
+            "geometry_model": infeasible_geom,
+            "planner_request": planner_request,
+            "diagnostics": geometry_model.get("diagnostics", {}),
+            "parameters_by_status": params_by_status,
+        }
+
+    waypoints_odom = list(planner_response["waypoints"])
+    row_paths_odom = [list(path) for path in planner_response.get("row_paths_xy", [])]
+    wall_clearances = list(planner_response.get("wall_clearances_m", []))
+    min_clearance = planner_response.get("minimum_wall_clearance_m")
+    route_length_m = float(planner_response["distance_m"])
+    all_endpoints_observed = bool(geometry_model.get("endpoints_all_observed", False))
+
+    effective_geometry = dict(geometry_model)
+    effective_geometry["parameters_by_status"] = params_by_status
 
     mission_candidate = {
         "status": "provisional_offline_mission_not_execution_authorized",
-        "frame_id": frame_processing.get("odom_frame", "odom"),
+        "frame_id": frame_id,
         "units": {"position": "m", "yaw": "rad"},
         "physical_robot_accessed": False,
         "execution_authorized": False,
+        "gnss_used": False,
         "endpoints_all_observed": all_endpoints_observed,
         "row_count": len(row_paths_odom),
         "waypoint_count": len(waypoints_odom),
-        "route_length_m": float(route_length_m),
+        "route_length_m": route_length_m,
         "minimum_wall_clearance_m": min_clearance,
         "wall_clearances_m": wall_clearances,
+        "polygon_xy_odom_m": planner_response.get("polygon_xy", []),
+        "working_polygon_xy_odom_m": planner_response.get("working_polygon_xy", []),
+        "headland_paths_odom_m": planner_response.get("headland_paths_xy", []),
         "row_paths_odom_m": row_paths_odom,
         "waypoints": waypoints_odom,
-        "parameters_by_status": geometry_model["parameters_by_status"],
+        "parameters_by_status": params_by_status,
         "planner_provenance": {
-            "planner": "geozigzag.robot_coverage.coverage_request",
-            "neutral_origin_wgs84": list(NEUTRAL_ORIGIN_WGS84),
+            "planner": "geozigzag.robot_coverage.local_coverage_request",
+            "frame_id": frame_id,
             "gnss_used": False,
+            "overrides_applied": sorted(overrides.keys()),
         },
     }
 
     return {
         "status": "PLANNED",
-        "geometry_model": geometry_model,
+        "geometry_model": effective_geometry,
         "planner_request": planner_request,
         "planner_response": planner_response,
         "mission_candidate": mission_candidate,
+        "parameters_by_status": params_by_status,
     }
+
+
+def estimate_field_and_plan(
+    frame_processing: dict[str, Any],
+    *,
+    config: dict[str, Any],
+    observations_jsonl: Path | None = None,
+    odom_poses: list[dict[str, float]] | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reconstruct crop walls from RGB-D observations and call local-metric GeoZigZag planner.
+
+    Distinguishes ``detected``, ``inferred``, and ``configured`` parameters and
+    abstains cleanly when field evidence is insufficient, ambiguous, or unsafe.
+    """
+    geom_result = estimate_field_geometry(
+        frame_processing,
+        config=config,
+        observations_jsonl=observations_jsonl,
+        odom_poses=odom_poses,
+    )
+    if geom_result["status"] != "GEOMETRY_READY":
+        return geom_result
+    return plan_mission_from_geometry(
+        geom_result["geometry_model"],
+        config=config,
+        overrides=overrides,
+    )

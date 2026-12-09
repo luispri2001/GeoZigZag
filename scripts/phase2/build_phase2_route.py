@@ -34,8 +34,10 @@ def main():
     parser.add_argument('--frame-processing', type=Path, required=True)
     parser.add_argument('--bag-db3', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--task-id', default=None)
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding='utf-8'))
+    task_id = args.task_id or config.get("task_id") or "GZP2-P2-PIPELINE-MVP-001"
     source_config = config['source']
     reconstruction = config['reconstruction']
     planner_config = config['planner']
@@ -332,7 +334,7 @@ def main():
     )
 
     model = {
-        'task_id': 'GZP2-P2-PIPELINE-MVP-001',
+        'task_id': task_id,
         'classification': 'pilot geometry from RGB-D/odom observations with configured row-axis assumption',
         'status': 'provisional_candidate_not_execution_authorized',
         'source': {
@@ -418,7 +420,7 @@ def main():
         },
     }
     route_data = {
-        'task_id': 'GZP2-P2-PIPELINE-MVP-001',
+        'task_id': task_id,
         'status': 'provisional_entry_inclusive_route_not_execution_authorized',
         'frame_id': 'odom',
         'units': {'position': 'm', 'yaw': 'rad'},
@@ -456,7 +458,7 @@ def main():
 
     (OUT / 'pilot_geometry_assumed_axis.json').write_text(json.dumps(model, indent=2, sort_keys=True) + '\n')
     request_manifest = {
-        'task_id': 'GZP2-P2-PIPELINE-MVP-001',
+        'task_id': task_id,
         'shared_field_and_robot_settings': request,
         'requested_lane_count': lane_count,
         'lane_requests': planner_requests,

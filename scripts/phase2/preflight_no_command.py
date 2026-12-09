@@ -42,6 +42,7 @@ def main():
     parser.add_argument('--maximum-position-drift-m', type=float, default=0.01)
     parser.add_argument('--maximum-yaw-drift-rad', type=float, default=0.01)
     parser.add_argument('--maximum-entry-error-m', type=float, default=0.03)
+    parser.add_argument('--task-id', default='GZP2-P2-PIPELINE-MVP-001')
     args = parser.parse_args()
     out = args.output.expanduser().resolve()
     bag_entry = {
@@ -134,7 +135,7 @@ def main():
         'bag_entry_within_configured_tolerance': entry_distance_m <= args.maximum_entry_error_m,
     }
     result = {
-        'task_id': 'GZP2-P2-PIPELINE-MVP-001',
+        'task_id': args.task_id,
         'classification': 'no-command local Gazebo startup preflight',
         'environment': {
             'ROS_DOMAIN_ID': os.environ.get('ROS_DOMAIN_ID'),

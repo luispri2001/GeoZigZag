@@ -46,7 +46,7 @@ from std_msgs.msg import String
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
-from geozigzag.phase2_pipeline import runtime_rotation_anchor
+from geozigzag.phase2_execution import runtime_rotation_anchor
 
 
 ARTIFACT_ROOT = Path(os.environ.get(
