@@ -709,6 +709,12 @@ def main():
     odom_stamps = [item[0] for item in odom_samples]
     dominant_odom_child_frame = odom_child_counts.most_common(1)[0][0] if odom_child_counts else ""
     static_extrinsic_cache = {}
+    odom_align_state = {
+        "matrix": None,
+        "aligned_to_tf": False,
+        "stamp_ns": None,
+        "translation_m": None,
+    }
 
     def _lookup_camera_transform(stamp_ns, rgb_frame_id):
         if ODOM_SOURCE == "tf":
@@ -756,7 +762,22 @@ def main():
         mat_odom_child = np.eye(4, dtype=np.float64)
         mat_odom_child[:3, :3] = r_interp.as_matrix()
         mat_odom_child[:3, 3] = list(xyz)
-        mat_odom_opt = mat_odom_child @ mat_child_opt
+        if odom_align_state["matrix"] is None:
+            try:
+                tf_ref = tf_buffer.lookup_transform(
+                    ODOM_FRAME, child_frame,
+                    Time(nanoseconds=stamp_ns), timeout=Duration(nanoseconds=0),
+                )
+                mat_tf_child = _transform_stamped_to_matrix(tf_ref)
+                mat_align = mat_tf_child @ np.linalg.inv(mat_odom_child)
+                odom_align_state["matrix"] = mat_align
+                odom_align_state["aligned_to_tf"] = True
+                odom_align_state["stamp_ns"] = int(stamp_ns)
+                odom_align_state["translation_m"] = [float(v) for v in mat_align[:3, 3]]
+            except Exception:
+                pass
+        align_mat = odom_align_state["matrix"] if odom_align_state["matrix"] is not None else np.eye(4, dtype=np.float64)
+        mat_odom_opt = align_mat @ mat_odom_child @ mat_child_opt
         q_opt = Rotation.from_matrix(mat_odom_opt[:3, :3]).as_quat()
         return _make_transform_ns(mat_odom_opt[:3, 3], q_opt)
 
@@ -999,6 +1020,9 @@ def main():
         "odom_topic": ODOM_TOPIC,
         "odom_child_frame_id": dominant_odom_child_frame or None,
         "odom_interp_max_gap_ns": ODOM_INTERP_MAX_GAP_NS,
+        "odom_origin_aligned_to_tf": odom_align_state["aligned_to_tf"],
+        "odom_align_stamp_ns": odom_align_state["stamp_ns"],
+        "odom_align_translation_m": odom_align_state["translation_m"],
         "segmentation_mode": SEGMENTATION_MODE,
         "rgb_encodings": dict(rgb_encodings),
         "depth_encodings": dict(depth_encodings),

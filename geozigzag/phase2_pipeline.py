@@ -501,7 +501,10 @@ def _run_odom_reconstruction_comparison(
                 sub_frame_data,
                 config=config,
                 observations_jsonl=sub_out / "observations.jsonl",
-                odom_poses=odom_series["raw_streams"].get(topic, []),
+                odom_poses=(
+                    odom_series.get("aligned_streams", {}).get(src_key)
+                    or odom_series["raw_streams"].get(topic, [])
+                ),
             )
             sources_out[src_key] = _summarize_source_reconstruction(
                 src_key,

@@ -46,9 +46,9 @@ def generate_field_evaluation_report(
         f"- **DB3 SHA-256:** `{source_db3_sha256 or 'n/a'}`",
         "- **Guardas de seguridad:** `physical_robot_accessed=false`, `gnss_used=false`, `ground_truth_used_as_reconstruction_or_planner_input=false`",
         "",
-        "## 1. Trayectoria de las tres fuentes de odometría",
+        "## 1. Trayectoria de las tres fuentes de odometría (base_link equivalente alineada en t0)",
         "",
-        "| Fuente | Topic | Frame → Child Frame | Muestras | Frecuencia (Hz) | Longitud (m) | Desplazamiento neto (m) | ΔYaw final (°) |",
+        "| Fuente | Topic | Frame → Child nativo | Muestras | Frecuencia (Hz) | Longitud (m) | Desplazamiento neto (m) | ΔYaw final (°) |",
         "|---|---|---|---:|---:|---:|---:|---:|",
     ]
 
