@@ -100,13 +100,22 @@ def overlay_robot_description(description_xml: str, config: dict[str, object]) -
     robot = ET.fromstring(description_xml)
     camera = CameraConfig(**config.get("camera", {}))
     noise = NoiseConfig(**config.get("noise", {}))
+    camera_sensors_enabled = config.get("camera_sensors_enabled", True)
+    if type(camera_sensors_enabled) is not bool:
+        raise ValueError("camera_sensors_enabled must be a boolean")
     namespace = "/" + config["namespace"].strip("/")
     topics = config["mapping"]["topics"]
     frames = config["mapping"]["frames"]
-    origin = _required(robot, "joint[@name='zed_camera_link_joint']/origin")
-    x, y, _ = origin.attrib["xyz"].split()
-    mount_z = camera.height_m - WILDBOAR_GROUNDED_BASE_HEIGHT_M
-    origin.set("xyz", f"{x} {y} {mount_z:.12g}")
+    if camera_sensors_enabled:
+        origin = _required(robot, "joint[@name='zed_camera_link_joint']/origin")
+        x, y, _ = origin.attrib["xyz"].split()
+        mount_z = camera.height_m - WILDBOAR_GROUNDED_BASE_HEIGHT_M
+        origin.set("xyz", f"{x} {y} {mount_z:.12g}")
+    else:
+        parents = {child: parent for parent in robot.iter() for child in parent}
+        for sensor in list(robot.findall(".//sensor")):
+            if sensor.get("type") in {"camera", "depth"}:
+                parents[sensor].remove(sensor)
 
     for plugin in robot.findall(".//plugin"):
         if not plugin.get("filename", "").startswith("libgazebo_ros_"):
@@ -140,24 +149,25 @@ def overlay_robot_description(description_xml: str, config: dict[str, object]) -
             camera_sdf.remove(vertical_fov)  # Derived from aspect ratio and horizontal FOV.
         _gaussian_noise(camera_sdf, noise.rgb_stddev, camera=True)
 
-    rgbd = _required(robot, ".//sensor[@name='zed_camera_sensor']/plugin")
-    _validate_frame(robot, frames, "camera_optical", rgbd.findtext("frame_name"))
-    _set(rgbd, "ros/namespace", namespace)
-    camera_name = rgbd.findtext("camera_name")
-    depth_topic = RAW_DEPTH_TOPIC if noise.depth_stddev_m else topics["depth"]
-    cloud_topic = RAW_POINT_CLOUD_TOPIC if noise.depth_stddev_m else topics["point_cloud"]
-    _replace_remaps(rgbd, {
-        f"{camera_name}/image_raw": topics["rgb"],
-        f"{camera_name}/camera_info": topics["camera_info"],
-        f"{camera_name}/depth/image_raw": depth_topic,
-        f"{camera_name}/depth/camera_info": topics["depth_camera_info"],
-        f"{camera_name}/points": cloud_topic,
-    })
-    _set(rgbd, "min_depth", camera.near_clip_m)
-    _set(rgbd, "max_depth", camera.far_clip_m)
-    # Match the pixel centers used by the stock plugin's PointCloud2 projection.
-    _set(rgbd, "cx", (camera.width - 1) / 2)
-    _set(rgbd, "cy", (camera.height - 1) / 2)
+    if camera_sensors_enabled:
+        rgbd = _required(robot, ".//sensor[@name='zed_camera_sensor']/plugin")
+        _validate_frame(robot, frames, "camera_optical", rgbd.findtext("frame_name"))
+        _set(rgbd, "ros/namespace", namespace)
+        camera_name = rgbd.findtext("camera_name")
+        depth_topic = RAW_DEPTH_TOPIC if noise.depth_stddev_m else topics["depth"]
+        cloud_topic = RAW_POINT_CLOUD_TOPIC if noise.depth_stddev_m else topics["point_cloud"]
+        _replace_remaps(rgbd, {
+            f"{camera_name}/image_raw": topics["rgb"],
+            f"{camera_name}/camera_info": topics["camera_info"],
+            f"{camera_name}/depth/image_raw": depth_topic,
+            f"{camera_name}/depth/camera_info": topics["depth_camera_info"],
+            f"{camera_name}/points": cloud_topic,
+        })
+        _set(rgbd, "min_depth", camera.near_clip_m)
+        _set(rgbd, "max_depth", camera.far_clip_m)
+        # Match the pixel centers used by the stock plugin's PointCloud2 projection.
+        _set(rgbd, "cx", (camera.width - 1) / 2)
+        _set(rgbd, "cy", (camera.height - 1) / 2)
 
     for imu in robot.findall(".//sensor[@type='imu']"):
         for channel, stddev in (

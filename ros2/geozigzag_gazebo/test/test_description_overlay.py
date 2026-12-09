@@ -150,6 +150,22 @@ class DescriptionOverlayTests(unittest.TestCase):
                 self.assertAlmostEqual(math.sin(yaw), 0.0)
         self.assertEqual(mounts, [mounts[0]] * 3)
 
+    def test_disabled_camera_sensors_keep_robot_frames_and_navigation_plugins(self) -> None:
+        config = deepcopy(self.config)
+        config["camera_sensors_enabled"] = False
+        robot = ET.fromstring(self.overlay(STOCK_DESCRIPTION, config))
+
+        self.assertEqual(robot.findall(".//sensor[@type='camera']"), [])
+        self.assertEqual(robot.findall(".//sensor[@type='depth']"), [])
+        self.assertEqual(robot.findall(".//plugin[@name='zed_node']"), [])
+        self.assertIsNotNone(robot.find("link[@name='zed_camera_link']"))
+        self.assertIsNotNone(robot.find("link[@name='zed_camera_depth_optical_frame']"))
+        self.assertIsNotNone(robot.find("joint[@name='zed_camera_link_joint']"))
+        self.assertIsNotNone(robot.find(".//sensor[@name='imu_sensor']"))
+        self.assertIsNotNone(robot.find(".//sensor[@name='ublox_rtk_sensor']"))
+        self.assertIsNotNone(robot.find(".//plugin[@name='differential_drive']"))
+        self.assertIsNotNone(robot.find(".//plugin[@name='robot_joint_state']"))
+
     def test_existing_link_cannot_be_substituted_for_a_sensor_mount(self) -> None:
         for key in ("imu", "gnss", "camera_optical", "base"):
             with self.subTest(frame=key):

@@ -1,0 +1,216 @@
+"""Generate a structured Markdown evaluation report for Wildboar 2 field survey runs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+def generate_field_evaluation_report(
+    *,
+    run_dir: Path,
+    source_bag: Path,
+    source_db3_sha256: str | None,
+    frame_data: dict[str, Any],
+    odom_report: dict[str, Any],
+    field_result: dict[str, Any],
+    viz_paths: dict[str, Any],
+    out_path: Path | None = None,
+) -> Path:
+    """Write ``FIELD_EVALUATION_REPORT.md`` inside ``run_dir``."""
+    target = out_path or (run_dir / "FIELD_EVALUATION_REPORT.md")
+    counts = frame_data.get("counts", {})
+    endpoint_classes = frame_data.get("endpoint_class_counts", {})
+    status = field_result.get("status", "UNKNOWN")
+
+    lines: list[str] = [
+        "# GeoZigZag Phase 2 — Informe de Evaluación de Campo (Jabalí 2)",
+        "",
+        f"- **Estado del pipeline:** `{status}`",
+        f"- **Directorio de ejecución:** `{run_dir}`",
+        f"- **Rosbag fuente:** `{source_bag}`",
+        f"- **DB3 SHA-256:** `{source_db3_sha256 or 'n/a'}`",
+        "- **Guardas de seguridad:** `physical_robot_accessed=false`, `gnss_used=false`, `ground_truth_used_as_reconstruction_or_planner_input=false`",
+        "",
+        "## 1. Trayectoria de las tres fuentes de odometría",
+        "",
+        "| Fuente | Topic | Frame → Child Frame | Muestras | Frecuencia (Hz) | Longitud (m) | Desplazamiento neto (m) | ΔYaw final (°) |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
+    ]
+
+    for key, label in (
+        ("primary_odom", "Principal (EKF)"),
+        ("wheel_odom", "Ruedas"),
+        ("zed_odom", "Visual ZED (VIO)"),
+    ):
+        s = odom_report.get("streams", {}).get(key, {})
+        if not s.get("available"):
+            lines.append(f"| {label} | `{s.get('topic', 'n/a')}` | no disponible | 0 | - | - | - | - |")
+            continue
+        f_id = ", ".join(s.get("frame_ids", {}).keys()) or "?"
+        c_id = ", ".join(s.get("child_frame_ids", {}).keys()) or "?"
+        rel = s.get("relative_summary", {})
+        hz = f"{s['rate_hz']:.2f}" if s.get("rate_hz") is not None else "n/a"
+        lines.append(
+            f"| {label} | `{s['topic']}` | `{f_id} → {c_id}` | {s['count']} | {hz} | "
+            f"{rel.get('path_length_m', 0.0):.4f} | {rel.get('net_displacement_m', 0.0):.4f} | "
+            f"{rel.get('final_yaw_deg', 0.0):.2f} |"
+        )
+
+    tf_cons = odom_report.get("primary_odom_vs_tf_consistency", {})
+    lines.extend([
+        "",
+        f"- Consistencia `/wildboar2/odom` vs `/tf` (`odom → base_footprint`): "
+        f"{tf_cons.get('shared_stamps', 0)}/{tf_cons.get('primary_count', 0)} timestamps compartidos, "
+        f"residuo máximo `{tf_cons.get('max_abs_pose_residual')}`.",
+    ])
+    for comp_key, label in (
+        ("wheel_odom_vs_primary_odom", "Ruedas vs Principal (alineada en `base_link`)"),
+        ("zed_odom_vs_primary_odom", "ZED vs Principal (convertida `zed_camera_link → base_link` y alineada en `t0`)"),
+    ):
+        c = odom_report.get("relative_base_comparisons", {}).get(comp_key, {})
+        if c.get("matched_samples", 0) > 0:
+            xy = c["xy_error_m"]
+            yaw = c["abs_yaw_error_deg"]
+            lines.append(
+                f"- **{label}:** {c['matched_samples']} muestras, "
+                f"XY RMSE `{xy['rmse']:.4f} m` (máx `{xy['max']:.4f} m`), "
+                f"Yaw RMSE `{yaw['rmse']:.3f}°` (máx `{yaw['max']:.3f}°`)."
+            )
+    lines.extend([
+        "",
+        "![Comparación de odometrías](odometry/odometry_comparison.png)",
+        "",
+        "## 2. Observaciones RGB-D proyectadas",
+        "",
+        f"- **Pares RGB-D sincronizados:** {counts.get('paired_frames', 0)} "
+        f"(CameraInfo exactos: {counts.get('exact_camera_info_frame_pairs', 0)}, "
+        f"TF resueltos en `{frame_data.get('odom_frame', 'odom')}`: {counts.get('tf_resolved_frames', 0)})",
+        f"- **Encodings observados:** RGB `{frame_data.get('rgb_encodings', {})}`, Depth `{frame_data.get('depth_encodings', {})}`",
+        f"- **Modo de segmentación:** `{frame_data.get('segmentation_mode', 'hsv')}`",
+        f"- **Segmentos de línea extraídos:** {counts.get('observations', 0)} "
+        f"(puntos proyectados: {counts.get('observed_line_points', 0)})",
+        "",
+        "![Muestras RGB-D y máscara](visualizations/sample_rgbd_panels.png)",
+        "",
+        "## 3. Reconstrucción cenital del campo",
+        "",
+        "![Reconstrucción cenital del campo](visualizations/topdown_reconstruction.png)",
+        "",
+        "- Archivo vectorial: `visualizations/topdown_reconstruction.svg`",
+        "",
+        "## 4. Orientación, separación, número y longitud estimada de las paredes",
+        "",
+    ])
+
+    geom = field_result.get("geometry_model")
+    if geom:
+        lines.extend([
+            f"- **Orientación (`{geom.get('row_direction_status')}`):** `{geom['row_direction_deg']:.2f}°`",
+            f"- **Número de paredes detectadas:** `{geom['wall_count']}` (carriles inferidos: `{geom['lane_count']}`)",
+            f"- **Separación media entre paredes:** `{geom['row_spacing_m']:.4f} m` (RMS `{geom['spacing_residual_rms_m']:.4f} m`)",
+            f"- **Solapamiento longitudinal común:** `[{geom['common_longitudinal_extent_m'][0]:.2f}, {geom['common_longitudinal_extent_m'][1]:.2f}] m` "
+            f"(longitud `{geom['common_longitudinal_extent_m'][1] - geom['common_longitudinal_extent_m'][0]:.2f} m`)",
+            "",
+            "| Pared | Offset normal (m) | Intervalo s (m) | Longitud estimada (m) | Observaciones | RMSE línea (m) |",
+            "|---:|---:|---|---:|---:|---:|",
+        ])
+        for w in geom.get("walls", []):
+            s0, s1 = w["s_interval_m"]
+            lines.append(
+                f"| W{w['wall_index']} | {w['offset_m']:.3f} | [{s0:.2f}, {s1:.2f}] | "
+                f"{s1 - s0:.2f} | {w['observation_count']} | {w['line_rmse_m']:.4f} |"
+            )
+    else:
+        lines.append(f"- **Sin reconstrucción geométrica aceptada (`{status}`):** {field_result.get('reason', 'sin detalles')}")
+        families = field_result.get("diagnostics", {}).get("orientation_families", [])
+        if families:
+            lines.append("- Familias de orientación candidatas:")
+            for fam in families[:5]:
+                lines.append(
+                    f"  - `{fam['angle_deg']:.1f}°`: {fam['wall_count']} paredes, "
+                    f"{fam['observation_count']} observaciones, span total `{fam['total_wall_span_m']:.2f} m`"
+                )
+
+    lines.extend([
+        "",
+        "## 5. Incertidumbre y evidencias de los extremos físicos",
+        "",
+        f"- **Conteo global de terminales en observaciones RGB-D:** `{endpoint_classes}`",
+        "",
+    ])
+    if geom:
+        lines.extend([
+            f"- **Todos los extremos observados directamente:** `{geom.get('endpoints_all_observed')}`",
+            "",
+            "| Pared | Inicio (estado / σ 1σ m) | Fin (estado / σ 1σ m) |",
+            "|---:|---|---|",
+        ])
+        for w in geom.get("walls", []):
+            st = w.get("endpoint_status", ["inferred", "inferred"])
+            unc = w.get("endpoint_uncertainty_1sigma_m", [None, None])
+            lines.append(
+                f"| W{w['wall_index']} | `{st[0]}` (σ=`{unc[0]:.3f}` m) | `{st[1]}` (σ=`{unc[1]:.3f}` m) |"
+            )
+    else:
+        lines.append("- No hay paredes aceptadas sobre las que evaluar extremos físicos.")
+
+    lines.extend([
+        "",
+        "## 6. Parámetros enviados al planner (detectados, inferidos y configurados)",
+        "",
+    ])
+    params = (geom or field_result).get("parameters_by_status", {})
+    for group_key, title in (("detected", "Detectados"), ("inferred", "Inferidos"), ("configured", "Configurados")):
+        group = params.get(group_key, {})
+        lines.append(f"### {title}")
+        if not group:
+            lines.append("- Ninguno.")
+        else:
+            for name, entry in group.items():
+                val = entry.get("value")
+                unc = entry.get("uncertainty")
+                unc_txt = f" (σ/RMS={unc})" if unc is not None else ""
+                lines.append(f"- `{name}` = `{val}`{unc_txt} — fuente: {entry.get('source')}")
+        lines.append("")
+
+    planner_req = field_result.get("planner_request")
+    if planner_req:
+        lines.extend([
+            "```json",
+            json.dumps({
+                "row_spacing_m": planner_req.get("row_spacing_m"),
+                "row_direction_deg": planner_req.get("row_direction_deg"),
+                "lane_count": planner_req.get("lane_count"),
+                "point_spacing_m": planner_req.get("point_spacing_m"),
+                "start_corner": planner_req.get("start_corner"),
+                "crop_wall_count": len(planner_req.get("crop_walls", [])),
+                "robot": planner_req.get("robot"),
+            }, indent=2),
+            "```",
+            "",
+        ])
+
+    lines.extend([
+        "## 7. Visualización de la misión generada",
+        "",
+    ])
+    mission = field_result.get("mission_candidate")
+    if status == "PLANNED" and mission:
+        lines.extend([
+            f"- **Estado de misión:** `{mission['status']}` (`execution_authorized={mission['execution_authorized']}`)",
+            f"- **Carriles planificados:** `{mission['row_count']}`, **Waypoints:** `{mission['waypoint_count']}`, "
+            f"**Longitud de ruta:** `{mission['route_length_m']:.2f} m`",
+            f"- **Holgura mínima a paredes reconstruidas:** `{mission['minimum_wall_clearance_m']:.3f} m`",
+            "- **Artefacto de misión:** `planning/mission_candidate.json`",
+            "- La ruta completa sobre las paredes reconstruidas se muestra en `visualizations/topdown_reconstruction.png`.",
+        ])
+    else:
+        lines.append(
+            f"- **Misión no generada:** la geometría no superó los criterios de aceptación (`{status}`). "
+            f"Detalle en `planning/abstention_report.json`."
+        )
+
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target

@@ -1,0 +1,111 @@
+{
+  "execution": {
+    "camera_sensors": false,
+    "controller": {
+      "clock_stale_wall_s": 0.75,
+      "hard_cross_track_bound_m": 0.03,
+      "heading_gain": 1.5,
+      "heading_tolerance_rad": 0.03,
+      "lookahead_m": 0.2,
+      "max_angular_speed_rad_s": 0.2,
+      "max_linear_speed_mps": 0.1,
+      "odom_max_age_s": 0.25,
+      "path_sim_deadline_s": 600.0,
+      "path_wall_deadline_s": 1200.0,
+      "position_tolerance_m": 0.02,
+      "progress_epsilon_m": 0.01,
+      "rotation_anchor_policy": "runtime_midpoint",
+      "stall_wall_timeout_s": 20.0,
+      "stop_wall_timeout_s": 12.0,
+      "waypoint_sim_timeout_s": 60.0,
+      "waypoint_wall_timeout_s": 60.0
+    },
+    "gazebo_master_uri": "http://127.0.0.1:11565",
+    "gui": false,
+    "initial_x_m": -7.35,
+    "initial_y_m": -2.35,
+    "initial_yaw_deg": 45.0,
+    "mapping": "simulation.yaml",
+    "namespace": "wildboar_sim",
+    "open_headland_assumed_clear": true,
+    "post_mission_record_s": 2.1,
+    "preflight": {
+      "entry_position_tolerance_m": 0.03,
+      "entry_yaw_tolerance_rad": 0.03,
+      "maximum_quiet_position_drift_m": 0.01,
+      "maximum_quiet_yaw_drift_rad": 0.01,
+      "minimum_clock_span_s": 2.0,
+      "minimum_odom_samples": 30,
+      "wall_timeout_s": 8.0
+    },
+    "recorder_node_name": "phase2_bag_recorder",
+    "recorder_start_timeout_s": 10.0,
+    "ros_domain_id": 220,
+    "rviz": false,
+    "scenario": "baseline.yaml",
+    "startup_timeout_s": 45.0,
+    "teleop": false
+  },
+  "experiment": {
+    "name": "phase2-nominal-mvp",
+    "output_root": "/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-P2-PIPELINE-MVP-001",
+    "task_id": "GZP2-P2-PIPELINE-MVP-001"
+  },
+  "planner": {
+    "approach_reserve_m": 0.05,
+    "clearance_m": 0.3,
+    "entry_lateral_reserve_m": 0.05,
+    "headland_m": 0.5,
+    "lane_count": 2,
+    "lateral_field_margin_m": 0.75,
+    "max_steering_deg": 35.0,
+    "point_spacing_m": 0.5,
+    "robot_kind": "differential",
+    "start_corner": "se",
+    "wheelbase_m": 1.0
+  },
+  "reconstruction": {
+    "axis_informed_by_prior_ground_truth_context": true,
+    "coordinate_frame": "odom",
+    "endpoint_group_gap_m": 0.1,
+    "maximum_pilot_distance_m": 0.8,
+    "minimum_observations_per_wall": 50,
+    "offset_cluster_gap_m": 0.3,
+    "orientation_tolerance_deg": 2.5,
+    "row_direction_deg": 135.0,
+    "row_direction_source": "Configured axis based on prior scenario context; explicitly not an autonomous orientation estimate.",
+    "support_margin_m": 0.1
+  },
+  "regression_reference": {
+    "expected_changed_waypoint_sequences": [
+      16,
+      20
+    ],
+    "mission": "/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-NOM-PLAN-EXEC-003/planning/mission_attempt019_from_pilot002.json",
+    "mission_sha256": "5dc88bf2508582251758c4cb66fb0d1fd5d6ac18b0a1a1f7c88a2b54fc36a986"
+  },
+  "ros": {
+    "setup_files": [
+      "/opt/ros/humble/setup.bash",
+      "/home/robotica/easynav_sim_ws/install/setup.bash",
+      "/home/robotica/gazebo_ws/install/setup.bash"
+    ]
+  },
+  "source": {
+    "expected_db3_sha256": "47b752ed44b7869e1c3de47a78ecb60e3bdcb3d0729216b69ed0c3755d23e427",
+    "rosbag": "/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-NOM-SIM-001/rosbag/baseline_seed7_complete_headland_attempt_005"
+  },
+  "topics": {
+    "clock": "/clock",
+    "cmd_vel": "/wildboar_sim/cmd_vel",
+    "depth": "/wildboar_sim/camera/depth/depth_registered",
+    "depth_info": "/wildboar_sim/camera/depth/camera_info",
+    "imu": "/wildboar_sim/imu/data",
+    "mission_events": "/wildboar_sim/mission/events",
+    "odom": "/wildboar_sim/odom",
+    "rgb": "/wildboar_sim/camera/rgb/image_rect_color",
+    "rgb_info": "/wildboar_sim/camera/rgb/camera_info",
+    "tf": "/tf",
+    "tf_static": "/tf_static"
+  }
+}

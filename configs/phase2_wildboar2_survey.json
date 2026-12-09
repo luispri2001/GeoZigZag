@@ -1,0 +1,71 @@
+{
+  "execution": {
+    "enabled": false,
+    "mode": "offline_survey_only"
+  },
+  "experiment": {
+    "name": "phase2-wildboar2-real-survey",
+    "output_root": "/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-P2-WILDBOAR2-SURVEY-001",
+    "pipeline_mode": "field_survey",
+    "task_id": "GZP2-P2-WILDBOAR2-SURVEY-001"
+  },
+  "planner": {
+    "clearance_m": 0.3,
+    "headland_m": 0.5,
+    "lateral_field_margin_m": 0.75,
+    "max_steering_deg": 35.0,
+    "point_spacing_m": 0.5,
+    "robot_kind": "differential",
+    "start_corner": "se",
+    "wheelbase_m": 1.0
+  },
+  "reconstruction": {
+    "camera_info_tolerance_ns": 0,
+    "coordinate_frame": "odom",
+    "endpoint_candidate_tolerance_m": 0.15,
+    "endpoint_group_gap_m": 0.1,
+    "equal_spacing_tolerance_m": 0.35,
+    "max_unobserved_gap_m": 0.75,
+    "minimum_common_span_m": 0.8,
+    "minimum_observations_per_wall": 10,
+    "minimum_survey_travel_m": 0.5,
+    "minimum_wall_span_m": 0.8,
+    "offset_cluster_gap_m": 0.3,
+    "orientation_tolerance_deg": 5.0,
+    "rgbd_sync_tolerance_ns": 0,
+    "row_direction_deg": "auto",
+    "segmentation": {
+      "depth_max_m": 6.0,
+      "depth_min_m": 0.25,
+      "height_z_max_m": 1.8,
+      "height_z_min_m": 0.15,
+      "max_points_per_frame": 4000,
+      "mode": "height_band"
+    },
+    "tf_cache_seconds": 3600.0
+  },
+  "ros": {
+    "setup_files": [
+      "/opt/ros/humble/setup.bash"
+    ]
+  },
+  "source": {
+    "classification": "recorded real Wildboar 2 RGB-D; manual survey",
+    "kind": "real_robot",
+    "label": "recorded_real_robot_rgbd",
+    "rosbag": "/home/robotica/.local/share/geozigzag/phase2/rosbags/wildboar2/geozigzag_survey_20261209_111319"
+  },
+  "topics": {
+    "cmd_vel": "/wildboar2/cmd_vel",
+    "depth": "/wildboar2/zed/depth/depth_registered",
+    "depth_info": "/wildboar2/zed/depth/camera_info",
+    "imu": "/wildboar2/imu",
+    "odom": "/wildboar2/odom",
+    "rgb": "/wildboar2/zed/rgb/color/rect/image",
+    "rgb_info": "/wildboar2/zed/rgb/color/rect/camera_info",
+    "tf": "/tf",
+    "tf_static": "/tf_static",
+    "wheel_odom": "/wildboar2/wheel/odometry",
+    "zed_odom": "/wildboar2/zed/odom"
+  }
+}

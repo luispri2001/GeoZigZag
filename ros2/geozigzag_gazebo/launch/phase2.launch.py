@@ -112,6 +112,7 @@ def _launch_setup(context):
     z = WILDBOAR_GROUNDED_BASE_HEIGHT_M + pose.z_m
 
     teleop = value("teleop") == "true"
+    camera_sensors_enabled = value("camera_sensors") == "true"
     rviz = value("rviz") == "true"
     if teleop:
         _require_package("teleop_twist_keyboard")
@@ -127,7 +128,10 @@ def _launch_setup(context):
         mappings={"simulation": "true"},
     ).toxml()
     description = overlay_robot_description(
-        stock, {**asdict(scenario), "namespace": namespace, "mapping": mapping}
+        stock, {
+            **asdict(scenario), "namespace": namespace, "mapping": mapping,
+            "camera_sensors_enabled": camera_sensors_enabled,
+        }
     )
     world, ground_truth = write_scenario_outputs(scenario, Path(value("output_dir")).resolve())
 
@@ -181,7 +185,7 @@ def _launch_setup(context):
             }],
             output="screen",
         ))
-    if scenario.noise.depth_stddev_m:
+    if camera_sensors_enabled and scenario.noise.depth_stddev_m:
         actions.append(Node(
             package="geozigzag_gazebo", executable="depth_noise", namespace=namespace,
             remappings=[("depth", topics["depth"]), ("points", topics["point_cloud"])],
@@ -235,6 +239,10 @@ def generate_launch_description():
                               description="Open the optional RViz client."),
         DeclareLaunchArgument("teleop", default_value="false", choices=["true", "false"],
                               description="Open the optional keyboard teleop in a terminal."),
+        DeclareLaunchArgument(
+            "camera_sensors", default_value="true", choices=["true", "false"],
+            description="Enable RGB and depth camera sensors.",
+        ),
         DeclareLaunchArgument(
             "initial_x_m", default_value="", description="Override field-local x in meters.",
         ),

@@ -2,7 +2,7 @@
 
 import math
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 
 from .geometry import ll_to_xy, local_origin, normalize_angle, xy_to_ll
 from .headland import dubins_words, pivot_connection, sample_dubins
@@ -12,6 +12,21 @@ MAX_WAYPOINTS = 100_000
 COVERAGE_TOLERANCE_M = 1e-6
 
 
+def _is_wgs84_point(point):
+    return (
+        isinstance(point, (list, tuple))
+        and len(point) == 2
+        and all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            for value in point
+        )
+        and -85 <= point[0] <= 85
+        and -180 <= point[1] <= 180
+    )
+
+
 def generate_robot_coverage(
     vertices,
     row_spacing_m=0.75,
@@ -19,6 +34,9 @@ def generate_robot_coverage(
     row_direction_deg=None,
     start_corner="nw",
     robot=None,
+    row_anchor=None,
+    lane_count=None,
+    crop_walls=None,
 ):
     robot = robot or RobotProfile()
     for name, value in (
@@ -34,17 +52,31 @@ def generate_robot_coverage(
             raise ValueError(f"{name} must be finite and at least 0.1 m.")
     if not 3 <= len(vertices) <= 500:
         raise ValueError("Supply 3–500 field vertices.")
-    if any(
-        len(p) != 2
-        or not all(
-            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-            for v in p
-        )
-        or not -85 <= p[0] <= 85
-        or not -180 <= p[1] <= 180
-        for p in vertices
-    ):
+    if any(not _is_wgs84_point(point) for point in vertices):
         raise ValueError("Invalid WGS84 latitude/longitude pair.")
+    if row_anchor is not None and not _is_wgs84_point(row_anchor):
+        raise ValueError("Row anchor must be a WGS84 [latitude, longitude] point.")
+    if lane_count is not None and (
+        isinstance(lane_count, bool)
+        or not isinstance(lane_count, int)
+        or not 1 <= lane_count <= 2000
+    ):
+        raise ValueError("Lane count must be an integer from 1 to 2,000.")
+    if row_anchor is None and lane_count is not None:
+        raise ValueError("Lane count requires row_anchor.")
+    if crop_walls is None:
+        crop_walls = []
+    if not isinstance(crop_walls, (list, tuple)) or len(crop_walls) > 500:
+        raise ValueError("Crop walls must be a list of at most 500 polylines.")
+    for wall in crop_walls:
+        if (
+            not isinstance(wall, (list, tuple))
+            or not 2 <= len(wall) <= 500
+            or any(not _is_wgs84_point(point) for point in wall)
+        ):
+            raise ValueError(
+                "Each crop wall must be a polyline of 2–500 WGS84 coordinate pairs."
+            )
     if start_corner not in {"nw", "ne", "sw", "se"}:
         raise ValueError("Start corner must be nw, ne, sw or se.")
     origin = local_origin(vertices)
@@ -62,8 +94,10 @@ def generate_robot_coverage(
     if row_direction_deg is None:
         a, b = max(zip(xy, xy[1:] + xy[:1]), key=lambda edge: math.dist(*edge))
         row_direction_deg = math.degrees(math.atan2(b[0] - a[0], b[1] - a[1]))
-    if not isinstance(row_direction_deg, (int, float)) or not math.isfinite(
-        row_direction_deg
+    if (
+        isinstance(row_direction_deg, bool)
+        or not isinstance(row_direction_deg, (int, float))
+        or not math.isfinite(row_direction_deg)
     ):
         raise ValueError("Row direction must be finite.")
     angle = math.radians(row_direction_deg % 180)
@@ -76,17 +110,50 @@ def generate_robot_coverage(
         raise ValueError(
             "Headland/clearance leaves no connected working area. Reduce them or enlarge the field."
         )
+    crop_wall_lines = [
+        LineString([ll_to_xy(*point, *origin) for point in wall])
+        for wall in crop_walls
+    ]
+    if any(wall.length <= 1e-3 for wall in crop_wall_lines):
+        raise ValueError("Each crop wall must have nonzero length.")
+    crop_wall_buffers = [wall.buffer(robot.clearance_m) for wall in crop_wall_lines]
+
     projected = [p[0] * v[0] + p[1] * v[1] for p in work.exterior.coords]
     low, high = min(projected), max(projected)
-    count = math.floor((high - low) / row_spacing_m) + 1
+    if row_anchor is None:
+        count = math.floor((high - low) / row_spacing_m) + 1
+        # Preserve the legacy grid phase when no measured anchor is supplied.
+        offset = (low + high - (count - 1) * row_spacing_m) / 2
+        lane_offsets = [offset + i * row_spacing_m for i in range(count)]
+    else:
+        anchor_xy = ll_to_xy(*row_anchor, *origin)
+        if not work.buffer(COVERAGE_TOLERANCE_M).covers(Point(anchor_xy)):
+            raise ValueError("Row anchor must lie inside the working area.")
+        anchor_offset = anchor_xy[0] * v[0] + anchor_xy[1] * v[1]
+        if lane_count is None:
+            first_index = math.ceil((low - anchor_offset) / row_spacing_m - 1e-10)
+            last_index = math.floor((high - anchor_offset) / row_spacing_m + 1e-10)
+            lane_offsets = [
+                anchor_offset + index * row_spacing_m
+                for index in range(first_index, last_index + 1)
+            ]
+        else:
+            lane_offsets = [
+                anchor_offset + index * row_spacing_m
+                for index in range(lane_count)
+            ]
+            if lane_offsets[-1] > high + COVERAGE_TOLERANCE_M:
+                raise ValueError("Lane count extends beyond the working area.")
+            if lane_offsets[0] < low - COVERAGE_TOLERANCE_M:
+                raise ValueError("Lane count extends beyond the working area.")
+        count = len(lane_offsets)
     if count > 2000:
         raise ValueError("Too many rows (maximum 2,000). Increase row spacing.")
-    # Centre the sweep so the last gap is never a tiny extra row.
-    offset = (low + high - (count - 1) * row_spacing_m) / 2
+    if count == 0:
+        raise ValueError("No anchored navigation lanes intersect the working area.")
     rows = []
     extent = 10_000
-    for i in range(count):
-        s = offset + i * row_spacing_m
+    for i, s in enumerate(lane_offsets):
         line = LineString(
             [
                 (s * v[0] - extent * u[0], s * v[1] - extent * u[1]),
@@ -99,11 +166,22 @@ def generate_robot_coverage(
             if clipped.geom_type == "LineString"
             else list(getattr(clipped, "geoms", []))
         )
+        lane_parts = 0
         for part in parts:
             if part.geom_type == "LineString" and part.length > 0.1:
                 ends = [tuple(part.coords[0]), tuple(part.coords[-1])]
                 ends.sort(key=lambda p: p[0] * u[0] + p[1] * u[1])
+                row_line = LineString(ends)
+                if any(wall.intersects(row_line) for wall in crop_wall_buffers):
+                    raise ValueError(
+                        f"Navigation lane {i + 1} intersects crop wall clearance."
+                    )
                 rows.append(ends)
+                lane_parts += 1
+        if row_anchor is not None and lane_count is not None and lane_parts == 0:
+            raise ValueError(
+                f"Anchored navigation lane {i + 1} misses the working area."
+            )
     if not rows:
         raise ValueError("No usable crop rows remain.")
     minx, miny, maxx, maxy = field.bounds
@@ -169,6 +247,7 @@ def generate_robot_coverage(
         start = (*a, yaw)
         if poses:
             previous = poses[-1][:3]
+            blocked_by_crop_wall = False
             if robot.kind == "ackermann":
                 candidates = sorted(
                     dubins_words(previous, start, robot.minimum_radius_m),
@@ -198,9 +277,16 @@ def generate_robot_coverage(
                     # Check the sampled centreline with a two-sagitta tolerance
                     # around that boundary, then check the entire chord envelope
                     # against the robot-clearance inset.
+                    clearance_path = chord_path.buffer(sagitta)
                     if headland.buffer(2 * sagitta + 1e-8).covers(
                         chord_path
-                    ) and allowed.covers(chord_path.buffer(sagitta)):
+                    ) and allowed.covers(clearance_path):
+                        if any(
+                            wall.intersects(clearance_path)
+                            for wall in crop_wall_buffers
+                        ):
+                            blocked_by_crop_wall = True
+                            continue
                         connection = sampled
                         distance = sum(lengths) * robot.minimum_radius_m
                         break
@@ -208,11 +294,20 @@ def generate_robot_coverage(
                 word = "pivot"
                 connection = pivot_connection(previous, start, spacing)
                 distance = math.dist(previous[:2], start[:2])
-                if not checked_headland.covers(
-                    LineString([p[:2] for p in connection])
+                connection_line = LineString([p[:2] for p in connection])
+                if not checked_headland.covers(connection_line):
+                    connection = None
+                elif any(
+                    wall.intersects(connection_line) for wall in crop_wall_buffers
                 ):
                     connection = None
+                    blocked_by_crop_wall = True
             if connection is None:
+                if blocked_by_crop_wall:
+                    raise ValueError(
+                        f"No checked {robot.kind} turn avoids crop wall clearance "
+                        f"before row {i + 1}. No route exported."
+                    )
                 raise ValueError(
                     f"No checked {robot.kind} turn fits before row {i + 1}. Increase headland, change direction/spacing, or reduce robot radius. No route exported."
                 )
@@ -273,6 +368,9 @@ def generate_robot_coverage(
         "turn_sample_spacing_m": spacing,
         "row_direction_deg": row_direction_deg % 180,
         "start_corner": start_corner,
+        "row_anchor": list(row_anchor) if row_anchor is not None else None,
+        "lane_count": lane_count,
+        "crop_wall_count": len(crop_wall_lines),
     }
 
     def ll_line(points):
@@ -318,6 +416,9 @@ def coverage_request(payload):
         "row_direction_deg",
         "start_corner",
         "robot",
+        "row_anchor",
+        "lane_count",
+        "crop_walls",
     }
     if set(payload) - allowed or "vertices" not in payload:
         raise ValueError("Supply vertices and supported coverage parameters only.")
