@@ -52,10 +52,45 @@ def _matrix_to_xy_yaw(mat: np.ndarray) -> tuple[float, float, float, float]:
     return float(mat[0, 3]), float(mat[1, 3]), float(mat[2, 3]), yaw
 
 
-def _se2_relative_to_start(poses: list[dict[str, float]]) -> list[dict[str, float]]:
+def _interpolate_pose_at_ns(poses: list[dict[str, Any]], target_ns: int) -> tuple[float, float, float, float]:
+    """Interpolate a stream's (x, y, z, yaw) at target_ns using linear XYZ and unwrapped yaw."""
+    stamps = [p["timestamp_ns"] for p in poses]
+    pos = bisect.bisect_left(stamps, target_ns)
+    if pos <= 0:
+        p0 = poses[0]
+        return p0["x_m"], p0["y_m"], p0["z_m"], p0["yaw_rad"]
+    if pos >= len(poses):
+        pn = poses[-1]
+        return pn["x_m"], pn["y_m"], pn["z_m"], pn["yaw_rad"]
+    if stamps[pos] == target_ns:
+        pm = poses[pos]
+        return pm["x_m"], pm["y_m"], pm["z_m"], pm["yaw_rad"]
+    t0, t1 = stamps[pos - 1], stamps[pos]
+    if t1 == t0:
+        pm = poses[pos - 1]
+        return pm["x_m"], pm["y_m"], pm["z_m"], pm["yaw_rad"]
+    alpha = (target_ns - t0) / (t1 - t0)
+    p_prev, p_next = poses[pos - 1], poses[pos]
+    yaws = np.unwrap([p["yaw_rad"] for p in poses])
+    x0 = p_prev["x_m"] + alpha * (p_next["x_m"] - p_prev["x_m"])
+    y0 = p_prev["y_m"] + alpha * (p_next["y_m"] - p_prev["y_m"])
+    z0 = p_prev["z_m"] + alpha * (p_next["z_m"] - p_prev["z_m"])
+    yaw0 = _wrap_angle(float(yaws[pos - 1] + alpha * (yaws[pos] - yaws[pos - 1])))
+    return float(x0), float(y0), float(z0), yaw0
+
+
+def _se2_relative_to_start(
+    poses: list[dict[str, Any]],
+    t0_ns: int | None = None,
+) -> list[dict[str, float]]:
     if not poses:
         return []
-    x0, y0, yaw0 = poses[0]["x_m"], poses[0]["y_m"], poses[0]["yaw_rad"]
+    if t0_ns is None:
+        ref_t_ns = poses[0]["timestamp_ns"]
+        x0, y0, z0, yaw0 = poses[0]["x_m"], poses[0]["y_m"], poses[0]["z_m"], poses[0]["yaw_rad"]
+    else:
+        ref_t_ns = t0_ns
+        x0, y0, z0, yaw0 = _interpolate_pose_at_ns(poses, t0_ns)
     c, s = math.cos(-yaw0), math.sin(-yaw0)
     relative = []
     for item in poses:
@@ -63,10 +98,10 @@ def _se2_relative_to_start(poses: list[dict[str, float]]) -> list[dict[str, floa
         dy = item["y_m"] - y0
         relative.append({
             "timestamp_ns": item["timestamp_ns"],
-            "t_rel_s": (item["timestamp_ns"] - poses[0]["timestamp_ns"]) / 1e9,
+            "t_rel_s": (item["timestamp_ns"] - ref_t_ns) / 1e9,
             "x_m": c * dx - s * dy,
             "y_m": s * dx + c * dy,
-            "z_m": item["z_m"] - poses[0]["z_m"],
+            "z_m": item["z_m"] - z0,
             "yaw_rad": _wrap_angle(item["yaw_rad"] - yaw0),
             "vx_mps": item["vx_mps"],
             "wz_radps": item["wz_radps"],
@@ -129,6 +164,17 @@ def _summarize_stream(raw_poses: list[dict[str, Any]], aligned_poses: list[dict[
     }
 
 
+def _linear_error_stats(arr: np.ndarray) -> dict[str, float]:
+    """Compute summary statistics for non-negative scalar error samples."""
+    return {
+        "rmse": float(np.sqrt(np.mean(arr ** 2))),
+        "mean": float(np.mean(arr)),
+        "median": float(np.median(arr)),
+        "max": float(np.max(arr)),
+        "final": float(arr[-1]),
+    }
+
+
 def _interpolate_against_reference(
     ref_poses: list[dict[str, float]],
     query_poses: list[dict[str, float]],
@@ -139,21 +185,25 @@ def _interpolate_against_reference(
     ref_t = [p["timestamp_ns"] for p in ref_poses]
     ref_x = np.array([p["x_m"] for p in ref_poses], dtype=np.float64)
     ref_y = np.array([p["y_m"] for p in ref_poses], dtype=np.float64)
+    ref_z = np.array([p["z_m"] for p in ref_poses], dtype=np.float64)
     ref_yaw = np.unwrap([p["yaw_rad"] for p in ref_poses])
     xy_errors = []
+    z_errors = []
     yaw_errors_rad = []
     matched_t_rel = []
+    matched_query_xy: list[tuple[float, float]] = []
+    matched_ref_xy: list[tuple[float, float]] = []
     for item in query_poses:
         t = item["timestamp_ns"]
         pos = bisect.bisect_left(ref_t, t)
         if pos == 0:
             if abs(ref_t[0] - t) > max_bracket_ns:
                 continue
-            rx, ry, ryaw = ref_x[0], ref_y[0], ref_yaw[0]
+            rx, ry, rz, ryaw = ref_x[0], ref_y[0], ref_z[0], ref_yaw[0]
         elif pos >= len(ref_t):
             if abs(t - ref_t[-1]) > max_bracket_ns:
                 continue
-            rx, ry, ryaw = ref_x[-1], ref_y[-1], ref_yaw[-1]
+            rx, ry, rz, ryaw = ref_x[-1], ref_y[-1], ref_z[-1], ref_yaw[-1]
         else:
             t0, t1 = ref_t[pos - 1], ref_t[pos]
             if (t1 - t0) > max_bracket_ns * 2 or t1 == t0:
@@ -161,26 +211,37 @@ def _interpolate_against_reference(
             alpha = (t - t0) / (t1 - t0)
             rx = ref_x[pos - 1] + alpha * (ref_x[pos] - ref_x[pos - 1])
             ry = ref_y[pos - 1] + alpha * (ref_y[pos] - ref_y[pos - 1])
+            rz = ref_z[pos - 1] + alpha * (ref_z[pos] - ref_z[pos - 1])
             ryaw = ref_yaw[pos - 1] + alpha * (ref_yaw[pos] - ref_yaw[pos - 1])
         xy_err = math.hypot(item["x_m"] - float(rx), item["y_m"] - float(ry))
+        z_err = abs(item["z_m"] - float(rz))
         yaw_err = _wrap_angle(item["yaw_rad"] - float(ryaw))
         xy_errors.append(xy_err)
+        z_errors.append(z_err)
         yaw_errors_rad.append(yaw_err)
         matched_t_rel.append(item["t_rel_s"])
+        matched_query_xy.append((item["x_m"], item["y_m"]))
+        matched_ref_xy.append((float(rx), float(ry)))
     if not xy_errors:
         return {"matched_samples": 0, "reason": "no_overlapping_timestamps_within_bracket"}
     xy_arr = np.array(xy_errors, dtype=np.float64)
+    z_arr = np.array(z_errors, dtype=np.float64)
     yaw_deg_arr = np.degrees(np.abs(np.array(yaw_errors_rad, dtype=np.float64)))
+    q_path = sum(
+        math.hypot(cur_q[0] - prev_q[0], cur_q[1] - prev_q[1])
+        for prev_q, cur_q in zip(matched_query_xy, matched_query_xy[1:])
+    )
+    ref_path = sum(
+        math.hypot(cur_r[0] - prev_r[0], cur_r[1] - prev_r[1])
+        for prev_r, cur_r in zip(matched_ref_xy, matched_ref_xy[1:])
+    )
+    path_length_ratio = float(q_path / ref_path) if ref_path > 1e-9 else None
     return {
         "matched_samples": len(xy_errors),
         "max_bracket_ms": max_bracket_ns / 1e6,
-        "xy_error_m": {
-            "rmse": float(np.sqrt(np.mean(xy_arr ** 2))),
-            "mean": float(np.mean(xy_arr)),
-            "median": float(np.median(xy_arr)),
-            "max": float(np.max(xy_arr)),
-            "final": float(xy_arr[-1]),
-        },
+        "path_length_ratio": path_length_ratio,
+        "xy_error_m": _linear_error_stats(xy_arr),
+        "z_error_m": _linear_error_stats(z_arr),
         "abs_yaw_error_deg": {
             "rmse": float(np.sqrt(np.mean(yaw_deg_arr ** 2))),
             "median": float(np.median(yaw_deg_arr)),
@@ -190,6 +251,7 @@ def _interpolate_against_reference(
         "trace": {
             "t_rel_s": matched_t_rel,
             "xy_error_m": [float(v) for v in xy_arr],
+            "z_error_m": [float(v) for v in z_arr],
             "abs_yaw_error_deg": [float(v) for v in yaw_deg_arr],
         },
     }
@@ -230,7 +292,7 @@ def compare_odometry_streams(
     raw_streams: dict[str, list[dict[str, Any]]] = defaultdict(list)
     frame_ids: dict[str, Counter] = defaultdict(Counter)
     child_frame_ids: dict[str, Counter] = defaultdict(Counter)
-    tf_odom_poses: dict[int, tuple[float, ...]] = {}
+    tf_poses: dict[tuple[str, str, int], tuple[float, float, float, float, float, float, float]] = {}
     tf_edges: Counter = Counter()
 
     target_topics = {
@@ -251,18 +313,19 @@ def compare_odometry_streams(
         elif topic == tf_topic:
             for tr in msg.transforms:
                 tf_buffer.set_transform(tr, "odom_compare")
-                tf_edges[(tr.header.frame_id, tr.child_frame_id, "dynamic")] += 1
-                if tr.header.frame_id == "odom" and tr.child_frame_id in ("base_footprint", "base_link"):
-                    stamp = _header_ns(tr.header)
-                    tf_odom_poses[stamp] = (
-                        float(tr.transform.translation.x),
-                        float(tr.transform.translation.y),
-                        float(tr.transform.translation.z),
-                        float(tr.transform.rotation.x),
-                        float(tr.transform.rotation.y),
-                        float(tr.transform.rotation.z),
-                        float(tr.transform.rotation.w),
-                    )
+                tf_frame = str(tr.header.frame_id)
+                tf_child = str(tr.child_frame_id)
+                tf_edges[(tf_frame, tf_child, "dynamic")] += 1
+                stamp = _header_ns(tr.header)
+                tf_poses[(tf_frame, tf_child, stamp)] = (
+                    float(tr.transform.translation.x),
+                    float(tr.transform.translation.y),
+                    float(tr.transform.translation.z),
+                    float(tr.transform.rotation.x),
+                    float(tr.transform.rotation.y),
+                    float(tr.transform.rotation.z),
+                    float(tr.transform.rotation.w),
+                )
         else:
             p = msg.pose.pose.position
             q = msg.pose.pose.orientation
@@ -305,18 +368,26 @@ def compare_odometry_streams(
         except Exception as exc:
             extrinsics[f"{parent}->{child}"] = {"available": False, "reason": str(exc).splitlines()[0]}
 
-    # Convert each stream to base-equivalent poses and SE(2)-start-aligned poses
+    # Convert each stream to base-equivalent poses first, then align on common overlapping t0
+    stream_topics = (
+        ("primary_odom", primary_topic),
+        ("wheel_odom", wheel_topic),
+        ("zed_odom", zed_topic),
+    )
+    raw_by_label: dict[str, list[dict[str, Any]]] = {}
+    base_converted: dict[str, list[dict[str, Any]]] = {}
+    extrinsic_notes: dict[str, str] = {}
     aligned_streams: dict[str, list[dict[str, float]]] = {}
     stream_summaries: dict[str, Any] = {}
 
-    for label, topic in (("primary_odom", primary_topic), ("wheel_odom", wheel_topic), ("zed_odom", zed_topic)):
+    for label, topic in stream_topics:
         raw_list = sorted(raw_streams.get(topic, []), key=lambda item: item["timestamp_ns"])
+        raw_by_label[label] = raw_list
         if not raw_list:
-            aligned_streams[label] = []
-            stream_summaries[label] = {"topic": topic, "available": False, "count": 0}
+            base_converted[label] = []
             continue
         dominant_child = child_frame_ids[topic].most_common(1)[0][0]
-        base_converted = []
+        converted: list[dict[str, Any]] = []
         extrinsic_note = f"native {dominant_child} (planar XY identical to base_link)"
         if dominant_child not in ("base_link", "base_footprint", ""):
             try:
@@ -327,7 +398,7 @@ def compare_odometry_streams(
                     mat_odom_child = _pose_to_matrix(item["x_m"], item["y_m"], item["z_m"], item["q_xyzw"])
                     mat_odom_base = mat_odom_child @ mat_child_to_base
                     bx, by, bz, byaw = _matrix_to_xy_yaw(mat_odom_base)
-                    base_converted.append({
+                    converted.append({
                         **item,
                         "x_m": bx,
                         "y_m": by,
@@ -339,38 +410,87 @@ def compare_odometry_streams(
                     f"inv(T_base_link->{dominant_child})"
                 )
             except Exception as exc:
-                base_converted = list(raw_list)
+                converted = list(raw_list)
                 extrinsic_note = f"raw {dominant_child} (static TF to base_link unavailable: {exc})"
         else:
-            base_converted = list(raw_list)
+            converted = list(raw_list)
+        base_converted[label] = converted
+        extrinsic_notes[label] = extrinsic_note
 
-        aligned = _se2_relative_to_start(base_converted)
+    active = {label: poses for label, poses in base_converted.items() if poses}
+    common_t0_ns: int | None = None
+    synchronized_common_t0 = False
+    if len(active) >= 2:
+        t_start = max(s[0]["timestamp_ns"] for s in active.values())
+        t_end = min(s[-1]["timestamp_ns"] for s in active.values())
+        if t_start <= t_end:
+            common_t0_ns = int(t_start)
+            synchronized_common_t0 = True
+
+    for label, topic in stream_topics:
+        raw_list = raw_by_label[label]
+        if not raw_list:
+            aligned_streams[label] = []
+            stream_summaries[label] = {"topic": topic, "available": False, "count": 0}
+            continue
+        aligned = _se2_relative_to_start(base_converted[label], t0_ns=common_t0_ns)
         aligned_streams[label] = aligned
         stream_summaries[label] = {
             "topic": topic,
-            **_summarize_stream(raw_list, aligned, frame_ids[topic], child_frame_ids[topic], extrinsic_note),
+            **_summarize_stream(raw_list, aligned, frame_ids[topic], child_frame_ids[topic], extrinsic_notes[label]),
         }
 
-    # Check primary odom vs TF internal consistency
-    primary_raw = sorted(raw_streams.get(primary_topic, []), key=lambda item: item["timestamp_ns"])
-    shared_tf_stamps = [item["timestamp_ns"] for item in primary_raw if item["timestamp_ns"] in tf_odom_poses]
+    # Check primary odom vs TF internal consistency against the primary stream's dominant edge
+    primary_raw = raw_by_label["primary_odom"]
+    primary_frame_id = frame_ids[primary_topic].most_common(1)[0][0] if frame_ids.get(primary_topic) else None
+    primary_child_frame_id = (
+        child_frame_ids[primary_topic].most_common(1)[0][0]
+        if child_frame_ids.get(primary_topic)
+        else None
+    )
+    matched_tf_edge = (
+        f"{primary_frame_id}->{primary_child_frame_id}"
+        if primary_frame_id is not None and primary_child_frame_id is not None
+        else None
+    )
+    tf_odom_poses = (
+        {
+            stamp: pose
+            for (f_id, c_id, stamp), pose in tf_poses.items()
+            if f_id == primary_frame_id and c_id == primary_child_frame_id
+        }
+        if primary_frame_id is not None and primary_child_frame_id is not None
+        else {}
+    )
+    shared_tf_stamps = []
     tf_residuals = []
     for item in primary_raw:
+        if item["frame_id"] != primary_frame_id or item["child_frame_id"] != primary_child_frame_id:
+            continue
         tf_pose = tf_odom_poses.get(item["timestamp_ns"])
         if tf_pose is None:
             continue
-        tf_vec = np.array(tf_pose, dtype=np.float64)
-        odom_vec = np.array([item["x_m"], item["y_m"], item["z_m"], *item["q_xyzw"]], dtype=np.float64)
-        tf_residuals.append(float(np.max(np.abs(tf_vec - odom_vec))))
+        shared_tf_stamps.append(item["timestamp_ns"])
+        t_tf = np.array(tf_pose[:3], dtype=np.float64)
+        q_tf = np.array(tf_pose[3:], dtype=np.float64)
+        t_odom = np.array([item["x_m"], item["y_m"], item["z_m"]], dtype=np.float64)
+        q_odom = np.array(item["q_xyzw"], dtype=np.float64)
+        pos_res = float(np.max(np.abs(t_tf - t_odom)))
+        quat_res = float(min(np.max(np.abs(q_tf - q_odom)), np.max(np.abs(q_tf + q_odom))))
+        tf_residuals.append(max(pos_res, quat_res))
 
     comparisons: dict[str, Any] = {}
-    ref_aligned = aligned_streams.get("primary_odom", [])
-    for label in ("wheel_odom", "zed_odom"):
-        if ref_aligned and aligned_streams.get(label):
-            comp = _interpolate_against_reference(ref_aligned, aligned_streams[label], sync_tolerance_ns)
-            comparisons[f"{label}_vs_primary_odom"] = comp
+    for comp_key, ref_label, query_label in (
+        ("wheel_odom_vs_primary_odom", "primary_odom", "wheel_odom"),
+        ("zed_odom_vs_primary_odom", "primary_odom", "zed_odom"),
+        ("wheel_odom_vs_zed_odom", "zed_odom", "wheel_odom"),
+    ):
+        ref_aligned = aligned_streams.get(ref_label, [])
+        query_aligned = aligned_streams.get(query_label, [])
+        if ref_aligned and query_aligned:
+            comparisons[comp_key] = _interpolate_against_reference(ref_aligned, query_aligned, sync_tolerance_ns)
         else:
-            comparisons[f"{label}_vs_primary_odom"] = {"matched_samples": 0, "reason": "stream_unavailable"}
+            comparisons[comp_key] = {"matched_samples": 0, "reason": "stream_unavailable"}
 
     # Strip trace arrays from JSON report (kept in series for plotting)
     comparisons_json = {}
@@ -387,9 +507,14 @@ def compare_odometry_streams(
         "primary_topic": primary_topic,
         "wheel_topic": wheel_topic,
         "zed_topic": zed_topic,
+        "alignment": {
+            "common_t0_ns": common_t0_ns,
+            "synchronized_common_t0": synchronized_common_t0,
+        },
         "streams": stream_summaries,
         "extrinsics": extrinsics,
         "primary_odom_vs_tf_consistency": {
+            "matched_tf_edge": matched_tf_edge,
             "shared_stamps": len(shared_tf_stamps),
             "primary_count": len(primary_raw),
             "tf_odom_count": len(tf_odom_poses),
@@ -453,20 +578,22 @@ def render_odometry_comparison_plot(report: dict[str, Any], series: dict[str, An
     ax_yaw.grid(True, alpha=0.3)
     ax_yaw.legend(loc="best", fontsize=8)
 
-    # Panel 3: XY drift vs primary odom
+    # Panel 3: Aligned XY pairwise discrepancy
     ax_err = axes[1, 0]
-    for comp_key, color, label in (
-        ("wheel_odom_vs_primary_odom", "#15803d", "Wheel vs Primary XY error"),
-        ("zed_odom_vs_primary_odom", "#dc2626", "ZED (base) vs Primary XY error"),
+    for comp_key, color, ls, label in (
+        ("wheel_odom_vs_primary_odom", "#15803d", "-", "Wheel vs Primary XY error"),
+        ("zed_odom_vs_primary_odom", "#dc2626", "-", "ZED (base) vs Primary XY error"),
+        ("wheel_odom_vs_zed_odom", "#d97706", "--", "Wheel vs ZED (base) XY error"),
     ):
         tr = traces.get(comp_key)
         if tr:
-            ax_err.plot(tr["t_rel_s"], tr["xy_error_m"], color=color, linewidth=1.5, label=label)
-    ax_err.set_title("Aligned XY discrepancy vs primary odom")
+            ax_err.plot(tr["t_rel_s"], tr["xy_error_m"], color=color, linestyle=ls, linewidth=1.5, label=label)
+    ax_err.set_title("Aligned XY pairwise discrepancy")
     ax_err.set_xlabel("Time (s)")
     ax_err.set_ylabel("XY error (m)")
     ax_err.grid(True, alpha=0.3)
-    if traces:
+    err_handles, _ = ax_err.get_legend_handles_labels()
+    if err_handles:
         ax_err.legend(loc="best", fontsize=8)
 
     # Panel 4: Linear velocity vx & summary text
@@ -482,6 +609,9 @@ def render_odometry_comparison_plot(report: dict[str, Any], series: dict[str, An
     ax_vel.set_xlabel("Time (s)")
     ax_vel.set_ylabel("vx (m/s)")
     ax_vel.grid(True, alpha=0.3)
+    vel_handles, _ = ax_vel.get_legend_handles_labels()
+    if vel_handles:
+        ax_vel.legend(loc="best", fontsize=8)
 
     summary_lines = []
     for key in ("primary_odom", "wheel_odom", "zed_odom"):
@@ -518,6 +648,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     out_dir = args.out.expanduser().resolve()
+    json_path = out_dir / "odometry_comparison.json"
+    png_path = out_dir / "odometry_comparison.png"
+    if json_path.exists() or png_path.exists():
+        existing = [str(p) for p in (json_path, png_path) if p.exists()]
+        raise FileExistsError(f"Refusing to overwrite existing output(s): {', '.join(existing)}")
     out_dir.mkdir(parents=True, exist_ok=True)
     report, series = compare_odometry_streams(
         args.bag,
@@ -527,8 +662,6 @@ def main(argv: list[str] | None = None) -> int:
         tf_topic=args.tf_topic,
         tf_static_topic=args.tf_static_topic,
     )
-    json_path = out_dir / "odometry_comparison.json"
-    png_path = out_dir / "odometry_comparison.png"
     json_path.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     render_odometry_comparison_plot(report, series, png_path)
     print(json.dumps({"json": str(json_path), "png": str(png_path), "streams": {k: v.get("count", 0) for k, v in report["streams"].items()}}, indent=2))

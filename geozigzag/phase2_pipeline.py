@@ -374,6 +374,162 @@ def _reconstruction_environment(env: dict[str, str], config: dict[str, Any]) -> 
         env["GEOZIGZAG_SOURCE_CLASSIFICATION"] = str(source["classification"])
 
 
+def _summarize_source_reconstruction(
+    source_key: str,
+    topic: str,
+    odom_source: str,
+    frame_d: dict[str, Any],
+    geom_res: dict[str, Any],
+    primary_geom: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize RGB-D frame/geometry output for cross-odometry comparison."""
+    counts = frame_d.get("counts", {})
+    summary: dict[str, Any] = {
+        "source_key": source_key,
+        "topic": topic,
+        "odom_source": odom_source,
+        "available": True,
+        "geometry_status": geom_res.get("status"),
+        "reason": geom_res.get("reason"),
+        "paired_frames": int(counts.get("paired_frames", 0)),
+        "tf_resolved_frames": int(counts.get("tf_resolved_frames", 0)),
+        "tf_unavailable_frames": int(counts.get("tf_unavailable_frames", 0)),
+        "observations": int(counts.get("observations", 0)),
+        "observed_line_points": int(counts.get("observed_line_points", 0)),
+        "endpoint_class_counts": dict(frame_d.get("endpoint_class_counts", {})),
+    }
+    gm = geom_res.get("geometry_model")
+    if isinstance(gm, dict):
+        walls = gm.get("walls", [])
+        lengths = [float(w["length_m"]) for w in walls if "length_m" in w]
+        rmses = [float(w["line_rmse_m"]) for w in walls if "line_rmse_m" in w]
+        ep_sum = gm.get("endpoint_evidence_summary", {})
+        common_ext = gm.get("common_longitudinal_extent_m", [0.0, 0.0])
+        common_span = float(common_ext[1] - common_ext[0])
+        mean_rmse = statistics.mean(rmses) if rmses else None
+        summary.update({
+            "row_direction_deg": float(gm["row_direction_deg"]),
+            "row_direction_uncertainty_deg": gm.get("row_direction_uncertainty_deg"),
+            "wall_count": int(gm["wall_count"]),
+            "lane_count": int(gm["lane_count"]),
+            "row_spacing_m": float(gm["row_spacing_m"]),
+            "spacing_residual_rms_m": float(gm["spacing_residual_rms_m"]),
+            "wall_lengths_m": lengths,
+            "mean_wall_length_m": statistics.mean(lengths) if lengths else None,
+            "mean_line_rmse_m": mean_rmse,
+            "observed_endpoints": ep_sum.get("observed_endpoints", 0),
+            "inferred_endpoints": ep_sum.get("inferred_endpoints", 0),
+            "common_span_m": common_span,
+        })
+        if primary_geom is not None and "row_direction_deg" in primary_geom:
+            prim_rmse = primary_geom.get("mean_line_rmse_m")
+            summary["deltas_vs_primary"] = {
+                "orientation_delta_deg": _axial_error_deg(float(gm["row_direction_deg"]), float(primary_geom["row_direction_deg"])),
+                "wall_count_delta": int(gm["wall_count"]) - int(primary_geom["wall_count"]),
+                "row_spacing_delta_m": float(gm["row_spacing_m"]) - float(primary_geom["row_spacing_m"]),
+                "common_span_delta_m": common_span - float(primary_geom.get("common_span_m", 0.0)),
+                "mean_line_rmse_delta_m": (
+                    (mean_rmse - prim_rmse)
+                    if (mean_rmse is not None and prim_rmse is not None)
+                    else None
+                ),
+            }
+    return summary
+
+
+def _run_odom_reconstruction_comparison(
+    *,
+    root: Path,
+    run_dir: Path,
+    odom_dir: Path,
+    config: dict[str, Any],
+    base_env: dict[str, str],
+    odom_report: dict[str, Any],
+    odom_series: dict[str, Any],
+    primary_frame_data: dict[str, Any],
+    primary_geom_result: dict[str, Any],
+) -> tuple[dict[str, Any], Path]:
+    """Re-project RGB-D walls per odometry source and compare reconstructed geometries."""
+    from .phase2_field_planner import estimate_field_geometry
+
+    topics = config.get("topics", {})
+    primary_topic = str(topics.get("odom", "/wildboar2/odom"))
+    odom_cmp_cfg = config.get("odometry_comparison", {})
+    max_gap_ns = int(odom_cmp_cfg.get("odom_interp_max_gap_ns", 100_000_000))
+
+    primary_summary = _summarize_source_reconstruction(
+        "primary_odom",
+        primary_topic,
+        str(primary_frame_data.get("odom_source", "tf")),
+        primary_frame_data,
+        primary_geom_result,
+    )
+    sources_out: dict[str, Any] = {"primary_odom": primary_summary}
+
+    for src_key, topic_key, default_topic in (
+        ("wheel_odom", "wheel_odom", "/wildboar2/wheel/odometry"),
+        ("zed_odom", "zed_odom", "/wildboar2/zed/odom"),
+    ):
+        topic = str(topics.get(topic_key, default_topic))
+        stream_info = odom_report.get("streams", {}).get(src_key, {})
+        if not stream_info.get("available"):
+            sources_out[src_key] = {
+                "source_key": src_key,
+                "topic": topic,
+                "available": False,
+                "geometry_status": "STREAM_UNAVAILABLE",
+            }
+            continue
+        sub_out = odom_dir / "reconstructions" / src_key
+        sub_env = dict(base_env)
+        sub_env["GEOZIGZAG_RECONSTRUCTION_OUT"] = str(sub_out)
+        sub_env["GEOZIGZAG_TOPIC_ODOM"] = topic
+        sub_env["GEOZIGZAG_ODOM_SOURCE"] = "odom_topic"
+        sub_env["GEOZIGZAG_ODOM_INTERP_MAX_GAP_NS"] = str(max_gap_ns)
+        sub_env["GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR"] = "0"
+        log_path = run_dir / "logs" / f"reconstruction_{src_key}.log"
+        try:
+            _run_logged(
+                [sys.executable, str(root / "scripts" / "phase2" / "reconstruct_rgbd_bag.py")],
+                log_path,
+                env=sub_env,
+                cwd=root,
+                timeout_s=3600.0,
+            )
+            sub_frame_data = json.loads((sub_out / "frame_processing.json").read_text(encoding="utf-8"))
+            sub_geom = estimate_field_geometry(
+                sub_frame_data,
+                config=config,
+                observations_jsonl=sub_out / "observations.jsonl",
+                odom_poses=odom_series["raw_streams"].get(topic, []),
+            )
+            sources_out[src_key] = _summarize_source_reconstruction(
+                src_key,
+                topic,
+                "odom_topic",
+                sub_frame_data,
+                sub_geom,
+                primary_geom=primary_summary,
+            )
+        except Exception as exc:
+            sources_out[src_key] = {
+                "source_key": src_key,
+                "topic": topic,
+                "odom_source": "odom_topic",
+                "available": True,
+                "geometry_status": "RECONSTRUCTION_FAILED",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    comparison = {
+        "odom_interp_max_gap_ns": max_gap_ns,
+        "sources": sources_out,
+    }
+    out_path = odom_dir / "odom_reconstruction_comparison.json"
+    write_json_new(out_path, comparison)
+    return comparison, out_path
+
+
 def _run_field_survey_stages(
     *,
     run_dir: Path,
@@ -383,6 +539,9 @@ def _run_field_survey_stages(
     frame_data: dict[str, Any],
     reconstruction_dir: Path,
     stages: dict[str, Any],
+    root: Path | None = None,
+    base_env: dict[str, str] | None = None,
+    skip_odom_recon_compare: bool = False,
 ) -> str:
     """Run odometry comparison, data-driven GeoZigZag planning, and visualizations."""
     from .phase2_field_planner import estimate_field_geometry, plan_mission_from_geometry
@@ -435,6 +594,26 @@ def _run_field_survey_stages(
         )
     else:
         field_result = geom_result
+
+    odom_recon_comparison = None
+    if (
+        config.get("odometry_comparison", {}).get("reconstruct_all_sources", False)
+        and not skip_odom_recon_compare
+        and root is not None
+        and base_env is not None
+    ):
+        odom_recon_comparison, odom_recon_path = _run_odom_reconstruction_comparison(
+            root=root,
+            run_dir=run_dir,
+            odom_dir=odom_dir,
+            config=config,
+            base_env=base_env,
+            odom_report=odom_report,
+            odom_series=odom_series,
+            primary_frame_data=frame_data,
+            primary_geom_result=geom_result,
+        )
+        stages["odometry_comparison"]["reconstruction_comparison"] = str(odom_recon_path)
 
     if field_result["status"] == "PLANNED":
         req_path = planning_dir / "planner_request.json"
@@ -524,6 +703,11 @@ def _run_field_survey_stages(
         **viz_paths,
         "sample_rgbd_panels": panel_path,
     }
+    viz_report_paths = {
+        **viz_paths,
+        "sample_rgbd_panels": panel_path,
+        "odometry_png": str(odom_png_path),
+    }
     report_path = generate_field_evaluation_report(
         run_dir=run_dir,
         source_bag=source_bag,
@@ -531,7 +715,8 @@ def _run_field_survey_stages(
         frame_data=frame_data,
         odom_report=odom_report,
         field_result=field_result,
-        viz_paths=viz_paths,
+        viz_paths=viz_report_paths,
+        odom_recon_comparison=odom_recon_comparison,
     )
     stages["report"] = {
         "status": "PASS",
@@ -564,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
         "--segmentation-mode",
         choices=("hsv", "height_band", "hsv_and_height", "hsv_or_height"),
         help="Override reconstruction.segmentation.mode.",
+    )
+    parser.add_argument(
+        "--skip-odom-recon-compare", action="store_true",
+        help="Skip multi-odometry RGB-D re-projection comparison in field_survey mode.",
     )
     parser.add_argument(
         "--execute", action="store_true",
@@ -705,6 +894,9 @@ def main(argv: list[str] | None = None) -> int:
                 frame_data=frame_data,
                 reconstruction_dir=reconstruction_dir,
                 stages=stages,
+                root=root,
+                base_env=env,
+                skip_odom_recon_compare=args.skip_odom_recon_compare,
             )
             manifest["execution_result"] = {
                 "status": "disabled",

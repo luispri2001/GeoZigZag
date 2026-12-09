@@ -17,9 +17,22 @@ def generate_field_evaluation_report(
     field_result: dict[str, Any],
     viz_paths: dict[str, Any],
     out_path: Path | None = None,
+    odom_recon_comparison: dict[str, Any] | None = None,
 ) -> Path:
     """Write ``FIELD_EVALUATION_REPORT.md`` inside ``run_dir``."""
     target = out_path or (run_dir / "FIELD_EVALUATION_REPORT.md")
+    if target.exists():
+        raise FileExistsError(f"Refusing to overwrite field evaluation report: {target}")
+
+    def _rel_asset(key: str, default_rel: str) -> str:
+        raw = viz_paths.get(key)
+        if not raw:
+            return default_rel
+        p = Path(str(raw))
+        try:
+            return str(p.relative_to(run_dir))
+        except ValueError:
+            return str(p)
     counts = frame_data.get("counts", {})
     endpoint_classes = frame_data.get("endpoint_class_counts", {})
     status = field_result.get("status", "UNKNOWN")
@@ -68,19 +81,66 @@ def generate_field_evaluation_report(
     for comp_key, label in (
         ("wheel_odom_vs_primary_odom", "Ruedas vs Principal (alineada en `base_link`)"),
         ("zed_odom_vs_primary_odom", "ZED vs Principal (convertida `zed_camera_link → base_link` y alineada en `t0`)"),
+        ("wheel_odom_vs_zed_odom", "Ruedas vs ZED (alineadas en `base_link` en `t0`)"),
     ):
         c = odom_report.get("relative_base_comparisons", {}).get(comp_key, {})
         if c.get("matched_samples", 0) > 0:
             xy = c["xy_error_m"]
             yaw = c["abs_yaw_error_deg"]
+            z_err = c.get("z_error_m")
+            z_txt = f", Z RMSE `{z_err['rmse']:.4f} m`" if isinstance(z_err, dict) else ""
+            ratio = c.get("path_length_ratio")
+            ratio_txt = f", razón longitud `{ratio:.4f}`" if isinstance(ratio, (int, float)) else ""
             lines.append(
                 f"- **{label}:** {c['matched_samples']} muestras, "
-                f"XY RMSE `{xy['rmse']:.4f} m` (máx `{xy['max']:.4f} m`), "
-                f"Yaw RMSE `{yaw['rmse']:.3f}°` (máx `{yaw['max']:.3f}°`)."
+                f"XY RMSE `{xy['rmse']:.4f} m` (máx `{xy['max']:.4f} m`){z_txt}, "
+                f"Yaw RMSE `{yaw['rmse']:.3f}°` (máx `{yaw['max']:.3f}°`){ratio_txt}."
             )
+    odom_png_rel = _rel_asset("odometry_png", "odometry/odometry_comparison.png")
+    topdown_png_rel = _rel_asset("topdown_png", "visualizations/topdown_reconstruction.png")
+    topdown_svg_rel = _rel_asset("topdown_svg", "visualizations/topdown_reconstruction.svg")
+    sample_rgbd_rel = _rel_asset("sample_rgbd_panels", "visualizations/sample_rgbd_panels.png")
     lines.extend([
         "",
-        "![Comparación de odometrías](odometry/odometry_comparison.png)",
+        f"![Comparación de odometrías]({odom_png_rel})",
+        "",
+        "### 1.2 Comparación de reconstrucción geométrica por fuente de odometría",
+        "",
+    ])
+    recon_sources = (odom_recon_comparison or {}).get("sources", {})
+    if recon_sources:
+        lines.extend([
+            "| Fuente | Topic | Modo | Estado geometría | Obs. | Paredes | Orientación (°) | Separación (m) | RMSE medio (m) | Extremos obs/inf | Δ Orientación (°) | Δ Separación (m) |",
+            "|---|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|",
+        ])
+        for key, label in (
+            ("primary_odom", "Principal (EKF)"),
+            ("wheel_odom", "Ruedas"),
+            ("zed_odom", "Visual ZED"),
+        ):
+            s = recon_sources.get(key)
+            if not s:
+                continue
+            deltas = s.get("deltas_vs_primary", {})
+            ori_txt = f"{s['row_direction_deg']:.2f}" if "row_direction_deg" in s else "-"
+            sp_txt = f"{s['row_spacing_m']:.4f}" if "row_spacing_m" in s else "-"
+            rmse_txt = f"{s['mean_line_rmse_m']:.4f}" if s.get("mean_line_rmse_m") is not None else "-"
+            ep_txt = (
+                f"{s.get('observed_endpoints', 0)}/{s.get('inferred_endpoints', 0)}"
+                if "observed_endpoints" in s
+                else "-"
+            )
+            d_ori = f"{deltas['orientation_delta_deg']:.2f}" if "orientation_delta_deg" in deltas else "0.00" if key == "primary_odom" and "row_direction_deg" in s else "-"
+            d_sp = f"{deltas['row_spacing_delta_m']:+.4f}" if "row_spacing_delta_m" in deltas else "0.0000" if key == "primary_odom" and "row_spacing_m" in s else "-"
+            lines.append(
+                f"| {label} | `{s.get('topic', 'n/a')}` | `{s.get('odom_source', 'n/a')}` | "
+                f"`{s.get('geometry_status', 'n/a')}` | {s.get('observations', 0)} | "
+                f"{s.get('wall_count', '-')} | {ori_txt} | {sp_txt} | {rmse_txt} | "
+                f"{ep_txt} | {d_ori} | {d_sp} |"
+            )
+    else:
+        lines.append("- Comparación multi-odometría omitida o deshabilitada.")
+    lines.extend([
         "",
         "## 2. Observaciones RGB-D proyectadas",
         "",
@@ -92,13 +152,13 @@ def generate_field_evaluation_report(
         f"- **Segmentos de línea extraídos:** {counts.get('observations', 0)} "
         f"(puntos proyectados: {counts.get('observed_line_points', 0)})",
         "",
-        "![Muestras RGB-D y máscara](visualizations/sample_rgbd_panels.png)",
+        f"![Muestras RGB-D y máscara]({sample_rgbd_rel})",
         "",
         "## 3. Reconstrucción cenital del campo",
         "",
-        "![Reconstrucción cenital del campo](visualizations/topdown_reconstruction.png)",
+        f"![Reconstrucción cenital del campo]({topdown_png_rel})",
         "",
-        "- Archivo vectorial: `visualizations/topdown_reconstruction.svg`",
+        f"- Archivo vectorial: `{topdown_svg_rel}`",
         "",
         "## 4. Orientación, separación, número y longitud estimada de las paredes",
         "",

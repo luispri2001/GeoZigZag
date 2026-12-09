@@ -9,6 +9,10 @@
     "pipeline_mode": "field_survey",
     "task_id": "GZP2-P2-WILDBOAR2-SURVEY-001"
   },
+  "odometry_comparison": {
+    "odom_interp_max_gap_ns": 100000000,
+    "reconstruct_all_sources": true
+  },
   "planner": {
     "clearance_m": 0.3,
     "headland_m": 0.5,

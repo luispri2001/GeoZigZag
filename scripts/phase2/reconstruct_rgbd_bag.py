@@ -10,6 +10,7 @@ import sys
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -18,7 +19,7 @@ from rclpy.duration import Duration
 from rclpy.serialization import deserialize_message
 from rclpy.time import Time
 from rosidl_runtime_py.utilities import get_message
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 from tf2_ros import Buffer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +39,9 @@ DEPTH_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_DEPTH", "/wildboar_sim/camera/dept
 RGB_INFO_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_RGB_INFO", "/wildboar_sim/camera/rgb/camera_info")
 DEPTH_INFO_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_DEPTH_INFO", "/wildboar_sim/camera/depth/camera_info")
 ODOM_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_ODOM", "/wildboar_sim/odom")
+ODOM_SOURCE = os.environ.get("GEOZIGZAG_ODOM_SOURCE", "tf").strip().lower()
+ODOM_INTERP_MAX_GAP_NS = int(os.environ.get("GEOZIGZAG_ODOM_INTERP_MAX_GAP_NS", "100000000"))
+RUN_PRELIMINARY_ESTIMATOR = os.environ.get("GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR", "1").strip().lower() not in {"0", "false", "no"}
 TF_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_TF", "/tf")
 TF_STATIC_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_TF_STATIC", "/tf_static")
 ODOM_FRAME = os.environ.get("GEOZIGZAG_ODOM_FRAME", "odom")
@@ -66,12 +70,16 @@ SOURCE_CLASSIFICATION = os.environ.get(
 SUPPORTED_SEGMENTATION_MODES = {"hsv", "height_band", "hsv_and_height", "hsv_or_height"}
 if SEGMENTATION_MODE not in SUPPORTED_SEGMENTATION_MODES:
     raise SystemExit(f"Unsupported segmentation mode: {SEGMENTATION_MODE}")
+if ODOM_SOURCE not in {"tf", "odom_topic"}:
+    raise SystemExit(f"Unsupported GEOZIGZAG_ODOM_SOURCE: {ODOM_SOURCE}")
 
 PROTECTED_OUTPUT_DIRS = (
     Path("/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-NOM-PER-001"),
     Path("/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-NOM-PER-ENDPOINT-001/reprocessed"),
     Path("/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-NOM-PER-ENDPOINT-001/reprocessed_hardened"),
     Path("/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-NOM-PER-ENDPOINT-001/verification"),
+    Path("/home/robotica/.local/share/geozigzag/phase2/rosbags/wildboar2"),
+    Path("/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-P2-WILDBOAR2-TEST-001/pipeline_run_with_report"),
 )
 
 from geozigzag.field_survey import SurveyDataset, TimedRobotPose, WallSegmentObservation
@@ -508,15 +516,17 @@ def process_pair(frame_index, rgb_msg, depth_msg, transform, camera_info):
         height_mask[v_all[height_valid], u_all[height_valid]] = True
         if SEGMENTATION_MODE == "height_band":
             color_mask = height_mask
+            selected = height_valid
         elif SEGMENTATION_MODE == "hsv_and_height":
             color_mask = hsv_mask & height_mask
+            selected = hsv_mask[v_all, u_all] & height_valid
         else:
             color_mask = hsv_mask | height_mask
+            selected = hsv_mask[v_all, u_all] | height_valid
         target = color_mask & valid
-        v, u = np.where(target)
-        z = depth[v, u]
-        camera_points = np.column_stack(((u - cx) * z / fx, (v - cy) * z / fy, z))
-        odom_points = camera_points @ rotation.T + translation
+        v = v_all[selected]
+        u = u_all[selected]
+        odom_points = odom_all[selected]
         pixel_uv = np.column_stack((u, v))
 
     cluster_points = odom_points
@@ -571,29 +581,61 @@ def _lookup_camera_info(info_by_stamp, sorted_stamps, target_ns, tolerance_ns):
     return None
 
 
+def _transform_stamped_to_matrix(transform_msg):
+    mat = np.eye(4, dtype=np.float64)
+    q = transform_msg.transform.rotation
+    t = transform_msg.transform.translation
+    mat[:3, :3] = Rotation.from_quat([float(q.x), float(q.y), float(q.z), float(q.w)]).as_matrix()
+    mat[:3, 3] = [float(t.x), float(t.y), float(t.z)]
+    return mat
+
+
+def _make_transform_ns(translation_xyz, quat_xyzw):
+    return SimpleNamespace(
+        transform=SimpleNamespace(
+            translation=SimpleNamespace(
+                x=float(translation_xyz[0]),
+                y=float(translation_xyz[1]),
+                z=float(translation_xyz[2]),
+            ),
+            rotation=SimpleNamespace(
+                x=float(quat_xyzw[0]),
+                y=float(quat_xyzw[1]),
+                z=float(quat_xyzw[2]),
+                w=float(quat_xyzw[3]),
+            ),
+        )
+    )
+
+
 def main():
     bag, bag_db3, bag_storage_uri, input_bag_sha256, out_dir = _resolve_bag_and_output()
 
     # First offline pass: load only recorded TF and odometry into a local buffer.
     reader = make_reader(bag_storage_uri)
     topic_types = {item.name: item.type for item in reader.get_all_topics_and_types()}
-    for required_topic in (TF_TOPIC, TF_STATIC_TOPIC, ODOM_TOPIC, RGB_INFO_TOPIC, DEPTH_INFO_TOPIC, RGB_TOPIC, DEPTH_TOPIC):
+    required = [TF_STATIC_TOPIC, ODOM_TOPIC, RGB_INFO_TOPIC, DEPTH_INFO_TOPIC, RGB_TOPIC, DEPTH_TOPIC]
+    if ODOM_SOURCE == "tf":
+        required.insert(0, TF_TOPIC)
+    for required_topic in required:
         if required_topic not in topic_types:
             raise RuntimeError(f"Required topic missing from rosbag: {required_topic}")
-    tf_cls = get_message(topic_types[TF_TOPIC])
+    tf_cls = get_message(topic_types[TF_TOPIC]) if TF_TOPIC in topic_types else None
     tf_static_cls = get_message(topic_types[TF_STATIC_TOPIC])
     odom_cls = get_message(topic_types[ODOM_TOPIC])
     rgb_info_cls = get_message(topic_types[RGB_INFO_TOPIC])
     depth_info_cls = get_message(topic_types[DEPTH_INFO_TOPIC])
     tf_buffer = Buffer(cache_time=Duration(seconds=TF_CACHE_SECONDS))
     poses = []
+    odom_samples = []
+    odom_child_counts = Counter()
     tf_counts = Counter()
     odom_frame_pairs = Counter()
     camera_info_by_topic = {RGB_INFO_TOPIC: {}, DEPTH_INFO_TOPIC: {}}
     camera_info_counts = Counter()
     while reader.has_next():
         topic, raw, _bag_time = reader.read_next()
-        if topic == TF_TOPIC:
+        if topic == TF_TOPIC and tf_cls is not None:
             msg = deserialize_message(raw, tf_cls)
             for transform in msg.transforms:
                 tf_buffer.set_transform(transform, "offline_recorded_bag")
@@ -605,16 +647,27 @@ def main():
                 tf_counts[(transform.header.frame_id, transform.child_frame_id, "static")] += 1
         elif topic == ODOM_TOPIC:
             msg = deserialize_message(raw, odom_cls)
-            odom_frame_pairs[(str(msg.header.frame_id), str(msg.child_frame_id))] += 1
+            f_id = str(msg.header.frame_id)
+            c_id = str(msg.child_frame_id)
+            odom_frame_pairs[(f_id, c_id)] += 1
+            odom_child_counts[c_id] += 1
+            p = msg.pose.pose.position
             q = msg.pose.pose.orientation
+            stamp_ns = header_ns(msg.header)
             yaw = math.atan2(
                 2.0 * (q.w * q.z + q.x * q.y),
                 1.0 - 2.0 * (q.y * q.y + q.z * q.z),
             )
             poses.append(TimedRobotPose(
-                timestamp_ns=header_ns(msg.header),
-                position_enu_m=(float(msg.pose.pose.position.x), float(msg.pose.pose.position.y)),
+                timestamp_ns=stamp_ns,
+                position_enu_m=(float(p.x), float(p.y)),
                 heading_rad=yaw,
+            ))
+            odom_samples.append((
+                stamp_ns,
+                (float(p.x), float(p.y), float(p.z)),
+                (float(q.x), float(q.y), float(q.z), float(q.w)),
+                c_id,
             ))
         elif topic == RGB_INFO_TOPIC:
             record = camera_info_record(deserialize_message(raw, rgb_info_cls))
@@ -652,6 +705,60 @@ def main():
 
     rgb_info_stamps = sorted(camera_info_by_topic[RGB_INFO_TOPIC])
     depth_info_stamps = sorted(camera_info_by_topic[DEPTH_INFO_TOPIC])
+    odom_samples.sort(key=lambda item: item[0])
+    odom_stamps = [item[0] for item in odom_samples]
+    dominant_odom_child_frame = odom_child_counts.most_common(1)[0][0] if odom_child_counts else ""
+    static_extrinsic_cache = {}
+
+    def _lookup_camera_transform(stamp_ns, rgb_frame_id):
+        if ODOM_SOURCE == "tf":
+            return tf_buffer.lookup_transform(
+                ODOM_FRAME, rgb_frame_id,
+                Time(nanoseconds=stamp_ns), timeout=Duration(nanoseconds=0),
+            )
+        if not odom_stamps:
+            raise RuntimeError(f"No odometry samples available on {ODOM_TOPIC}.")
+        if stamp_ns < odom_stamps[0] or stamp_ns > odom_stamps[-1]:
+            raise RuntimeError(
+                f"RGB timestamp {stamp_ns} outside {ODOM_TOPIC} span [{odom_stamps[0]}, {odom_stamps[-1]}]."
+            )
+        pos = bisect.bisect_left(odom_stamps, stamp_ns)
+        if pos < len(odom_stamps) and odom_stamps[pos] == stamp_ns:
+            xyz, q_xyzw, child_frame = odom_samples[pos][1], odom_samples[pos][2], odom_samples[pos][3]
+            r_interp = Rotation.from_quat(list(q_xyzw))
+        else:
+            t0, xyz0, q0, child0 = odom_samples[pos - 1]
+            t1, xyz1, q1, child1 = odom_samples[pos]
+            gap_ns = t1 - t0
+            if gap_ns > ODOM_INTERP_MAX_GAP_NS:
+                raise RuntimeError(
+                    f"Odometry gap {gap_ns} ns exceeds GEOZIGZAG_ODOM_INTERP_MAX_GAP_NS={ODOM_INTERP_MAX_GAP_NS}."
+                )
+            r0 = Rotation.from_quat(list(q0))
+            if gap_ns == 0:
+                xyz = xyz0
+                r_interp = r0
+            else:
+                alpha = (stamp_ns - t0) / float(gap_ns)
+                xyz = tuple(xyz0[i] + alpha * (xyz1[i] - xyz0[i]) for i in range(3))
+                r1 = Rotation.from_quat(list(q1))
+                r_interp = Slerp([0.0, 1.0], Rotation.concatenate([r0, r1]))([alpha])[0]
+            child_frame = child0 or child1 or dominant_odom_child_frame
+        child_frame = child_frame or dominant_odom_child_frame
+        if not child_frame:
+            raise RuntimeError(f"{ODOM_TOPIC} has empty child_frame_id; cannot resolve static TF to {rgb_frame_id}.")
+        cache_key = (child_frame, rgb_frame_id)
+        mat_child_opt = static_extrinsic_cache.get(cache_key)
+        if mat_child_opt is None:
+            static_tr = tf_buffer.lookup_transform(child_frame, rgb_frame_id, Time(seconds=0))
+            mat_child_opt = _transform_stamped_to_matrix(static_tr)
+            static_extrinsic_cache[cache_key] = mat_child_opt
+        mat_odom_child = np.eye(4, dtype=np.float64)
+        mat_odom_child[:3, :3] = r_interp.as_matrix()
+        mat_odom_child[:3, 3] = list(xyz)
+        mat_odom_opt = mat_odom_child @ mat_child_opt
+        q_opt = Rotation.from_matrix(mat_odom_opt[:3, :3]).as_quat()
+        return _make_transform_ns(mat_odom_opt[:3, 3], q_opt)
 
     # Second offline pass: pair only RGB/depth messages and process their recorded pixels.
     reader = make_reader(bag_storage_uri)
@@ -701,10 +808,7 @@ def main():
             raise RuntimeError(f"RGB and registered-depth CameraInfo differ at {t}.")
         counts["exact_camera_info_frame_pairs"] += 1
         try:
-            transform = tf_buffer.lookup_transform(
-                ODOM_FRAME, rgb_msg.header.frame_id,
-                Time(nanoseconds=t), timeout=Duration(nanoseconds=0),
-            )
+            transform = _lookup_camera_transform(t, rgb_msg.header.frame_id)
         except Exception as exc:
             counts["tf_unavailable_frames"] += 1
             frame_records.append({
@@ -891,6 +995,10 @@ def main():
         "source_db3_sha256": input_bag_sha256,
         "source_label": SOURCE_LABEL,
         "odom_frame": ODOM_FRAME,
+        "odom_source": ODOM_SOURCE,
+        "odom_topic": ODOM_TOPIC,
+        "odom_child_frame_id": dominant_odom_child_frame or None,
+        "odom_interp_max_gap_ns": ODOM_INTERP_MAX_GAP_NS,
         "segmentation_mode": SEGMENTATION_MODE,
         "rgb_encodings": dict(rgb_encodings),
         "depth_encodings": dict(depth_encodings),
@@ -916,6 +1024,14 @@ def main():
 
     if not observations:
         result = {"status": "failed_no_observations", "counts": dict(counts)}
+    elif not RUN_PRELIMINARY_ESTIMATOR:
+        result = {
+            "status": "skipped_by_env",
+            "odom_source": ODOM_SOURCE,
+            "odom_topic": ODOM_TOPIC,
+            "observation_count": len(observations),
+            "counts": dict(counts),
+        }
     else:
         dataset = SurveyDataset(
             origin_wgs84=INTERNAL_ANCHOR_WGS84,

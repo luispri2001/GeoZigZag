@@ -76,7 +76,15 @@ def _make_observation_records(
     return records, jsonl_entries
 
 
-def _write_synthetic_wildboar2_bag(bag_dir: Path, *, wall_direction_deg: float = 35.0) -> None:
+def _write_synthetic_wildboar2_bag(
+    bag_dir: Path,
+    *,
+    wall_direction_deg: float = 35.0,
+    wheel_scale: float = 1.0,
+    zed_yaw_drift_rad: float = 0.0,
+    zed_z_step_m: float = 0.0,
+    staggered_ns: int = 0,
+) -> None:
     """Create a minimal Wildboar 2 SQLite rosbag with bgra8, 32FC1, 3 odom streams, and 3 walls."""
     import cv2
     from geometry_msgs.msg import TransformStamped
@@ -204,30 +212,38 @@ def _write_synthetic_wildboar2_bag(bag_dir: Path, *, wall_direction_deg: float =
         odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w = q_base
         writer.write("/wildboar2/odom", serialize_message(odom_msg), ns)
 
-        # /wildboar2/wheel/odometry (base_link)
+        # /wildboar2/wheel/odometry (base_link, optional slip scale and timestamp stagger)
+        wheel_ns = ns + staggered_ns
         wheel_msg = Odometry()
-        wheel_msg.header.stamp = ros_stamp(ns)
+        wheel_msg.header.stamp = ros_stamp(wheel_ns)
         wheel_msg.header.frame_id = "odom"
         wheel_msg.child_frame_id = "base_link"
-        wheel_msg.pose.pose.position.x, wheel_msg.pose.pose.position.y = rx, ry
+        wheel_msg.pose.pose.position.x, wheel_msg.pose.pose.position.y = rx * wheel_scale, ry * wheel_scale
         wheel_msg.pose.pose.orientation.x, wheel_msg.pose.pose.orientation.y, wheel_msg.pose.pose.orientation.z, wheel_msg.pose.pose.orientation.w = q_base
-        writer.write("/wildboar2/wheel/odometry", serialize_message(wheel_msg), ns)
+        writer.write("/wildboar2/wheel/odometry", serialize_message(wheel_msg), wheel_ns)
 
-        # /wildboar2/zed/odom (zed_camera_link, shifted origin to verify SE(2) + extrinsic alignment)
+        # /wildboar2/zed/odom (zed_camera_link, shifted origin + optional progressive drift/stagger)
+        zed_ns = ns + (staggered_ns * 2)
+        frac = idx / max(len(poses_plan) - 1, 1)
+        zed_yaw = ryaw + frac * zed_yaw_drift_rad
+        q_zed_base = tuple(float(v) for v in Rotation.from_euler("z", zed_yaw).as_quat())
         t_odom_bf = np.eye(4, dtype=np.float64)
         t_odom_bf[:3, :3] = Rotation.from_quat(list(q_base)).as_matrix()
         t_odom_bf[:3, 3] = [rx, ry, 0.0]
-        t_zed_pose = t_odom_bf @ t_bf_to_zed_link
+        t_zed_odom_bf = np.eye(4, dtype=np.float64)
+        t_zed_odom_bf[:3, :3] = Rotation.from_quat(list(q_zed_base)).as_matrix()
+        t_zed_odom_bf[:3, 3] = [rx, ry, idx * zed_z_step_m]
+        t_zed_pose = t_zed_odom_bf @ t_bf_to_zed_link
         zq = Rotation.from_matrix(t_zed_pose[:3, :3]).as_quat()
         zed_msg = Odometry()
-        zed_msg.header.stamp = ros_stamp(ns)
+        zed_msg.header.stamp = ros_stamp(zed_ns)
         zed_msg.header.frame_id = "odom"
         zed_msg.child_frame_id = "zed_camera_link"
         zed_msg.pose.pose.position.x = float(t_zed_pose[0, 3]) - 0.14
         zed_msg.pose.pose.position.y = float(t_zed_pose[1, 3]) + 0.19
         zed_msg.pose.pose.position.z = float(t_zed_pose[2, 3]) - 0.03
         zed_msg.pose.pose.orientation.x, zed_msg.pose.pose.orientation.y, zed_msg.pose.pose.orientation.z, zed_msg.pose.pose.orientation.w = [float(v) for v in zq]
-        writer.write("/wildboar2/zed/odom", serialize_message(zed_msg), ns)
+        writer.write("/wildboar2/zed/odom", serialize_message(zed_msg), zed_ns)
 
         # CameraInfo (intentionally publish 1 extra rgb camera_info at end to test mismatch robustness)
         ci = make_cam_info(ns)
@@ -468,6 +484,58 @@ class Wildboar2SafetyAndEndToEndTests(unittest.TestCase):
             geom = json.loads((run_dir / "planning/field_geometry.json").read_text(encoding="utf-8"))
             self.assertAlmostEqual(geom["row_direction_deg"], 35.0, delta=3.0)
             self.assertAlmostEqual(geom["row_spacing_m"], 1.20, delta=0.05)
+            odom_recon_path = run_dir / "odometry/odom_reconstruction_comparison.json"
+            self.assertTrue(odom_recon_path.is_file())
+            odom_recon = json.loads(odom_recon_path.read_text(encoding="utf-8"))
+            for k in ("primary_odom", "wheel_odom", "zed_odom"):
+                self.assertEqual(odom_recon["sources"][k]["wall_count"], 3)
+                self.assertAlmostEqual(odom_recon["sources"][k]["row_direction_deg"], 35.0, delta=3.0)
+
+    @unittest.skipUnless(HAS_ROS2, "ROS 2 environment required for 3-odometry slip/drift test")
+    def test_three_odometry_slip_and_drift_comparison(self):
+        from geozigzag.phase2_odom_compare import compare_odometry_streams
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            bag_dir = tmp / "wb2_slip_bag"
+            _write_synthetic_wildboar2_bag(
+                bag_dir,
+                wall_direction_deg=35.0,
+                wheel_scale=0.80,
+                zed_yaw_drift_rad=0.22,
+                zed_z_step_m=0.015,
+                staggered_ns=5_000_000,
+            )
+
+            report, _ = compare_odometry_streams(bag_dir)
+            self.assertTrue(report["alignment"]["synchronized_common_t0"])
+            comps = report["relative_base_comparisons"]
+            self.assertIn("wheel_odom_vs_zed_odom", comps)
+            self.assertGreater(comps["wheel_odom_vs_zed_odom"]["matched_samples"], 10)
+            self.assertGreater(comps["zed_odom_vs_primary_odom"]["z_error_m"]["max"], 0.15)
+            self.assertLess(comps["wheel_odom_vs_primary_odom"]["path_length_ratio"], 0.90)
+
+            cfg = json.loads((PROJECT_ROOT / "configs/phase2_wildboar2_survey.json").read_text(encoding="utf-8"))
+            cfg["reconstruction"]["minimum_observations_per_wall"] = 6
+            cfg["reconstruction"]["segmentation"]["max_points_per_frame"] = 0
+            cfg_path = tmp / "wb2_slip_cfg.json"
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            run_dir = tmp / "run_slip"
+            exit_code = pipeline_main(["--config", str(cfg_path), "--bag", str(bag_dir), "--out", str(run_dir)])
+            self.assertEqual(exit_code, 0)
+            odom_recon = json.loads((run_dir / "odometry/odom_reconstruction_comparison.json").read_text(encoding="utf-8"))
+            sources = odom_recon["sources"]
+            self.assertEqual(sources["primary_odom"]["geometry_status"], "GEOMETRY_READY")
+            self.assertIn("wheel_odom", sources)
+            self.assertIn("zed_odom", sources)
+            self.assertGreater(sources["wheel_odom"]["observations"], 0)
+            self.assertGreater(sources["zed_odom"]["observations"], 0)
+            if "deltas_vs_primary" in sources["zed_odom"]:
+                self.assertGreater(sources["zed_odom"]["deltas_vs_primary"]["orientation_delta_deg"], 1.0)
+            report_md = (run_dir / "FIELD_EVALUATION_REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("Comparación de reconstrucción geométrica por fuente de odometría", report_md)
+            self.assertIn("Ruedas vs ZED", report_md)
 
     @unittest.skipUnless(HAS_ROS2, "ROS 2 environment required for real Wildboar 2 bag replay")
     def test_real_wildboar2_test_bag_abstains_safely_and_generates_visualizations(self):
