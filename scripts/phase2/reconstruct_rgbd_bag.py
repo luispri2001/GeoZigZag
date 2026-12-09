@@ -299,6 +299,165 @@ def camera_info_record(msg):
         "P": [float(value) for value in msg.p],
     }
 
+
+# --- Variable CameraInfo support -------------------------------------------------
+# Structural fields must never change inside a bag. Numeric intrinsics may change
+# slightly (e.g. ZED auto-recalibration) but only within per-parameter-class limits:
+#   * focal lengths (K[0], K[4], P[0], P[5]): relative change, dimensionless;
+#   * principal point (K[2], K[5], P[2], P[6]): absolute change in pixels;
+#   * distortion coefficients D: absolute change, dimensionless;
+#   * all remaining K/P entries (skew, Tx/Ty, homogeneous row): must stay equal.
+CAMERA_INFO_MAX_FOCAL_REL_CHANGE = float(os.environ.get("GEOZIGZAG_CAMERA_INFO_MAX_FOCAL_REL_CHANGE", "0.005"))
+CAMERA_INFO_MAX_PRINCIPAL_POINT_SHIFT_PX = float(os.environ.get("GEOZIGZAG_CAMERA_INFO_MAX_PRINCIPAL_POINT_SHIFT_PX", "2.0"))
+CAMERA_INFO_MAX_D_ABS_CHANGE = float(os.environ.get("GEOZIGZAG_CAMERA_INFO_MAX_D_ABS_CHANGE", "0.01"))
+CAMERA_INFO_STRUCTURAL_KEYS = ("frame_id", "width", "height", "distortion_model", "R")
+_K_FOCAL, _K_PP = (0, 4), (2, 5)
+_P_FOCAL, _P_PP = (0, 5), (2, 6)
+_K_OTHER = (1, 3, 6, 7, 8)
+_P_OTHER = (1, 3, 4, 7, 8, 9, 10, 11)
+
+
+def camera_info_limits():
+    return {
+        "max_focal_relative_change": CAMERA_INFO_MAX_FOCAL_REL_CHANGE,
+        "max_principal_point_shift_px": CAMERA_INFO_MAX_PRINCIPAL_POINT_SHIFT_PX,
+        "max_distortion_abs_change": CAMERA_INFO_MAX_D_ABS_CHANGE,
+        "other_k_p_entries": "must be equal",
+        "structural_fields": list(CAMERA_INFO_STRUCTURAL_KEYS) + ["len(D)"],
+    }
+
+
+def camera_info_numeric_key(record):
+    return json.dumps({"D": record["D"], "K": record["K"], "P": record["P"]}, sort_keys=True)
+
+
+def camera_info_structural_problem(a, b):
+    for key in CAMERA_INFO_STRUCTURAL_KEYS:
+        if a[key] != b[key]:
+            return f"{key} differs ({a[key]!r} vs {b[key]!r})"
+    if len(a["D"]) != len(b["D"]) or len(a["K"]) != 9 or len(b["K"]) != 9 or len(a["P"]) != 12 or len(b["P"]) != 12:
+        return "D/K/P array lengths differ or are malformed"
+    return None
+
+
+def camera_info_delta(a, b):
+    """Parameter-class deltas between two CameraInfo records (structure assumed equal)."""
+    def rel(x, y, idx):
+        return max(abs(x[i] - y[i]) / abs(x[i]) if x[i] else math.inf for i in idx)
+
+    def ab(x, y, idx):
+        return max(abs(x[i] - y[i]) for i in idx)
+
+    return {
+        "K_focal_relative": rel(a["K"], b["K"], _K_FOCAL),
+        "P_focal_relative": rel(a["P"], b["P"], _P_FOCAL),
+        "K_principal_point_px": ab(a["K"], b["K"], _K_PP),
+        "P_principal_point_px": ab(a["P"], b["P"], _P_PP),
+        "D_abs": max((abs(x - y) for x, y in zip(a["D"], b["D"])), default=0.0),
+        "other_entries_abs": max(ab(a["K"], b["K"], _K_OTHER), ab(a["P"], b["P"], _P_OTHER)),
+    }
+
+
+def camera_info_delta_violations(delta):
+    out = []
+    for key in ("K_focal_relative", "P_focal_relative"):
+        if not delta[key] <= CAMERA_INFO_MAX_FOCAL_REL_CHANGE:
+            out.append(f"{key}={delta[key]:.6g} > {CAMERA_INFO_MAX_FOCAL_REL_CHANGE}")
+    for key in ("K_principal_point_px", "P_principal_point_px"):
+        if not delta[key] <= CAMERA_INFO_MAX_PRINCIPAL_POINT_SHIFT_PX:
+            out.append(f"{key}={delta[key]:.6g} > {CAMERA_INFO_MAX_PRINCIPAL_POINT_SHIFT_PX}")
+    if not delta["D_abs"] <= CAMERA_INFO_MAX_D_ABS_CHANGE:
+        out.append(f"D_abs={delta['D_abs']:.6g} > {CAMERA_INFO_MAX_D_ABS_CHANGE}")
+    if not delta["other_entries_abs"] <= 1e-9:
+        out.append(f"other_entries_abs={delta['other_entries_abs']:.6g} must be 0")
+    return out
+
+
+def camera_info_pair_difference(rgb_info, depth_info):
+    """None when RGB/depth calibrations are numerically identical; delta dict otherwise.
+
+    Structural disagreement or a difference beyond the configured limits raises.
+    """
+    problem = camera_info_structural_problem(rgb_info, depth_info)
+    if problem:
+        raise RuntimeError(f"RGB and registered-depth CameraInfo structure disagrees: {problem}.")
+    if camera_info_numeric_key(rgb_info) == camera_info_numeric_key(depth_info):
+        return None
+    delta = camera_info_delta(rgb_info, depth_info)
+    violations = camera_info_delta_violations(delta)
+    if violations:
+        raise RuntimeError("RGB and registered-depth CameraInfo differ beyond limits: " + "; ".join(violations))
+    return delta
+
+
+def validate_camera_info_series(records_by_stamp, topic):
+    """Validate every CameraInfo of a topic and describe its calibration history.
+
+    Raises on missing/invalid samples, structural changes, or numeric changes beyond limits
+    relative to the first sample. Returns a JSON-serializable report.
+    """
+    ordered = [records_by_stamp[stamp] for stamp in sorted(records_by_stamp)]
+    if not ordered:
+        raise RuntimeError(f"No CameraInfo samples on {topic}.")
+    first = ordered[0]
+    calibrations = {}
+    transitions = []
+    previous_key = None
+    max_delta = {}
+    for record in ordered:
+        values = record["K"] + record["P"] + record["D"] + record["R"]
+        if not all(math.isfinite(v) for v in values) or len(record["K"]) != 9 or len(record["P"]) != 12:
+            raise RuntimeError(f"CameraInfo failed calibration validation on {topic} at {record['header_ns']}.")
+        if record["K"][0] <= 0 or record["K"][4] <= 0 or record["width"] <= 0 or record["height"] <= 0:
+            raise RuntimeError(f"CameraInfo has non-positive focal length or size on {topic} at {record['header_ns']}.")
+        problem = camera_info_structural_problem(first, record)
+        if problem:
+            raise RuntimeError(f"CameraInfo structure changed during the bag on {topic} at {record['header_ns']}: {problem}.")
+        key = camera_info_numeric_key(record)
+        delta = camera_info_delta(first, record)
+        violations = camera_info_delta_violations(delta)
+        if violations:
+            raise RuntimeError(
+                f"CameraInfo calibration changed anomalously during the bag on {topic} at {record['header_ns']}: "
+                + "; ".join(violations)
+            )
+        for name, value in delta.items():
+            max_delta[name] = max(max_delta.get(name, 0.0), value)
+        entry = calibrations.get(key)
+        if entry is None:
+            entry = calibrations[key] = {
+                "index": len(calibrations),
+                "first_header_ns": record["header_ns"],
+                "last_header_ns": record["header_ns"],
+                "message_count": 0,
+                "fx": record["K"][0], "fy": record["K"][4], "cx": record["K"][2], "cy": record["K"][5],
+                "D": record["D"],
+                "delta_vs_first": delta,
+            }
+        entry["last_header_ns"] = record["header_ns"]
+        entry["message_count"] += 1
+        if previous_key is not None and key != previous_key:
+            transitions.append({
+                "header_ns": record["header_ns"],
+                "from_calibration": calibrations[previous_key]["index"],
+                "to_calibration": entry["index"],
+                "delta": camera_info_delta(
+                    next(r for r in ordered if camera_info_numeric_key(r) == previous_key), record
+                ),
+            })
+        previous_key = key
+    return {
+        "topic": topic,
+        "message_count": len(ordered),
+        "structure": {k: first[k] for k in CAMERA_INFO_STRUCTURAL_KEYS},
+        "calibration_count": len(calibrations),
+        "calibrations": list(calibrations.values()),
+        "transitions": transitions,
+        "max_delta_vs_first": max_delta,
+        "_key_to_index": {k: v["index"] for k, v in calibrations.items()},
+    }
+
+
 def project_pixel_to_odom(pixel_uv, depth_m, camera_info, rotation, translation):
     u, v = (int(value) for value in pixel_uv)
     fx, fy = float(camera_info["K"][0]), float(camera_info["K"][4])
@@ -566,17 +725,18 @@ def process_pair(frame_index, rgb_msg, depth_msg, transform, camera_info):
     }
 
 def _lookup_camera_info(info_by_stamp, sorted_stamps, target_ns, tolerance_ns):
+    """CameraInfo in force at target_ns: exact stamp, else the latest earlier one within tolerance.
+
+    Never returns a CameraInfo stamped after the image (no future calibrations).
+    """
     exact = info_by_stamp.get(target_ns)
     if exact is not None or tolerance_ns <= 0 or not sorted_stamps:
         return exact
-    pos = bisect.bisect_left(sorted_stamps, target_ns)
-    candidates = []
-    if pos < len(sorted_stamps):
-        candidates.append(sorted_stamps[pos])
-    if pos > 0:
-        candidates.append(sorted_stamps[pos - 1])
-    best_stamp = min(candidates, key=lambda stamp: abs(stamp - target_ns))
-    if abs(best_stamp - target_ns) <= tolerance_ns:
+    pos = bisect.bisect_right(sorted_stamps, target_ns)
+    if pos == 0:
+        return None
+    best_stamp = sorted_stamps[pos - 1]
+    if target_ns - best_stamp <= tolerance_ns:
         return info_by_stamp[best_stamp]
     return None
 
@@ -689,19 +849,23 @@ def main():
         depth_info = next(iter(camera_info_by_topic[DEPTH_INFO_TOPIC].values()), None)
     if not rgb_info or not depth_info:
         raise RuntimeError("The bag has no RGB and registered-depth CameraInfo samples.")
-    if rgb_info["K"] != depth_info["K"] or rgb_info["frame_id"] != depth_info["frame_id"]:
+    if rgb_info["frame_id"] != depth_info["frame_id"]:
         raise RuntimeError("RGB and registered-depth calibrations/frames do not agree.")
     if (rgb_info["width"], rgb_info["height"]) != (depth_info["width"], depth_info["height"]):
         raise RuntimeError("RGB and registered-depth image dimensions do not agree.")
+    camera_info_pair_difference(rgb_info, depth_info)  # structure + limits of reference samples
     if not all(math.isfinite(v) for v in rgb_info["K"] + rgb_info["P"] + rgb_info["D"]) or rgb_info["K"][0] <= 0 or rgb_info["K"][4] <= 0:
         raise RuntimeError("CameraInfo failed calibration validation.")
-    for topic in (RGB_INFO_TOPIC, DEPTH_INFO_TOPIC):
-        signatures = {
-            json.dumps({key: value for key, value in item.items() if key != "header_ns"}, sort_keys=True)
-            for item in camera_info_by_topic[topic].values()
-        }
-        if len(signatures) != 1:
-            raise RuntimeError(f"CameraInfo calibration changed during the bag on {topic}.")
+    camera_info_reports = {
+        topic: validate_camera_info_series(camera_info_by_topic[topic], topic)
+        for topic in (RGB_INFO_TOPIC, DEPTH_INFO_TOPIC)
+    }
+    camera_info_key_index = {
+        topic: report.pop("_key_to_index") for topic, report in camera_info_reports.items()
+    }
+    camera_info_transition_drops = []
+    frames_by_rgb_calibration = Counter()
+    observations_by_rgb_calibration = Counter()
 
     rgb_info_stamps = sorted(camera_info_by_topic[RGB_INFO_TOPIC])
     depth_info_stamps = sorted(camera_info_by_topic[DEPTH_INFO_TOPIC])
@@ -822,12 +986,24 @@ def main():
                 "bag_receive_skew_ns": bag_skew_ns,
             })
             return
-        if any(
-            rgb_info_frame[key] != depth_info_frame[key]
-            for key in ("frame_id", "width", "height", "K", "R", "P", "D")
-        ):
-            raise RuntimeError(f"RGB and registered-depth CameraInfo differ at {t}.")
+        pair_delta = camera_info_pair_difference(rgb_info_frame, depth_info_frame)
+        if pair_delta is not None:
+            counts["dropped_camera_info_rgb_depth_transition"] += 1
+            drop = {
+                "frame_index": frame_index,
+                "stamp_ns": t,
+                "status": "dropped_camera_info_rgb_depth_transition",
+                "rgb_camera_info_header_ns": int(rgb_info_frame["header_ns"]),
+                "depth_camera_info_header_ns": int(depth_info_frame["header_ns"]),
+                "delta": pair_delta,
+                "bag_receive_skew_ns": bag_skew_ns,
+            }
+            camera_info_transition_drops.append(drop)
+            frame_records.append(drop)
+            return
         counts["exact_camera_info_frame_pairs"] += 1
+        rgb_cal_index = camera_info_key_index[RGB_INFO_TOPIC].get(camera_info_numeric_key(rgb_info_frame))
+        frames_by_rgb_calibration[rgb_cal_index] += 1
         try:
             transform = _lookup_camera_transform(t, rgb_msg.header.frame_id)
         except Exception as exc:
@@ -883,6 +1059,7 @@ def main():
             )
             observations.append(obs)
             counts["observations"] += 1
+            observations_by_rgb_calibration[rgb_cal_index] += 1
             counts["observed_line_points"] += int(cluster["point_count_full"])
             cluster_record = {
                 "observation_id": observation_id,
@@ -1043,7 +1220,16 @@ def main():
         "coordinate_bridge": {"coordinate_frame": ODOM_FRAME, "position_order": "x,y,z", "units": "m", "internal_origin_wgs84": [0.0, 0.0], "origin_semantics": "neutral API compatibility anchor only; not geographic"},
         "tf_edge_counts": [{"parent": p, "child": c, "kind": kind, "count": n} for (p, c, kind), n in sorted(tf_counts.items())],
         "rgb_depth_header_pairing": "exact-stamp dictionary pairing" if RGBD_SYNC_TOLERANCE_NS == 0 else f"nearest-stamp 1-to-1 pairing within {RGBD_SYNC_TOLERANCE_NS} ns",
-        "camera_info_header_pairing": "exact timestamp match per paired RGB-D frame" if CAMERA_INFO_TOLERANCE_NS == 0 else f"nearest CameraInfo within {CAMERA_INFO_TOLERANCE_NS} ns",
+        "camera_info_header_pairing": "exact timestamp match per paired RGB-D frame" if CAMERA_INFO_TOLERANCE_NS == 0 else f"latest CameraInfo not later than the image, within {CAMERA_INFO_TOLERANCE_NS} ns",
+        "camera_info_calibration": {
+            "policy": "each RGB-D frame is projected with the CameraInfo in force at its own header stamp (never a future one); frames whose RGB and depth CameraInfo differ are dropped and counted",
+            "limits": camera_info_limits(),
+            "topics": camera_info_reports,
+            "rgb_depth_transition_drops": camera_info_transition_drops,
+            "rgb_depth_transition_drop_count": len(camera_info_transition_drops),
+            "frames_by_rgb_calibration_index": {str(k): v for k, v in sorted(frames_by_rgb_calibration.items(), key=lambda kv: (kv[0] is None, kv[0]))},
+            "observations_by_rgb_calibration_index": {str(k): v for k, v in sorted(observations_by_rgb_calibration.items(), key=lambda kv: (kv[0] is None, kv[0]))},
+        },
     }, indent=2, allow_nan=False) + "\n")
 
     if not observations:

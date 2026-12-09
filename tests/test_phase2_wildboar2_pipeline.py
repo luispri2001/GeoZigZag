@@ -84,6 +84,7 @@ def _write_synthetic_wildboar2_bag(
     zed_yaw_drift_rad: float = 0.0,
     zed_z_step_m: float = 0.0,
     staggered_ns: int = 0,
+    camera_info_hook=None,
 ) -> None:
     """Create a minimal Wildboar 2 SQLite rosbag with bgra8, 32FC1, 3 odom streams, and 3 walls."""
     import cv2
@@ -247,8 +248,11 @@ def _write_synthetic_wildboar2_bag(
 
         # CameraInfo (intentionally publish 1 extra rgb camera_info at end to test mismatch robustness)
         ci = make_cam_info(ns)
+        ci_depth = make_cam_info(ns)
+        if camera_info_hook is not None:
+            camera_info_hook(idx, ci, ci_depth)
         writer.write("/wildboar2/zed/rgb/color/rect/camera_info", serialize_message(ci), ns)
-        writer.write("/wildboar2/zed/depth/camera_info", serialize_message(ci), ns)
+        writer.write("/wildboar2/zed/depth/camera_info", serialize_message(ci_depth), ns)
 
         # Project synthetic wall points into optical camera frame to generate bgra8 + 32FC1
         t_odom_opt = t_odom_bf @ t_bf_to_opt
