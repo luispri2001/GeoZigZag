@@ -15,8 +15,10 @@ for extra in (PROJECT_ROOT / "scripts" / "phase2", PROJECT_ROOT / "tests"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
+from geozigzag.field_survey.estimator import _axial_difference_deg
+from geozigzag.field_survey.geography import row_basis
 from geozigzag.phase2_contracts import parameter_record, survey_parameter_record
-from geozigzag.phase2_field_planner import estimate_field_geometry
+from geozigzag.phase2_field_planner import _discover_orientation_families, estimate_field_geometry
 from geozigzag.phase2_odom_validity import Source, analyze_sources, summarize
 from geozigzag.phase2_parameter_completion import (
     build_parameter_summary,
@@ -353,8 +355,8 @@ class ParameterCompletionAndWebApiTests(unittest.TestCase):
     def test_experimental_footer_uses_completed_spacing_and_skips_subnavigable_leading_pair(self):
         from geozigzag.phase2_visualization import _format_parameter_summary
 
-        # 3 uneven walls where first gap (0.3 m) is sub-navigable (< 0.80 m) and remaining gaps are ~1.2 m
-        records, jsonl_rows = _make_observation_records(wall_offsets=[0.0, 0.3, 1.5, 2.7], direction_deg=90.0)
+        # 4 uneven walls where first gap (0.45 m) exceeds offset_cluster_gap_m (0.30 m) but is sub-navigable (< 0.80 m) and remaining gaps are 1.2 m
+        records, jsonl_rows = _make_observation_records(wall_offsets=[0.0, 0.45, 1.65, 2.85], direction_deg=90.0)
         with tempfile.TemporaryDirectory() as raw:
             obs_path = Path(raw) / "observations.jsonl"
             obs_path.write_text(
@@ -384,6 +386,201 @@ class ParameterCompletionAndWebApiTests(unittest.TestCase):
             if "navigable macro-wall pair" in reason:
                 self.assertIn(">= 0.80 m", reason)
 
+
+class OrientationFamilyScoringTests(unittest.TestCase):
+    def _cfg(self) -> dict:
+        return json.loads((PROJECT_ROOT / "configs/phase2_wildboar2_survey.json").read_text(encoding="utf-8"))
+
+    def _obs_map(self, jsonl_rows: list[tuple[str, list[list[float]]]]) -> dict[str, list[tuple[float, float, float]]]:
+        return {
+            oid: [(float(p[0]), float(p[1]), float(p[2])) for p in pts]
+            for oid, pts in jsonl_rows
+        }
+
+    def test_coherent_parallel_walls_outrank_weak_clutter_slices(self):
+        # Family A (37 deg): 3 strong parallel walls spaced 1.2 m apart (45 obs/wall = 135 obs)
+        r_walls, j_walls = _make_observation_records(
+            wall_offsets=[-1.2, 0.0, 1.2],
+            direction_deg=37.0,
+            frames_per_wall=45,
+            frame_offset=0,
+        )
+        # Family B (110 deg): 10 packed clutter slices spaced 0.35 m apart (12 obs/slice = 120 obs)
+        r_clutter, j_clutter = _make_observation_records(
+            wall_offsets=[i * 0.35 for i in range(10)],
+            direction_deg=110.0,
+            frames_per_wall=12,
+            frame_offset=500,
+        )
+        records = r_walls + r_clutter
+        obs_map = self._obs_map(j_walls + j_clutter)
+
+        families = _discover_orientation_families(
+            records,
+            orientation_tolerance_deg=5.0,
+            offset_cluster_gap_m=0.30,
+            minimum_observations_per_wall=10,
+            min_wall_span_m=0.8,
+            obs_points_map=obs_map,
+            max_unobserved_gap_m=0.75,
+        )
+        self.assertGreaterEqual(len(families), 2)
+        self.assertLessEqual(_axial_difference_deg(families[0]["angle_deg"], 37.0), 1.0)
+        clutter_fam = next(f for f in families if _axial_difference_deg(f["angle_deg"], 110.0) <= 2.0)
+        self.assertGreater(families[0]["quality_score"], clutter_fam["quality_score"])
+
+        with tempfile.TemporaryDirectory() as raw:
+            obs_path = Path(raw) / "observations.jsonl"
+            obs_path.write_text(
+                "\n".join(json.dumps({"observation_id": oid, "points_odom_xyz_m": pts}) for oid, pts in j_walls + j_clutter) + "\n",
+                encoding="utf-8",
+            )
+            geom = estimate_field_geometry(
+                {"observation_records": records, "odom_frame": "odom"},
+                config=self._cfg(),
+                observations_jsonl=obs_path,
+                odom_poses=[{"x_m": 0.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": 0.0}],
+            )
+            self.assertEqual(geom["status"], "GEOMETRY_READY")
+            self.assertLessEqual(_axial_difference_deg(geom["geometry_model"]["row_direction_deg"], 37.0), 1.0)
+            self.assertEqual(geom["geometry_model"]["wall_count"], 3)
+
+    def test_parallel_walls_outrank_single_thick_mound_sliced_into_adjacent_bands(self):
+        # Family A (50 deg): 3 well-separated parallel walls (35 obs/wall = 105 obs)
+        r_walls, j_walls = _make_observation_records(
+            wall_offsets=[-1.1, 0.0, 1.1],
+            direction_deg=50.0,
+            frames_per_wall=35,
+            frame_offset=0,
+        )
+        # Family B (140 deg): 1 wide mound sliced into 5 touching bands (50 obs each = 250 obs) + 1 weak speck (12 obs)
+        r_mound, j_mound = _make_observation_records(
+            wall_offsets=[0.0, 0.32, 0.64, 0.96, 1.28],
+            direction_deg=140.0,
+            frames_per_wall=50,
+            frame_offset=500,
+        )
+        r_speck, j_speck = _make_observation_records(
+            wall_offsets=[3.5],
+            direction_deg=140.0,
+            frames_per_wall=12,
+            frame_offset=900,
+        )
+        records = r_walls + r_mound + r_speck
+        obs_map = self._obs_map(j_walls + j_mound + j_speck)
+
+        families = _discover_orientation_families(
+            records,
+            orientation_tolerance_deg=5.0,
+            offset_cluster_gap_m=0.30,
+            minimum_observations_per_wall=10,
+            min_wall_span_m=0.8,
+            obs_points_map=obs_map,
+            max_unobserved_gap_m=0.75,
+        )
+        self.assertGreaterEqual(len(families), 2)
+        self.assertLessEqual(_axial_difference_deg(families[0]["angle_deg"], 50.0), 1.0)
+        mound_fam = next(f for f in families if _axial_difference_deg(f["angle_deg"], 140.0) <= 2.0)
+        self.assertEqual(families[0]["distinct_mode_count"], 3)
+        self.assertLessEqual(mound_fam["distinct_mode_count"], 2)
+        self.assertGreater(families[0]["quality_score"], mound_fam["quality_score"])
+
+        with tempfile.TemporaryDirectory() as raw:
+            obs_path = Path(raw) / "observations.jsonl"
+            all_jsonl = j_walls + j_mound + j_speck
+            obs_path.write_text(
+                "\n".join(json.dumps({"observation_id": oid, "points_odom_xyz_m": pts}) for oid, pts in all_jsonl) + "\n",
+                encoding="utf-8",
+            )
+            geom = estimate_field_geometry(
+                {"observation_records": records, "odom_frame": "odom"},
+                config=self._cfg(),
+                observations_jsonl=obs_path,
+                odom_poses=[{"x_m": 0.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": 0.0}],
+            )
+            self.assertEqual(geom["status"], "GEOMETRY_READY")
+            self.assertLessEqual(_axial_difference_deg(geom["geometry_model"]["row_direction_deg"], 50.0), 1.0)
+
+    def test_continuous_collinear_walls_outrank_fragmented_jittery_walls(self):
+        # Family A (25 deg): 3 continuous low-RMSE walls (30 obs/wall = 90 obs)
+        r_clean, j_clean = _make_observation_records(
+            wall_offsets=[-1.2, 0.0, 1.2],
+            direction_deg=25.0,
+            frames_per_wall=30,
+            frame_offset=0,
+        )
+        # Family B (115 deg): same 90 obs and [0, 6] span, but split into two distant patches with lateral & angular jitter
+        along_b, normal_b = row_basis(115.0)
+        r_frag = []
+        j_frag = []
+        idx = 500
+        for w_idx, base_off in enumerate([-1.2, 0.0, 1.2]):
+            for step in range(30):
+                patch_start = 0.0 if step < 15 else 5.6
+                s0 = patch_start + 0.02 * (step % 15)
+                s1 = s0 + 0.12
+                lat_jitter = -0.11 if (step % 2 == 0) else 0.11
+                ang_jitter = -3.5 if (step % 2 == 0) else 3.5
+                off = base_off + lat_jitter
+                pts = [
+                    [
+                        (s0 + (s1 - s0) * f) * along_b[0] + off * normal_b[0],
+                        (s0 + (s1 - s0) * f) * along_b[1] + off * normal_b[1],
+                        0.5,
+                    ]
+                    for f in (0.0, 0.25, 0.5, 0.75, 1.0)
+                ]
+                oid = f"rgbd_{idx:04d}_line_{w_idx:02d}"
+                r_frag.append({
+                    "observation_id": oid,
+                    "frame_index": idx,
+                    "timestamp_ns": (idx + 1) * 100_000_000,
+                    "direction_deg_local_odom": 115.0 + ang_jitter,
+                    "normal_offset_local_odom_m": off,
+                    "span_m": s1 - s0,
+                    "rmse_m_preliminary": 0.01,
+                    "endpoint_extrema": [
+                        {"which": "local_start", "point_odom_xy": pts[0][:2]},
+                        {"which": "local_end", "point_odom_xy": pts[-1][:2]},
+                    ],
+                    "endpoint_classifications": [],
+                })
+                j_frag.append((oid, pts))
+                idx += 1
+
+        families = _discover_orientation_families(
+            r_clean + r_frag,
+            orientation_tolerance_deg=5.0,
+            offset_cluster_gap_m=0.30,
+            minimum_observations_per_wall=10,
+            min_wall_span_m=0.8,
+            obs_points_map=self._obs_map(j_clean + j_frag),
+            max_unobserved_gap_m=0.75,
+        )
+        self.assertGreaterEqual(len(families), 2)
+        self.assertLessEqual(_axial_difference_deg(families[0]["angle_deg"], 25.0), 1.0)
+        frag_fam = next(f for f in families if _axial_difference_deg(f["angle_deg"], 115.0) <= 2.0)
+        self.assertGreater(families[0]["mean_continuity"], frag_fam["mean_continuity"])
+        self.assertLess(families[0]["mean_line_rmse_m"], frag_fam["mean_line_rmse_m"])
+        self.assertLess(families[0]["angular_spread_deg"], frag_fam["angular_spread_deg"])
+        self.assertGreater(families[0]["quality_score"], frag_fam["quality_score"])
+
+    def test_symmetric_competing_families_still_abstain(self):
+        r1, j1 = _make_observation_records(wall_offsets=[-1.0, 0.0, 1.0], direction_deg=20.0, frame_offset=0)
+        r2, j2 = _make_observation_records(wall_offsets=[-1.0, 0.0, 1.0], direction_deg=110.0, frame_offset=100)
+        with tempfile.TemporaryDirectory() as raw:
+            obs_path = Path(raw) / "observations.jsonl"
+            obs_path.write_text(
+                "\n".join(json.dumps({"observation_id": oid, "points_odom_xyz_m": pts}) for oid, pts in j1 + j2) + "\n",
+                encoding="utf-8",
+            )
+            ambiguous = estimate_field_geometry(
+                {"observation_records": r1 + r2, "odom_frame": "odom"},
+                config=self._cfg(),
+                observations_jsonl=obs_path,
+                odom_poses=[{"x_m": 0.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": 0.0}],
+            )
+            self.assertEqual(ambiguous["status"], "ABSTAINED_ORIENTATION_AMBIGUOUS")
 
 
 if __name__ == "__main__":

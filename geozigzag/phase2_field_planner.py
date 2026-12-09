@@ -76,61 +76,175 @@ def _discover_orientation_families(
     minimum_observations_per_wall: int,
     min_wall_span_m: float,
     obs_points_map: dict[str, list[tuple[float, float, float]]] | None = None,
+    max_unobserved_gap_m: float = 0.75,
 ) -> list[dict[str, Any]]:
-    """Find distinct parallel-wall orientation families without presupposing direction or count."""
+    """Find distinct parallel-wall orientation families scored by geometric coherence."""
     if not records:
         return []
 
+    pre_records = [
+        (
+            float(r["direction_deg_local_odom"]),
+            _extract_observation_points(r, obs_points_map),
+            bool(obs_points_map and obs_points_map.get(str(r.get("observation_id", "")))),
+            float(r["normal_offset_local_odom_m"]),
+        )
+        for r in records
+    ]
+
     def _cluster_for_angle(angle_deg: float) -> dict[str, Any] | None:
         members = [
-            r for r in records
-            if _axial_difference_deg(float(r["direction_deg_local_odom"]), angle_deg) <= orientation_tolerance_deg
+            rec for rec in pre_records
+            if _axial_difference_deg(rec[0], angle_deg) <= orientation_tolerance_deg
         ]
         if len(members) < minimum_observations_per_wall * 2:
             return None
         along, normal = row_basis(angle_deg)
         with_offset = []
-        for r in members:
-            pts = _extract_observation_points(r, obs_points_map)
+        for dir_deg, pts, has_dense_pts, fallback_off in members:
             if pts:
                 off = statistics.median(_point_projection(p, normal) for p in pts)
             else:
-                off = float(r["normal_offset_local_odom_m"])
-            with_offset.append((off, pts, r))
+                off = fallback_off
+            with_offset.append((off, pts, has_dense_pts, dir_deg))
         with_offset.sort(key=lambda item: item[0])
-        clusters: list[list[tuple[float, list[tuple[float, float, float]], dict[str, Any]]]] = []
+        clusters: list[list[tuple[float, list[tuple[float, float, float]], bool, float]]] = []
         for item in with_offset:
             if not clusters or item[0] - clusters[-1][0][0] > offset_cluster_gap_m:
                 clusters.append([item])
             else:
                 clusters[-1].append(item)
-        valid_clusters = []
+
+        valid_clusters: list[dict[str, Any]] = []
         for grp in clusters:
             if len(grp) < minimum_observations_per_wall:
                 continue
-            s_vals = [_point_projection(p, along) for _, pts, _ in grp for p in pts]
-            span = (max(s_vals) - min(s_vals)) if s_vals else 0.0
-            if span >= min_wall_span_m:
-                valid_clusters.append((grp, span))
+            all_s = [_point_projection(p, along) for _, pts, _, _ in grp for p in pts]
+            span = (max(all_s) - min(all_s)) if all_s else 0.0
+            if span < min_wall_span_m:
+                continue
+            all_n = [_point_projection(p, normal) for _, pts, _, _ in grp for p in pts]
+            off = statistics.median(all_n) if all_n else statistics.median(o for o, _, _, _ in grp)
+            rmse = math.sqrt(sum((v - off) ** 2 for v in all_n) / len(all_n)) if all_n else 0.0
+            dense_pts = [p for _, pts, hd, _ in grp if hd for p in pts]
+            raw_intervals = (
+                list(_point_coverage_intervals(dense_pts, along, max_unobserved_gap_m))
+                if dense_pts
+                else []
+            )
+            for _, pts, hd, _ in grp:
+                if not hd and pts:
+                    s_rec = [_point_projection(p, along) for p in pts]
+                    lo, hi = min(s_rec), max(s_rec)
+                    if hi > lo:
+                        raw_intervals.append((lo, hi))
+            merged = _merge_intervals(raw_intervals, max_unobserved_gap_m)
+            cov = sum(hi - lo for lo, hi in merged)
+            cont = min(1.0, cov / max(span, 1e-6))
+            valid_clusters.append({
+                "grp": grp,
+                "obs": len(grp),
+                "off": off,
+                "span": span,
+                "cov": cov,
+                "cont": cont,
+                "rmse": rmse,
+            })
         if len(valid_clusters) < 2:
             return None
-        total_obs = sum(len(grp) for grp, _ in valid_clusters)
-        total_span = sum(span for _, span in valid_clusters)
+
+        # Collapse contiguous slices of a single wide structure before scoring wall multiplicity.
+        valid_clusters.sort(key=lambda item: item["off"])
+        mode_groups: list[list[dict[str, Any]]] = []
+        for v in valid_clusters:
+            if not mode_groups or v["off"] - mode_groups[-1][-1]["off"] > 1.5 * offset_cluster_gap_m:
+                mode_groups.append([v])
+            else:
+                mode_groups[-1].append(v)
+        modes: list[dict[str, float]] = []
+        for grp_slices in mode_groups:
+            obs_m = sum(v["obs"] for v in grp_slices)
+            off_m = sum(v["off"] * v["obs"] for v in grp_slices) / obs_m
+            cont_m = sum(v["cont"] * v["obs"] for v in grp_slices) / obs_m
+            eff_m = obs_m * cont_m
+            modes.append({"obs": float(obs_m), "off": off_m, "cont": cont_m, "eff": eff_m})
+
+        total_obs = sum(v["obs"] for v in valid_clusters)
+        total_span = sum(v["span"] for v in valid_clusters)
+        total_covered_span = sum(v["cov"] for v in valid_clusters)
         spread = math.sqrt(
             sum(
-                _axial_difference_deg(float(r["direction_deg_local_odom"]), angle_deg) ** 2
-                for grp, _ in valid_clusters
-                for _, _, r in grp
+                _axial_difference_deg(dir_deg, angle_deg) ** 2
+                for v in valid_clusters
+                for _, _, _, dir_deg in v["grp"]
             )
             / total_obs
+        )
+
+        # 1. Observation support & multi-wall balance
+        effs = sorted((m["eff"] for m in modes), reverse=True)
+        if len(effs) >= 2:
+            rest = sum(effs[1:])
+            multiwall_support = min(effs[0], 2.0 * rest) + rest
+        else:
+            multiwall_support = 0.1 * effs[0]
+        mean_obs_per_wall = total_obs / len(valid_clusters)
+        density_factor = math.sqrt(mean_obs_per_wall / max(minimum_observations_per_wall, 1))
+
+        # 2. Longitudinal continuity
+        mean_continuity = sum(v["cont"] * v["obs"] for v in valid_clusters) / total_obs
+        continuity_factor = 0.25 + 0.75 * mean_continuity
+
+        # 3. Parallelism (angular consensus + lateral collinearity)
+        mean_rmse = sum(v["rmse"] * v["obs"] for v in valid_clusters) / total_obs
+        parallelism_factor = (
+            1.0 / (1.0 + spread / max(orientation_tolerance_deg, 1e-6))
+        ) * (
+            1.0 / (1.0 + mean_rmse / max(offset_cluster_gap_m, 1e-6))
+        )
+
+        # 4. Spacing coherence
+        sep_ratio = len(modes) / len(valid_clusters)
+        max_mode_obs = max(m["obs"] for m in modes)
+        strong_modes = [m for m in modes if m["obs"] >= 0.20 * max_mode_obs]
+        if len(strong_modes) >= 3:
+            m_gaps = [
+                strong_modes[i + 1]["off"] - strong_modes[i]["off"]
+                for i in range(len(strong_modes) - 1)
+            ]
+            g_med = statistics.median(m_gaps)
+            g_mad = statistics.median(abs(g - g_med) for g in m_gaps)
+            spacing_regularity = 1.0 / (1.0 + g_mad / max(g_med, offset_cluster_gap_m))
+        elif len(strong_modes) == 2:
+            spacing_regularity = 1.0
+        else:
+            spacing_regularity = 0.2
+        spacing_factor = (0.3 + 0.7 * sep_ratio) * (0.4 + 0.6 * spacing_regularity)
+
+        quality_score = (
+            multiwall_support
+            * density_factor
+            * continuity_factor
+            * parallelism_factor
+            * spacing_factor
         )
         return {
             "angle_deg": angle_deg % 180.0,
             "wall_count": len(valid_clusters),
+            "distinct_mode_count": len(modes),
+            "strong_mode_count": len(strong_modes),
             "observation_count": total_obs,
             "total_wall_span_m": total_span,
+            "total_covered_span_m": total_covered_span,
             "angular_spread_deg": spread,
-            "score": (len(valid_clusters), total_obs, total_span, -spread),
+            "mean_obs_per_wall": mean_obs_per_wall,
+            "mean_continuity": mean_continuity,
+            "mean_line_rmse_m": mean_rmse,
+            "multiwall_support": multiwall_support,
+            "separation_ratio": sep_ratio,
+            "spacing_regularity": spacing_regularity,
+            "quality_score": quality_score,
+            "score": (round(quality_score, 6), total_obs, -spread),
         }
 
     # Coarse 1 deg scan over [0, 180)
@@ -385,6 +499,7 @@ def estimate_field_geometry(
         minimum_observations_per_wall=min_obs_wall,
         min_wall_span_m=min_wall_span_m,
         obs_points_map=obs_points_map,
+        max_unobserved_gap_m=max_unobserved_gap_m,
     )
     base_diagnostics["orientation_families"] = families
 
@@ -403,13 +518,15 @@ def estimate_field_geometry(
             }
         if len(families) >= 2:
             top, second = families[0], families[1]
-            if second["wall_count"] >= top["wall_count"] and second["observation_count"] >= 0.90 * top["observation_count"]:
+            if top["quality_score"] > 0.0 and second["quality_score"] >= 0.90 * top["quality_score"]:
                 return {
                     "status": "ABSTAINED_ORIENTATION_AMBIGUOUS",
                     "reason": (
                         f"Competing orientation families at {top['angle_deg']:.1f} deg "
-                        f"({top['observation_count']} obs) and {second['angle_deg']:.1f} deg "
-                        f"({second['observation_count']} obs) are within ambiguity margin."
+                        f"(quality={top['quality_score']:.1f}, {top['observation_count']} obs) and "
+                        f"{second['angle_deg']:.1f} deg "
+                        f"(quality={second['quality_score']:.1f}, {second['observation_count']} obs) "
+                        f"are within ambiguity margin."
                     ),
                     "diagnostics": base_diagnostics,
                     "parameters_by_status": base_params(),
