@@ -1,0 +1,559 @@
+/* Local-metric GeoZigZag Phase 2 field survey visualizer and parameter review UI (No GNSS). */
+(() => {
+  "use strict";
+
+  const $ = id => document.getElementById(id);
+
+  const state = {
+    runs: [],
+    currentRunId: null,
+    runData: null,
+    geometryModel: null,
+    config: null,
+    missionCandidate: null,
+    parametersByStatus: { detected: {}, inferred: {}, configured: {} },
+    observationPoints: [],
+    trajectoryPoints: [],
+    odometryComparison: null,
+    odomReconComparison: null,
+    availableAssets: {},
+    status: "IDLE",
+    reason: "",
+  };
+
+  function escapeHtml(text) {
+    return String(text)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function formatValue(val) {
+    if (val === null || val === undefined) return "null";
+    if (typeof val === "number") return Number.isInteger(val) ? String(val) : val.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+    if (Array.isArray(val)) return "[" + val.map(formatValue).join(", ") + "]";
+    if (typeof val === "object") return JSON.stringify(val);
+    return String(val);
+  }
+
+  function setStatus(statusText, detailText, tone = "idle") {
+    const box = $("surveyStatusCard");
+    if (!box) return;
+    box.className = `run-state ${tone}`;
+    box.innerHTML = `<div><strong>${escapeHtml(statusText)}</strong><span>${escapeHtml(detailText || "")}</span></div>`;
+  }
+
+  function collectBounds() {
+    const xs = [];
+    const ys = [];
+    const pushPt = p => {
+      if (Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])) {
+        xs.push(p[0]);
+        ys.push(p[1]);
+      }
+    };
+    state.observationPoints.forEach(pushPt);
+    state.trajectoryPoints.forEach(pushPt);
+    for (const wall of (state.geometryModel && state.geometryModel.walls) || []) {
+      (wall.endpoints_xy_odom_m || []).forEach(pushPt);
+    }
+    const mission = state.missionCandidate;
+    if (mission) {
+      (mission.polygon_xy_odom_m || []).forEach(pushPt);
+      (mission.working_polygon_xy_odom_m || []).forEach(pushPt);
+      (mission.row_paths_odom_m || []).forEach(r => r.forEach(pushPt));
+      for (const wp of mission.waypoints || []) pushPt([wp.x_m, wp.y_m]);
+    }
+    if (!xs.length) return { minX: -2, maxX: 8, minY: -3, maxY: 3 };
+    let minX = Math.min(...xs);
+    let maxX = Math.max(...xs);
+    let minY = Math.min(...ys);
+    let maxY = Math.max(...ys);
+    const spanX = Math.max(1.0, maxX - minX);
+    const spanY = Math.max(1.0, maxY - minY);
+    const padX = Math.max(0.5, spanX * 0.14);
+    const padY = Math.max(0.5, spanY * 0.14);
+    return {
+      minX: minX - padX,
+      maxX: maxX + padX,
+      minY: minY - padY,
+      maxY: maxY + padY,
+    };
+  }
+
+  function niceStep(rangeMeters) {
+    const raw = rangeMeters / 5;
+    const pow = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-4))));
+    const norm = raw / pow;
+    if (norm < 1.5) return 1 * pow;
+    if (norm < 3.5) return 2 * pow;
+    if (norm < 7.5) return 5 * pow;
+    return 10 * pow;
+  }
+
+  function renderSvgCanvas() {
+    const svg = $("metricSvg");
+    if (!svg) return;
+    const W = 800;
+    const H = 520;
+    const pad = 42;
+    const bounds = collectBounds();
+    const dx = Math.max(0.5, bounds.maxX - bounds.minX);
+    const dy = Math.max(0.5, bounds.maxY - bounds.minY);
+    const scale = Math.min((W - 2 * pad) / dx, (H - 2 * pad) / dy);
+    const cx = (bounds.minX + bounds.maxX) / 2;
+    const cy = (bounds.minY + bounds.maxY) / 2;
+    const sx = x => W / 2 + (x - cx) * scale;
+    const sy = y => H / 2 - (y - cy) * scale;
+
+    const parts = [];
+    parts.push(`<rect x="0" y="0" width="${W}" height="${H}" fill="#fbfdfc" />`);
+
+    // Metric grid
+    const step = niceStep(Math.max(dx, dy));
+    const gx0 = Math.floor(bounds.minX / step) * step;
+    const gx1 = Math.ceil(bounds.maxX / step) * step;
+    const gy0 = Math.floor(bounds.minY / step) * step;
+    const gy1 = Math.ceil(bounds.maxY / step) * step;
+    for (let x = gx0; x <= gx1 + 1e-9; x += step) {
+      const px = sx(x).toFixed(1);
+      parts.push(`<line x1="${px}" y1="${pad}" x2="${px}" y2="${H - pad}" stroke="#e3ece8" stroke-width="1" />`);
+      parts.push(`<text x="${px}" y="${H - pad + 14}" font-size="10" fill="#64748b" text-anchor="middle">${x.toFixed(1)}</text>`);
+    }
+    for (let y = gy0; y <= gy1 + 1e-9; y += step) {
+      const py = sy(y).toFixed(1);
+      parts.push(`<line x1="${pad}" y1="${py}" x2="${W - pad}" y2="${py}" stroke="#e3ece8" stroke-width="1" />`);
+      parts.push(`<text x="${pad - 6}" y="${Number(py) + 3}" font-size="10" fill="#64748b" text-anchor="end">${y.toFixed(1)}</text>`);
+    }
+    // Odom axes
+    const ox = sx(0);
+    const oy = sy(0);
+    if (ox >= pad && ox <= W - pad && oy >= pad && oy <= H - pad) {
+      parts.push(`<line x1="${ox - 10}" y1="${oy}" x2="${ox + 18}" y2="${oy}" stroke="#475569" stroke-width="1.5" />`);
+      parts.push(`<line x1="${ox}" y1="${oy + 10}" x2="${ox}" y2="${oy - 18}" stroke="#475569" stroke-width="1.5" />`);
+      parts.push(`<text x="${ox + 20}" y="${oy + 3}" font-size="10" font-weight="700" fill="#334155">odom origin</text>`);
+    }
+
+    // Observation points
+    if (state.observationPoints.length) {
+      const dots = state.observationPoints
+        .map(p => `<circle cx="${sx(p[0]).toFixed(1)}" cy="${sy(p[1]).toFixed(1)}" r="1.7" fill="#10b981" fill-opacity="0.35" />`)
+        .join("");
+      parts.push(`<g data-layer="observations">${dots}</g>`);
+    }
+
+    // Trajectory
+    if (state.trajectoryPoints.length >= 2) {
+      const ptsAttr = state.trajectoryPoints.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+      parts.push(`<polyline fill="none" stroke="#334155" stroke-width="1.8" stroke-opacity="0.85" points="${ptsAttr}" />`);
+    }
+
+    const mission = state.missionCandidate;
+    if (mission) {
+      if ((mission.polygon_xy_odom_m || []).length >= 3) {
+        const pPts = mission.polygon_xy_odom_m.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+        parts.push(`<polygon points="${pPts}" fill="#e8f3ed" fill-opacity="0.25" stroke="#64748b" stroke-width="1.4" stroke-dasharray="6,4" />`);
+      }
+      if ((mission.working_polygon_xy_odom_m || []).length >= 3) {
+        const wPts = mission.working_polygon_xy_odom_m.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+        parts.push(`<polygon points="${wPts}" fill="none" stroke="#94a3b8" stroke-width="1.1" stroke-dasharray="3,3" />`);
+      }
+      for (const path of mission.row_paths_odom_m || []) {
+        if (path.length >= 2) {
+          const rPts = path.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+          parts.push(`<polyline fill="none" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="8,4,2,4" points="${rPts}" />`);
+        }
+      }
+    }
+
+    // Reconstructed crop walls
+    for (const wall of (state.geometryModel && state.geometryModel.walls) || []) {
+      const ends = wall.endpoints_xy_odom_m || [];
+      if (ends.length !== 2) continue;
+      const [p0, p1] = ends;
+      const statuses = wall.endpoint_status || ["inferred", "inferred"];
+      const uncs = wall.endpoint_uncertainty_1sigma_m || [null, null];
+      const allObs = statuses[0] === "observed" && statuses[1] === "observed";
+      const x0 = sx(p0[0]), y0 = sy(p0[1]), x1 = sx(p1[0]), y1 = sy(p1[1]);
+      parts.push(
+        `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" ` +
+        `stroke="#b91c1c" stroke-width="3" ${allObs ? "" : 'stroke-dasharray="7,4"'} />`
+      );
+      [
+        [x0, y0, statuses[0], uncs[0]],
+        [x1, y1, statuses[1], uncs[1]],
+      ].forEach(([ex, ey, st, sigma]) => {
+        if (st === "observed") {
+          parts.push(`<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="4.5" fill="#b91c1c" stroke="#fff" stroke-width="1.2"><title>Observed end (1σ=${sigma !== null && sigma !== undefined ? sigma : "?"}m)</title></circle>`);
+        } else {
+          const r = 4.5;
+          parts.push(
+            `<polygon points="${ex.toFixed(1)},${(ey - r).toFixed(1)} ${(ex + r).toFixed(1)},${ey.toFixed(1)} ` +
+            `${ex.toFixed(1)},${(ey + r).toFixed(1)} ${(ex - r).toFixed(1)},${ey.toFixed(1)}" fill="#fff" stroke="#b91c1c" stroke-width="1.8"><title>Inferred end</title></polygon>`
+          );
+        }
+      });
+      const mx = (x0 + x1) / 2;
+      const my = (y0 + y1) / 2;
+      parts.push(
+        `<text x="${mx.toFixed(1)}" y="${(my - 6).toFixed(1)}" font-size="11" font-weight="700" fill="#7f1d1d" text-anchor="middle">` +
+        `W${wall.wall_index} (${Number(wall.offset_m).toFixed(2)}m)</text>`
+      );
+    }
+
+    // Mission waypoints
+    if (mission && (mission.waypoints || []).length >= 2) {
+      const wps = mission.waypoints;
+      const mPts = wps.map(wp => `${sx(wp.x_m).toFixed(1)},${sy(wp.y_m).toFixed(1)}`).join(" ");
+      parts.push(`<polyline fill="none" stroke="#15803d" stroke-width="2.6" points="${mPts}" />`);
+      for (const wp of wps) {
+        parts.push(`<circle cx="${sx(wp.x_m).toFixed(1)}" cy="${sy(wp.y_m).toFixed(1)}" r="${wp.action === "rotate" ? 3.5 : 2.3}" fill="${wp.action === "rotate" ? "#d97706" : "#15803d"}" />`);
+      }
+      parts.push(`<circle cx="${sx(wps[0].x_m).toFixed(1)}" cy="${sy(wps[0].y_m).toFixed(1)}" r="6" fill="#22c55e" stroke="#052e16" stroke-width="1.8" />`);
+    }
+
+    if (!state.geometryModel && !state.observationPoints.length && !state.trajectoryPoints.length) {
+      parts.push(
+        `<text x="${W / 2}" y="${H / 2}" font-size="14" font-weight="600" fill="#64748b" text-anchor="middle">` +
+        `Select a Phase 2 run or load field_geometry.json to inspect local-metric geometry</text>`
+      );
+    }
+
+    svg.innerHTML = parts.join("");
+    const scaleBar = $("metricScaleLabel");
+    if (scaleBar) {
+      const frame = (state.geometryModel && state.geometryModel.coordinate_frame) || "odom";
+      scaleBar.textContent = `Grid step: ${step.toFixed(step < 1 ? 2 : 1)} m (${frame})`;
+    }
+  }
+
+  function renderMetricsAndStatus() {
+    const geom = state.geometryModel;
+    const mission = state.missionCandidate;
+    if ($("surveyStatWalls")) $("surveyStatWalls").textContent = geom ? String(geom.wall_count) : "0";
+    if ($("surveyStatLanes")) $("surveyStatLanes").textContent = geom ? String(geom.lane_count) : "0";
+    if ($("surveyStatWaypoints")) $("surveyStatWaypoints").textContent = mission ? String(mission.waypoint_count) : "0";
+    if ($("surveyStatLength")) {
+      $("surveyStatLength").textContent = mission ? `${Number(mission.route_length_m).toFixed(2)} m` : "—";
+    }
+    if ($("surveyStatClearance")) {
+      $("surveyStatClearance").textContent =
+        mission && mission.minimum_wall_clearance_m !== null && mission.minimum_wall_clearance_m !== undefined
+          ? `${Number(mission.minimum_wall_clearance_m).toFixed(3)} m`
+          : "—";
+    }
+
+    if (state.status === "PLANNED" || state.status === "PLAN_READY_EXECUTION_DISABLED") {
+      setStatus("Mission ready (planning only)", "No GNSS · execution_authorized=false", "ok");
+    } else if (String(state.status).startsWith("ABSTAINED_")) {
+      setStatus(state.status, state.reason || "Planner abstained cleanly.", "warn");
+    } else if (state.status === "IDLE") {
+      setStatus("No survey loaded", "Choose a Phase 2 run or load field_geometry.json.", "idle");
+    } else {
+      setStatus(state.status, state.reason || "", "warn");
+    }
+
+    const dl = $("surveyDownloadMission");
+    if (dl) {
+      if (mission) {
+        const blob = new Blob([JSON.stringify(mission, null, 2) + "\n"], { type: "application/json" });
+        if (dl.dataset.blobUrl) URL.revokeObjectURL(dl.dataset.blobUrl);
+        const url = URL.createObjectURL(blob);
+        dl.dataset.blobUrl = url;
+        dl.href = url;
+        dl.download = `geozigzag_local_mission_${state.currentRunId || "custom"}.json`;
+        dl.setAttribute("aria-disabled", "false");
+        dl.removeAttribute("tabindex");
+      } else {
+        dl.removeAttribute("href");
+        dl.setAttribute("aria-disabled", "true");
+        dl.setAttribute("tabindex", "-1");
+      }
+    }
+  }
+
+  function renderProvenanceSection() {
+    const container = $("surveyParamsList");
+    if (!container) return;
+    const byStatus = state.parametersByStatus || {};
+    const groups = [
+      ["detected", "Detected (from RGB-D + TF)", "badge-detected"],
+      ["inferred", "Inferred (navigation model)", "badge-inferred"],
+      ["configured", "Configured / Overrides", "badge-configured"],
+    ];
+    const html = [];
+    for (const [key, title, badgeCls] of groups) {
+      const entries = Object.entries(byStatus[key] || {});
+      html.push(`<div class="survey-param-group"><h3>${escapeHtml(title)}</h3>`);
+      if (!entries.length) {
+        html.push(`<p class="compact-note">None.</p>`);
+      } else {
+        html.push(`<ul class="param-items">`);
+        for (const [name, entry] of entries) {
+          const val = formatValue(entry.value);
+          const unc = entry.uncertainty !== undefined && entry.uncertainty !== null ? ` ± ${formatValue(entry.uncertainty)}` : "";
+          const orig = entry.original_detected_value !== undefined
+            ? ` (was detected: ${formatValue(entry.original_detected_value)})`
+            : entry.original_configured_value !== undefined
+              ? ` (was: ${formatValue(entry.original_configured_value)})`
+              : "";
+          html.push(
+            `<li class="param-row"><div class="param-head"><strong>${escapeHtml(name)}</strong>` +
+            `<span class="status-badge ${badgeCls}">${escapeHtml(entry.status || key)}</span></div>` +
+            `<div class="param-val"><code>${escapeHtml(val + unc)}</code>${escapeHtml(orig)}</div>` +
+            `<div class="param-src">${escapeHtml(entry.source || "")}</div></li>`
+          );
+        }
+        html.push(`</ul>`);
+      }
+      html.push(`</div>`);
+    }
+    container.innerHTML = html.join("");
+  }
+
+  function renderOdometryAndAssets() {
+    const odomBox = $("surveyOdomSummary");
+    if (odomBox) {
+      const reconSources = (state.odomReconComparison && state.odomReconComparison.sources) || {};
+      const streamEntries = (state.odometryComparison && state.odometryComparison.streams) || {};
+      const keys = ["primary_odom", "wheel_odom", "zed_odom"];
+      const rows = keys
+        .map(k => {
+          const s = streamEntries[k] || {};
+          const r = reconSources[k] || {};
+          if (!s.available && !r.available) return "";
+          const len = s.relative_summary && s.relative_summary.path_length_m !== undefined ? `${Number(s.relative_summary.path_length_m).toFixed(3)} m` : "—";
+          const ori = r.row_direction_deg !== undefined ? `${Number(r.row_direction_deg).toFixed(1)}°` : (r.geometry_status || "—");
+          const sp = r.row_spacing_m !== undefined ? `${Number(r.row_spacing_m).toFixed(3)} m` : "—";
+          const obsN = s.count !== undefined ? s.count : (r.observations !== undefined ? r.observations : 0);
+          return `<tr><td>${escapeHtml(k)}</td><td>${obsN}</td><td>${len}</td><td>${escapeHtml(ori)}</td><td>${escapeHtml(sp)}</td></tr>`;
+        })
+        .filter(Boolean);
+      odomBox.innerHTML = rows.length
+        ? `<table class="odom-table"><thead><tr><th>Source</th><th>N</th><th>Path</th><th>Dir</th><th>Space</th></tr></thead><tbody>${rows.join("")}</tbody></table>`
+        : `<p class="compact-note">No 3-odometry comparison loaded for this run.</p>`;
+    }
+
+    const assetBox = $("surveyAssets");
+    if (assetBox) {
+      const labels = [
+        ["topdown_png", "Top-down PNG"],
+        ["odometry_png", "Odometry PNG"],
+        ["sample_rgbd_png", "RGB-D masks PNG"],
+        ["report_md", "Markdown report"],
+      ];
+      const links = labels
+        .filter(([k]) => state.availableAssets[k])
+        .map(([k, lbl]) => `<a class="download" href="${escapeHtml(state.availableAssets[k])}" target="_blank" rel="noopener noreferrer">${escapeHtml(lbl)}</a>`);
+      assetBox.innerHTML = links.length ? links.join("") : `<span class="compact-note">No PNG/Markdown run assets available.</span>`;
+    }
+  }
+
+  function populateOverrideInputs() {
+    const geom = state.geometryModel || {};
+    const cfg = state.config || {};
+    const plannerCfg = cfg.planner || {};
+    const byStatus = state.parametersByStatus || {};
+    const getCfg = (name, fallback) => {
+      if (byStatus.configured && byStatus.configured[name] && byStatus.configured[name].value !== undefined) return byStatus.configured[name].value;
+      if (byStatus.detected && byStatus.detected[name] && byStatus.detected[name].value !== undefined) return byStatus.detected[name].value;
+      if (plannerCfg[name] !== undefined) return plannerCfg[name];
+      return fallback;
+    };
+
+    if ($("surveyDirInput")) $("surveyDirInput").value = geom.row_direction_deg !== undefined ? Number(geom.row_direction_deg).toFixed(2) : "";
+    if ($("surveySpacingInput")) $("surveySpacingInput").value = geom.row_spacing_m !== undefined ? Number(geom.row_spacing_m).toFixed(3) : "";
+    if ($("surveyClearanceInput")) $("surveyClearanceInput").value = String(getCfg("clearance_m", 0.3));
+    if ($("surveyHeadlandInput")) $("surveyHeadlandInput").value = String(getCfg("headland_m", 0.5));
+    if ($("surveyStepInput")) $("surveyStepInput").value = String(getCfg("point_spacing_m", 0.5));
+    if ($("surveyRobotKind")) $("surveyRobotKind").value = String(getCfg("robot_kind", "differential"));
+    if ($("surveyStartCorner")) $("surveyStartCorner").value = String(getCfg("start_corner", "se"));
+  }
+
+  function renderAll() {
+    renderSvgCanvas();
+    renderMetricsAndStatus();
+    renderProvenanceSection();
+    renderOdometryAndAssets();
+  }
+
+  async function loadRunsList(autoSelectFirst = false) {
+    try {
+      const resp = await fetch("/api/phase2/runs", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      state.runs = data.runs || [];
+      const select = $("surveyRunSelect");
+      if (!select) return;
+      select.innerHTML = "";
+      if (!state.runs.length) {
+        select.innerHTML = `<option value="">No Phase 2 runs discovered</option>`;
+        renderAll();
+        return;
+      }
+      for (const r of state.runs) {
+        const opt = document.createElement("option");
+        opt.value = r.run_id;
+        opt.textContent = `${r.run_id} [${r.status || "?"}]`;
+        select.appendChild(opt);
+      }
+      if (autoSelectFirst && !state.currentRunId) {
+        await loadRunById(state.runs[0].run_id);
+      }
+    } catch (err) {
+      setStatus("Run list unavailable", String(err.message || err), "warn");
+    }
+  }
+
+  async function loadRunById(runId) {
+    if (!runId) return;
+    try {
+      const resp = await fetch(`/api/phase2/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      state.currentRunId = runId;
+      state.runData = data;
+      state.geometryModel = data.geometry_model || null;
+      state.config = data.configuration || {};
+      state.missionCandidate = data.mission_candidate || null;
+      state.parametersByStatus = data.parameters_by_status || { detected: {}, inferred: {}, configured: {} };
+      state.observationPoints = data.observation_points_xy || [];
+      state.trajectoryPoints = data.trajectory_xy || [];
+      state.odometryComparison = data.odometry_comparison || null;
+      state.odomReconComparison = data.odom_reconstruction_comparison || null;
+      state.availableAssets = data.available_assets || {};
+      const manifestStatus = (data.manifest && data.manifest.status) || "LOADED";
+      state.status = data.mission_candidate ? "PLANNED" : manifestStatus;
+      state.reason = (data.abstention_report && data.abstention_report.reason) || "";
+      if ($("surveyRunSelect")) $("surveyRunSelect").value = runId;
+      populateOverrideInputs();
+      renderAll();
+    } catch (err) {
+      setStatus("Failed to load run", String(err.message || err), "err");
+    }
+  }
+
+  function gatherOverrides() {
+    const geom = state.geometryModel || {};
+    const overrides = {};
+    const numVal = id => {
+      const el = $(id);
+      const raw = el && el.value ? el.value.trim() : "";
+      if (!raw) return null;
+      const v = Number(raw);
+      return Number.isFinite(v) ? v : null;
+    };
+    const dir = numVal("surveyDirInput");
+    if (dir !== null && (geom.row_direction_deg === undefined || Math.abs(dir - Number(geom.row_direction_deg)) > 1e-6)) {
+      overrides.row_direction_deg = dir;
+    }
+    const spacing = numVal("surveySpacingInput");
+    if (spacing !== null && (geom.row_spacing_m === undefined || Math.abs(spacing - Number(geom.row_spacing_m)) > 1e-6)) {
+      overrides.row_spacing_m = spacing;
+    }
+    for (const [id, key] of [
+      ["surveyClearanceInput", "clearance_m"],
+      ["surveyHeadlandInput", "headland_m"],
+      ["surveyStepInput", "point_spacing_m"],
+    ]) {
+      const val = numVal(id);
+      if (val !== null) overrides[key] = val;
+    }
+    if ($("surveyRobotKind") && $("surveyRobotKind").value) overrides.robot_kind = $("surveyRobotKind").value;
+    if ($("surveyStartCorner") && $("surveyStartCorner").value) overrides.start_corner = $("surveyStartCorner").value;
+    return overrides;
+  }
+
+  async function replanSurvey() {
+    if (!state.geometryModel) {
+      setStatus("No geometry model", "Load a reconstructed field_geometry.json or Phase 2 run first.", "warn");
+      return;
+    }
+    setStatus("Planning local-metric mission…", "No GNSS · validating crop-wall clearances", "busy");
+    try {
+      const payload = {
+        geometry_model: state.geometryModel,
+        config: state.config || {},
+        overrides: gatherOverrides(),
+      };
+      const resp = await fetch("/api/phase2/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      state.status = data.status;
+      state.reason = data.reason || "";
+      state.missionCandidate = data.mission_candidate || null;
+      if (data.geometry_model) state.geometryModel = data.geometry_model;
+      state.parametersByStatus = data.parameters_by_status || state.parametersByStatus;
+      renderAll();
+    } catch (err) {
+      setStatus("Re-plan failed", String(err.message || err), "err");
+    }
+  }
+
+  function loadJsonFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || ""));
+        const geom = parsed.geometry_model || (parsed.walls ? parsed : null);
+        if (!geom || !Array.isArray(geom.walls)) {
+          throw new Error("JSON does not contain reconstructed walls.");
+        }
+        state.currentRunId = null;
+        state.geometryModel = geom;
+        state.config = parsed.configuration || parsed.config || state.config || {};
+        state.missionCandidate = parsed.mission_candidate || null;
+        state.parametersByStatus = parsed.parameters_by_status || geom.parameters_by_status || { detected: {}, inferred: {}, configured: {} };
+        state.observationPoints = parsed.observation_points_xy || [];
+        state.trajectoryPoints = parsed.trajectory_xy || [];
+        state.odometryComparison = parsed.odometry_comparison || null;
+        state.odomReconComparison = parsed.odom_reconstruction_comparison || null;
+        state.availableAssets = {};
+        state.status = state.missionCandidate ? "PLANNED" : (parsed.status || geom.status || "GEOMETRY_READY");
+        state.reason = parsed.reason || "";
+        populateOverrideInputs();
+        renderAll();
+      } catch (err) {
+        setStatus("Invalid JSON file", String(err.message || err), "err");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function bindSurveyEvents() {
+    if ($("surveyRefreshBtn")) $("surveyRefreshBtn").addEventListener("click", () => loadRunsList(false));
+    if ($("surveyRunSelect")) $("surveyRunSelect").addEventListener("change", event => loadRunById(event.target.value));
+    if ($("surveyReplanBtn")) $("surveyReplanBtn").addEventListener("click", replanSurvey);
+    if ($("surveyResetOverridesBtn")) $("surveyResetOverridesBtn").addEventListener("click", () => {
+      populateOverrideInputs();
+      replanSurvey();
+    });
+    if ($("surveyFileInput")) $("surveyFileInput").addEventListener("change", event => {
+      const f = event.target.files && event.target.files[0];
+      loadJsonFile(f);
+    });
+  }
+
+  window.GeoZigZagSurvey = {
+    onActivate() {
+      if (!state.runs.length) loadRunsList(true);
+      else renderAll();
+    },
+    renderAll,
+    loadRunsList,
+    loadRunById,
+    replanSurvey,
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindSurveyEvents);
+  } else {
+    bindSurveyEvents();
+  }
+})();

@@ -66,7 +66,14 @@ h1 { margin: 0; font-size: 1.35rem; line-height: 1.2; font-weight: 750; }
 }
 
 .scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px 20px; }
-#coveragePanel, #missionPanel { min-height: 0; display: grid; gap: 12px; }
+.studio-header .tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.studio-header .tabs .tab {
+  font-size: clamp(0.72rem, 2.2vw, 0.86rem);
+  padding: 4px 6px;
+}
+#coveragePanel, #missionPanel, #surveyPanel { min-height: 0; display: grid; gap: 12px; }
 .panel-section { border: 1px solid var(--line); border-radius: var(--radius); background: #fff; padding: 0; overflow: clip; }
 .panel-section > summary,
 .advanced-panel > summary,
@@ -410,6 +417,102 @@ button.primary.busy::before { content: ""; width: 14px; height: 14px; border-rad
 .swatch.poly { background: #f2c94c; }
 
 .swatch.headland { background: #d97706; }
+
+/* Phase 2 Local-Metric Field Survey Mode (No GNSS) */
+.metric-workspace {
+  position: relative;
+  grid-row: 1 / -1;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 12px;
+  min-width: 0;
+  min-height: 0;
+  background: var(--panel);
+}
+.metric-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.metric-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #075985;
+  font-size: .74rem;
+  font-weight: 700;
+}
+.metric-scale { font-size: .76rem; color: var(--muted); font-weight: 600; }
+.metric-svg-wrap {
+  min-width: 0;
+  min-height: 240px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fbfdfc;
+  overflow: hidden;
+  display: grid;
+}
+.metric-svg { width: 100%; height: 100%; display: block; }
+.metric-stats-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.metric-legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: .74rem;
+}
+.metric-leg-dot {
+  display: inline-block;
+  width: 12px;
+  height: 4px;
+  border-radius: 2px;
+  vertical-align: middle;
+  margin-right: 4px;
+}
+.survey-param-group h3 { margin: 8px 0 4px; font-size: .78rem; color: var(--muted); }
+.param-items { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.param-row {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--soft);
+  font-size: .76rem;
+}
+.param-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.param-val { margin-top: 2px; word-break: break-word; }
+.param-src { margin-top: 2px; color: var(--muted); font-size: .70rem; }
+.status-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: .68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.badge-detected { background: #dcfce7; color: #166534; }
+.badge-inferred { background: #fef3c7; color: #92400e; }
+.badge-configured { background: #dbeafe; color: #1e40af; }
+.odom-table { width: 100%; border-collapse: collapse; font-size: .73rem; }
+.odom-table th, .odom-table td { border-bottom: 1px solid var(--line); padding: 4px 3px; text-align: left; }
+@media (max-width: 840px) {
+  .metric-stats-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 
 @container (max-width: 760px) {
   .routing-panel .grid2 { grid-template-columns: minmax(0, 1fr); }

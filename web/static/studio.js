@@ -2859,8 +2859,20 @@ function setMode(mode) {
   markRoutePending("Planning mode selected.");
   setPressed("coverageTab", mode === "coverage");
   setPressed("missionTab", mode === "mission");
+  if ($("surveyTab")) setPressed("surveyTab", mode === "survey");
   $("coveragePanel").classList.toggle("hidden", mode !== "coverage");
   $("missionPanel").classList.toggle("hidden", mode !== "mission");
+  if ($("surveyPanel")) $("surveyPanel").classList.toggle("hidden", mode !== "survey");
+  if ($("mapWorkspace")) $("mapWorkspace").classList.toggle("hidden", mode === "survey");
+  if ($("mapControlRail")) $("mapControlRail").classList.toggle("hidden", mode === "survey");
+  if ($("metricWorkspace")) $("metricWorkspace").classList.toggle("hidden", mode !== "survey");
+  if (mode === "survey") {
+    map.off("click", onPolyClick);
+    map.off("dblclick", onPolyDblClick);
+    if (window.GeoZigZagSurvey && window.GeoZigZagSurvey.onActivate) window.GeoZigZagSurvey.onActivate();
+    return;
+  }
+  window.setTimeout(() => map.invalidateSize({animate: false}), 20);
   updateVisibleMissionSettings();
   resultLayer.clearLayers();
   missionLayer.clearLayers();
@@ -3074,6 +3086,7 @@ function updateSpacingLabels() {
 function bindEvents() {
   $("coverageTab").addEventListener("click", () => setMode("coverage"));
   $("missionTab").addEventListener("click", () => setMode("mission"));
+  if ($("surveyTab")) $("surveyTab").addEventListener("click", () => setMode("survey"));
   $("gpsViewBtn").addEventListener("click", () => setBaseView("gps"));
   $("mapViewBtn").addEventListener("click", () => setBaseView("map"));
   $("generateBtn").addEventListener("click", () => generate());
@@ -3255,6 +3268,8 @@ function init() {
   if (params.get("mode") === "coverage") {
     setMode("coverage");
     if (fieldMode === "rect") startRectDraw();
+  } else if (params.get("mode") === "survey") {
+    setMode("survey");
   } else setMode("mission");
   if (params.get("generate") === "1") {
     window.setTimeout(() => generate(), 350);
