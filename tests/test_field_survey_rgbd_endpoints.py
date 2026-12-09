@@ -1,6 +1,9 @@
 """Regression tests for RGB-D terminal sampling and evidence construction."""
 
+import json
 import unittest
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -224,6 +227,27 @@ class ClassifyWallTerminalTests(unittest.TestCase):
         self.assertIs(result["evidence"].inside_is_target, False)
         self.assertIsNone(result["evidence"].outside_is_target)
         self.assertFalse(is_physical_endpoint(result["evidence"]))
+
+    def test_partial_authoritative_transition_is_not_physical(self):
+        invalid = SimpleNamespace(
+            endpoint_class=ENDPOINT_CLASS_PHYSICAL_ENDPOINT,
+            status="observed",
+            mask_source="authoritative",
+            inside_is_target=True,
+            outside_is_target=None,
+        )
+
+        self.assertFalse(is_physical_endpoint(invalid))
+        self.assertEqual(physical_candidates_from_evidence((invalid,)), ())
+
+    def test_nonfinite_outside_depth_is_normalized_before_evidence_serialization(self):
+        sampler = _sampler(ORANGE, GREY, 3.0, float("nan"), True, False)
+
+        result = self._classify(sampler)
+
+        self.assertIsNone(result["classification"]["boundary_pair"]["outside_depth_m"])
+        self.assertIsNotNone(result["evidence"])
+        json.dumps(asdict(result["evidence"]), allow_nan=False)
 
     def test_authoritative_mask_decision_is_used_verbatim(self):
         # The sampler says the outside pixel is still target colour even though

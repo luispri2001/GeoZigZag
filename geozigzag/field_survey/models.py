@@ -45,6 +45,10 @@ def _freeze_boundary_value(value):
 class InsufficientObservationsError(ValueError):
     """Raised when observations cannot support the requested field estimate."""
 
+    def __init__(self, message, *, model_selection_candidates=()):
+        super().__init__(message)
+        self.model_selection_candidates = tuple(model_selection_candidates)
+
 
 def _finite_tuple(values, length: int, label: str) -> tuple[float, ...]:
     if not isinstance(values, (tuple, list)) or len(values) != length:
@@ -150,6 +154,28 @@ class EndpointEvidence:
             raise ValueError("Endpoint evidence must identify local_start or local_end.")
         if not isinstance(self.boundary_pair, dict):
             raise ValueError("Endpoint evidence boundary pair must be a mapping.")
+        if self.mask_source not in {None, "authoritative", "rgb_approximation"}:
+            raise ValueError("Endpoint evidence mask source is unsupported.")
+        for label, decision in (
+            ("inside", self.inside_is_target),
+            ("outside", self.outside_is_target),
+        ):
+            if decision is not None and type(decision) is not bool:
+                raise ValueError(f"Endpoint {label} mask decision must be bool or None.")
+        if self.mask_source is None and (
+            self.inside_is_target is not None or self.outside_is_target is not None
+        ):
+            raise ValueError("Endpoint mask decisions need an explicit source.")
+        if self.mask_source == "authoritative" and (
+            self.inside_is_target is None and self.outside_is_target is None
+        ):
+            raise ValueError("Authoritative endpoint mask evidence needs at least one decision.")
+        if self.endpoint_class == "physical_endpoint" and self.mask_source is not None and (
+            self.inside_is_target is not True or self.outside_is_target is not False
+        ):
+            raise ValueError(
+                "Physical endpoint evidence requires a complete target-mask transition."
+            )
         if self.endpoint_class == "physical_endpoint":
             boundary = self.boundary_pair
             inside_uv = boundary.get("inside_pixel_uv")
@@ -259,19 +285,6 @@ class EndpointEvidence:
             )
         object.__setattr__(self, "uncertainty_1sigma_m", float(self.uncertainty_1sigma_m))
         object.__setattr__(self, "depth_m", float(self.depth_m))
-        if self.mask_source is not None:
-            if self.mask_source not in {"rgb_approximation", "authoritative"}:
-                raise ValueError(
-                    "Endpoint mask source must be 'rgb_approximation', 'authoritative' or None."
-                )
-        for label, decision in (
-            ("inside", self.inside_is_target),
-            ("outside", self.outside_is_target),
-        ):
-            if decision is not None and not isinstance(decision, bool):
-                raise ValueError(
-                    f"Endpoint {label} mask decision must be a bool or None."
-                )
         object.__setattr__(
             self, "image_border_clearance_px", int(self.image_border_clearance_px)
         )
@@ -389,12 +402,15 @@ class SurveyDataset:
 class EstimatorConfig:
     """Noise and minimum-coverage limits for the straight-row estimator."""
 
-    expected_wall_count: int = 3
+    # Kept for source compatibility with older callers. Model selection is
+    # evidence-driven and deliberately does not use this legacy hint.
+    expected_wall_count: int | None = None
     min_inlier_points: int = 5
     min_segment_span_m: float = 0.25
     point_inlier_threshold_m: float = 0.08
     min_inlier_ratio: float = 0.55
     orientation_tolerance_deg: float = 10.0
+    max_model_orientation_spread_deg: float = 2.0
     max_orientation_weight_m: float = 1.0
     endpoint_candidate_tolerance_m: float = 0.15
     endpoint_support_consistency_tolerance_m: float = 0.1
@@ -402,24 +418,34 @@ class EstimatorConfig:
     min_common_span_m: float = 2.0
     max_unobserved_gap_m: float = 0.75
     equal_spacing_tolerance_m: float = 0.2
+    model_ambiguity_relative_tolerance: float = 0.05
+    partial_mode_min_observations: int = 2
+    partial_mode_min_extent_ratio: float = 0.5
 
     def __post_init__(self) -> None:
-        if (
+        if self.expected_wall_count is not None and (
             isinstance(self.expected_wall_count, bool)
             or not isinstance(self.expected_wall_count, int)
             or self.expected_wall_count < 2
         ):
-            raise ValueError("Expected wall count must be an integer of at least two.")
+            raise ValueError("Legacy expected wall count must be an integer of at least two.")
         if (
             isinstance(self.min_inlier_points, bool)
             or not isinstance(self.min_inlier_points, int)
             or self.min_inlier_points < 2
         ):
             raise ValueError("Minimum inlier point count must be an integer of at least two.")
+        if (
+            isinstance(self.partial_mode_min_observations, bool)
+            or not isinstance(self.partial_mode_min_observations, int)
+            or self.partial_mode_min_observations < 2
+        ):
+            raise ValueError("Partial mode observation minimum must be an integer of at least two.")
         for name in (
             "min_segment_span_m",
             "point_inlier_threshold_m",
             "orientation_tolerance_deg",
+            "max_model_orientation_spread_deg",
             "max_orientation_weight_m",
             "endpoint_candidate_tolerance_m",
             "endpoint_support_consistency_tolerance_m",
@@ -438,8 +464,24 @@ class EstimatorConfig:
                 raise ValueError(f"{name} must be finite and positive.")
         if not 0.0 < self.min_inlier_ratio <= 1.0:
             raise ValueError("Minimum inlier ratio must be in (0, 1].")
+        if (
+            isinstance(self.model_ambiguity_relative_tolerance, bool)
+            or not isinstance(self.model_ambiguity_relative_tolerance, (int, float))
+            or not math.isfinite(self.model_ambiguity_relative_tolerance)
+            or not 0.0 < self.model_ambiguity_relative_tolerance < 1.0
+        ):
+            raise ValueError("Model ambiguity tolerance must be finite and in (0, 1).")
+        if (
+            isinstance(self.partial_mode_min_extent_ratio, bool)
+            or not isinstance(self.partial_mode_min_extent_ratio, (int, float))
+            or not math.isfinite(self.partial_mode_min_extent_ratio)
+            or not 0.0 < self.partial_mode_min_extent_ratio < 1.0
+        ):
+            raise ValueError("Partial mode extent ratio must be finite and in (0, 1).")
         if self.orientation_tolerance_deg >= 45.0:
             raise ValueError("Orientation tolerance must be less than 45 degrees.")
+        if self.max_model_orientation_spread_deg >= 45.0:
+            raise ValueError("Model orientation spread limit must be less than 45 degrees.")
 
 
 @dataclass(frozen=True)
@@ -533,3 +575,4 @@ class FieldEstimate:
     overlap_fraction: float
     confidence: float
     confidence_method: str = "heuristic"
+    model_selection_candidates: tuple[dict, ...] = ()

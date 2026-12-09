@@ -231,7 +231,7 @@ class FieldEstimationTests(unittest.TestCase):
         self.assertAlmostEqual(estimate.common_longitudinal_extent_m[0], -5.0, delta=0.15)
         self.assertAlmostEqual(estimate.common_longitudinal_extent_m[1], 5.0, delta=0.15)
 
-    def test_missing_wall_and_insufficient_common_extent_are_reported(self):
+    def test_missing_wall_is_inferred_and_insufficient_common_extent_is_reported(self):
         case = make_parallel_wall_case(seed=31)
         missing_wall = SurveyDataset(
             origin_wgs84=case.dataset.origin_wgs84,
@@ -242,8 +242,9 @@ class FieldEstimationTests(unittest.TestCase):
             ),
             robot_poses=case.dataset.robot_poses,
         )
-        with self.assertRaisesRegex(InsufficientObservationsError, "wall clusters"):
-            estimate_field(missing_wall, EstimatorConfig())
+        estimate = estimate_field(missing_wall, EstimatorConfig())
+        self.assertEqual(len(estimate.wall_offsets_m), 2)
+        self.assertAlmostEqual(estimate.row_spacing_m, 1.0, delta=0.05)
 
         short_case = make_parallel_wall_case(
             seed=37,
@@ -271,8 +272,21 @@ class FieldEstimationTests(unittest.TestCase):
             segments=sparse_center,
             robot_poses=case.dataset.robot_poses,
         )
-        with self.assertRaisesRegex(InsufficientObservationsError, "Common observed"):
+        with self.assertRaisesRegex(InsufficientObservationsError, "partial equal-spacing") as error:
             estimate_field(dataset)
+        candidates = error.exception.model_selection_candidates
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(
+            any(candidate.get("candidate_type") == "selected_wall_model" for candidate in candidates)
+        )
+        partial = next(
+            candidate
+            for candidate in candidates
+            if candidate.get("candidate_type") == "partial_offset_mode"
+        )
+        extent = partial["longitudinal_extent_m"]
+        self.assertGreaterEqual(extent[1] - extent[0], 5.0)
+        self.assertLess(partial["unique_coverage_m"], extent[1] - extent[0])
 
     def test_disconnected_point_groups_inside_one_observation_do_not_count_as_coverage(self):
         segments = []
@@ -301,6 +315,14 @@ class FieldEstimationTests(unittest.TestCase):
     def test_config_contracts_reject_unsafe_thresholds(self):
         with self.assertRaisesRegex(ValueError, "wall count"):
             EstimatorConfig(expected_wall_count=1)
+        with self.assertRaisesRegex(ValueError, "ambiguity tolerance"):
+            EstimatorConfig(model_ambiguity_relative_tolerance=1.0)
+        with self.assertRaisesRegex(ValueError, "Model orientation spread"):
+            EstimatorConfig(max_model_orientation_spread_deg=45.0)
+        with self.assertRaisesRegex(ValueError, "Partial mode observation"):
+            EstimatorConfig(partial_mode_min_observations=1)
+        with self.assertRaisesRegex(ValueError, "Partial mode extent ratio"):
+            EstimatorConfig(partial_mode_min_extent_ratio=1.0)
         with self.assertRaisesRegex(ValueError, "max_orientation_weight_m"):
             EstimatorConfig(max_orientation_weight_m=0.0)
         with self.assertRaisesRegex(ValueError, "max_unobserved_gap_m"):

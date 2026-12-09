@@ -3,16 +3,18 @@
 import math
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 from geozigzag.field_survey import estimator as estimator_module
 from geozigzag.field_survey.estimator import (
     _SegmentCandidate,
+    _associate_candidates_to_modes,
     _build_candidates,
-    _choose_equal_spaced_clusters,
     _cluster_offsets_bounded,
     _median,
     _refine_wall_association,
     _select_orientation,
+    _select_wall_model,
     estimate_field,
 )
 from geozigzag.field_survey.line_fit import fit_segment_line
@@ -50,18 +52,36 @@ def _fit_all(dataset, config):
     return fits
 
 
+def _rename_segment(segment, observation_id):
+    return replace(
+        segment,
+        observation_id=observation_id,
+        endpoint_evidence=tuple(
+            replace(
+                evidence,
+                source_observation_id=observation_id,
+            )
+            for evidence in segment.endpoint_evidence
+        ),
+    )
+
+
+def _combine_cases(*cases):
+    segments = []
+    for prefix, case in enumerate(cases):
+        segments.extend(
+            _rename_segment(segment, f"family-{prefix}-{segment.observation_id}")
+            for segment in case.dataset.segments
+        )
+    return SurveyDataset(cases[0].dataset.origin_wgs84, tuple(segments))
+
+
 def _associate(dataset, config):
     """Replay the association pipeline and return the accepted groups."""
     fits = _fit_all(dataset, config)
-    angle, members = _select_orientation(fits, config)
-    candidates = _build_candidates(members, angle, config)
-    groups = _cluster_offsets_bounded(candidates, config.wall_cluster_tolerance_m)
-    selected, _, _ = _choose_equal_spaced_clusters(
-        groups, config.expected_wall_count, config.equal_spacing_tolerance_m
-    )
-    refined_angle, refined_groups, _ = _refine_wall_association(
-        selected, angle, config
-    )
+    selected, _ = _select_wall_model(fits, config)
+    refined_angle = selected.angle_deg
+    refined_groups = selected.groups
     refined_groups = sorted(
         refined_groups, key=lambda group: _median([item.offset_m for item in group])
     )
@@ -131,8 +151,8 @@ class BoundedWidthClusteringTests(unittest.TestCase):
 
 class OrientationSelectionTests(unittest.TestCase):
     def test_competing_orientation_families_select_the_better_supported_one(self):
-        # The competing family has more segments but only two walls, so it cannot
-        # explain the expected wall count. Segment count alone must not win.
+        # The competing family has more segments because its views are shorter.
+        # Unique longitudinal coverage and spatial-mode support must decide.
         dominant = make_parallel_wall_case(
             seed=101,
             row_direction_deg=0.0,
@@ -152,26 +172,7 @@ class OrientationSelectionTests(unittest.TestCase):
         self.assertGreater(
             len(competing.dataset.segments), len(dominant.dataset.segments)
         )
-        dataset = SurveyDataset(
-            origin_wgs84=dominant.dataset.origin_wgs84,
-            segments=dominant.dataset.segments
-            + tuple(
-                replace(
-                    segment,
-                    observation_id=f"competing-{segment.observation_id}",
-                    endpoint_evidence=tuple(
-                        replace(
-                            evidence,
-                            source_observation_id=(
-                                f"competing-{evidence.source_observation_id}"
-                            ),
-                        )
-                        for evidence in segment.endpoint_evidence
-                    ),
-                )
-                for segment in competing.dataset.segments
-            ),
-        )
+        dataset = _combine_cases(dominant, competing)
 
         estimate = estimate_field(dataset, EstimatorConfig())
 
@@ -181,6 +182,60 @@ class OrientationSelectionTests(unittest.TestCase):
         self.assertLess(angular_error, 0.5)
         self.assertAlmostEqual(estimate.row_spacing_m, 1.0, delta=0.05)
         self.assertEqual(len(estimate.wall_offsets_m), 3)
+        self.assertTrue(estimate.model_selection_candidates[0]["selected"])
+        self.assertEqual(estimate.model_selection_candidates[0]["wall_count"], 3)
+
+    def test_comparable_orientation_models_are_reported_as_ambiguous(self):
+        first = make_parallel_wall_case(
+            seed=111,
+            row_direction_deg=12.0,
+            wall_count=3,
+            row_spacing_m=1.1,
+            wall_length_m=9.0,
+            segment_length_m=1.0,
+            noise_std_m=0.01,
+        )
+        second = make_parallel_wall_case(
+            seed=222,
+            row_direction_deg=71.0,
+            wall_count=3,
+            row_spacing_m=1.1,
+            wall_length_m=9.0,
+            segment_length_m=1.0,
+            noise_std_m=0.01,
+        )
+
+        with self.assertRaisesRegex(InsufficientObservationsError, "Ambiguous") as error:
+            estimate_field(_combine_cases(first, second), EstimatorConfig())
+        candidates = error.exception.model_selection_candidates
+        self.assertGreaterEqual(len(candidates), 2)
+        self.assertTrue(
+            all(candidate["wall_count"] == 3 for candidate in candidates[:2])
+        )
+
+    def test_midpoint_between_orientation_families_is_not_a_valid_model(self):
+        first = make_parallel_wall_case(
+            seed=131,
+            row_direction_deg=37.0,
+            wall_count=3,
+            row_spacing_m=1.0,
+            wall_length_m=10.0,
+            segment_length_m=0.5,
+            noise_std_m=0.01,
+        )
+        second = make_parallel_wall_case(
+            seed=232,
+            row_direction_deg=53.0,
+            wall_count=3,
+            row_spacing_m=1.0,
+            wall_length_m=10.0,
+            segment_length_m=0.5,
+            noise_std_m=0.01,
+        )
+
+        with self.assertRaisesRegex(InsufficientObservationsError, "Ambiguous") as error:
+            estimate_field(_combine_cases(first, second), EstimatorConfig())
+        self.assertNotIn("45.0", str(error.exception))
 
     def test_orientation_selection_ignores_expected_geometry(self):
         case = make_parallel_wall_case(
@@ -261,7 +316,7 @@ class ResidualFilterTests(unittest.TestCase):
 
 
 class WallCountTests(unittest.TestCase):
-    def test_two_wall_case_is_reconstructed_without_hardcoded_count(self):
+    def test_two_wall_case_is_inferred_with_default_config(self):
         case = make_parallel_wall_case(
             seed=606,
             row_direction_deg=15.0,
@@ -271,9 +326,7 @@ class WallCountTests(unittest.TestCase):
             segment_length_m=0.5,
             noise_std_m=0.01,
         )
-        config = EstimatorConfig(expected_wall_count=2)
-
-        estimate = estimate_field(case.dataset, config)
+        estimate = estimate_field(case.dataset, EstimatorConfig())
 
         self.assertEqual(len(estimate.wall_offsets_m), 2)
         self.assertEqual(estimate.lane_count, 1)
@@ -282,7 +335,7 @@ class WallCountTests(unittest.TestCase):
             estimate.wall_offsets_m[1] - estimate.wall_offsets_m[0], 1.2, delta=0.05
         )
 
-    def test_four_wall_case_is_reconstructed_without_hardcoded_count(self):
+    def test_four_wall_case_is_inferred_with_default_config(self):
         case = make_parallel_wall_case(
             seed=707,
             row_direction_deg=70.0,
@@ -292,9 +345,7 @@ class WallCountTests(unittest.TestCase):
             segment_length_m=0.5,
             noise_std_m=0.01,
         )
-        config = EstimatorConfig(expected_wall_count=4)
-
-        estimate = estimate_field(case.dataset, config)
+        estimate = estimate_field(case.dataset, EstimatorConfig())
 
         self.assertEqual(len(estimate.wall_offsets_m), 4)
         self.assertEqual(estimate.lane_count, 3)
@@ -308,7 +359,77 @@ class WallCountTests(unittest.TestCase):
         for spacing in spacings:
             self.assertAlmostEqual(spacing, 0.9, delta=0.05)
 
-    def test_expected_wall_count_mismatch_is_reported(self):
+    def test_refined_orientation_reassociates_segments_split_by_noisy_heading(self):
+        case = make_parallel_wall_case(
+            seed=61,
+            wall_count=3,
+            wall_length_m=10.0,
+            segment_length_m=0.5,
+            noise_std_m=0.03,
+            endpoint_evidence=True,
+        )
+
+        estimate = estimate_field(case.dataset, EstimatorConfig())
+
+        observations_per_wall = (
+            case.truth.nominal_observation_count // case.truth.wall_count
+        )
+        self.assertTrue(estimate.walls)
+        self.assertTrue(
+            all(wall.observation_count == observations_per_wall for wall in estimate.walls),
+            [wall.observation_count for wall in estimate.walls],
+        )
+
+    def test_missing_views_on_one_wall_do_not_remove_its_supported_mode(self):
+        case = make_parallel_wall_case(
+            seed=717,
+            row_direction_deg=28.0,
+            wall_count=3,
+            row_spacing_m=1.15,
+            wall_length_m=10.0,
+            segment_length_m=0.5,
+            noise_std_m=0.015,
+        )
+        segments = tuple(
+            segment
+            for segment in case.dataset.segments
+            if segment.observation_id != "wall-3-frame-10"
+        )
+        estimate = estimate_field(
+            SurveyDataset(case.dataset.origin_wgs84, segments), EstimatorConfig()
+        )
+
+        self.assertEqual(len(estimate.wall_offsets_m), 3)
+        self.assertAlmostEqual(estimate.row_spacing_m, 1.15, delta=0.06)
+
+    def test_duplicate_observations_do_not_change_model_score_or_geometry(self):
+        case = make_parallel_wall_case(
+            seed=727,
+            row_direction_deg=53.0,
+            wall_count=3,
+            row_spacing_m=1.05,
+            wall_length_m=10.0,
+            segment_length_m=0.5,
+            noise_std_m=0.012,
+        )
+        duplicated = _combine_cases(case, case)
+
+        original = estimate_field(case.dataset, EstimatorConfig())
+        repeated = estimate_field(duplicated, EstimatorConfig())
+
+        self.assertEqual(len(repeated.wall_offsets_m), len(original.wall_offsets_m))
+        self.assertAlmostEqual(repeated.row_direction_deg, original.row_direction_deg, delta=1e-6)
+        self.assertAlmostEqual(repeated.row_spacing_m, original.row_spacing_m, delta=1e-6)
+        for first, second in zip(original.wall_offsets_m, repeated.wall_offsets_m):
+            self.assertAlmostEqual(first, second, delta=1e-6)
+        self.assertAlmostEqual(
+            repeated.model_selection_candidates[0]["score"],
+            original.model_selection_candidates[0]["score"],
+            delta=1e-6,
+        )
+        self.assertAlmostEqual(repeated.confidence, original.confidence, delta=1e-6)
+
+    def test_legacy_expected_count_does_not_change_inferred_model(self):
         case = make_parallel_wall_case(
             seed=808,
             wall_count=3,
@@ -316,11 +437,50 @@ class WallCountTests(unittest.TestCase):
             segment_length_m=0.5,
             noise_std_m=0.01,
         )
-        with self.assertRaisesRegex(InsufficientObservationsError, "wall clusters"):
-            estimate_field(case.dataset, EstimatorConfig(expected_wall_count=4))
+        estimates = [
+            estimate_field(case.dataset, EstimatorConfig(expected_wall_count=count))
+            for count in (2, 3, 4)
+        ]
+        for estimate in estimates:
+            self.assertEqual(len(estimate.wall_offsets_m), 3)
+        self.assertEqual(
+            [estimate.row_direction_deg for estimate in estimates],
+            [estimates[0].row_direction_deg] * len(estimates),
+        )
+        self.assertEqual(
+            [estimate.wall_offsets_m for estimate in estimates],
+            [estimates[0].wall_offsets_m] * len(estimates),
+        )
+
+    def test_reordering_observations_does_not_change_selected_geometry(self):
+        case = make_parallel_wall_case(
+            seed=818,
+            row_direction_deg=37.0,
+            wall_count=4,
+            row_spacing_m=1.3,
+            wall_length_m=9.0,
+            segment_length_m=0.6,
+            noise_std_m=0.015,
+        )
+        reversed_dataset = SurveyDataset(
+            case.dataset.origin_wgs84, tuple(reversed(case.dataset.segments))
+        )
+
+        forward = estimate_field(case.dataset, EstimatorConfig())
+        reversed_estimate = estimate_field(reversed_dataset, EstimatorConfig())
+
+        self.assertEqual(len(forward.wall_offsets_m), len(reversed_estimate.wall_offsets_m))
+        self.assertAlmostEqual(forward.row_direction_deg, reversed_estimate.row_direction_deg, delta=1e-6)
+        self.assertAlmostEqual(forward.row_spacing_m, reversed_estimate.row_spacing_m, delta=1e-6)
+        for first, second in zip(forward.wall_offsets_m, reversed_estimate.wall_offsets_m):
+            self.assertAlmostEqual(first, second, delta=1e-6)
 
 
 class RefinementRevalidationTests(unittest.TestCase):
+    def test_reassociation_rejects_mode_without_refined_support(self):
+        with self.assertRaisesRegex(InsufficientObservationsError, "selected wall mode"):
+            _associate_candidates_to_modes([], [[]], 0.0, EstimatorConfig())
+
     def test_refinement_revalidates_width_and_residuals_after_refit(self):
         case = make_parallel_wall_case(
             seed=909,
@@ -333,21 +493,12 @@ class RefinementRevalidationTests(unittest.TestCase):
         )
         config = EstimatorConfig()
         fits = _fit_all(case.dataset, config)
-        angle, members = _select_orientation(fits, config)
-        candidates = _build_candidates(members, angle, config)
-        groups = _cluster_offsets_bounded(
-            candidates, config.wall_cluster_tolerance_m
-        )
-        selected, _, _ = _choose_equal_spaced_clusters(
-            groups, config.expected_wall_count, config.equal_spacing_tolerance_m
-        )
-
+        selected, _ = _select_wall_model(fits, config)
         refined_angle, refined_groups, group_fits = _refine_wall_association(
-            selected, angle, config
+            selected.groups, selected.angle_deg, config
         )
-
-        self.assertEqual(len(refined_groups), config.expected_wall_count)
-        self.assertEqual(len(group_fits), config.expected_wall_count)
+        self.assertEqual(len(refined_groups), len(selected.groups))
+        self.assertEqual(len(group_fits), len(selected.groups))
         for group in refined_groups:
             self.assertLessEqual(
                 _group_width(group, refined_angle),
@@ -355,6 +506,52 @@ class RefinementRevalidationTests(unittest.TestCase):
             )
         for fit in group_fits:
             self.assertLessEqual(fit.rmse_m, config.point_inlier_threshold_m)
+
+    def test_refinement_continues_when_equal_size_mode_members_swap(self):
+        case = make_parallel_wall_case(
+            seed=919,
+            row_direction_deg=17.0,
+            wall_count=2,
+            row_spacing_m=1.2,
+            wall_length_m=6.0,
+            segment_length_m=1.0,
+            noise_std_m=0.005,
+            endpoint_evidence=False,
+        )
+        config = EstimatorConfig()
+        fits = _fit_all(case.dataset, config)
+        groups = _cluster_offsets_bounded(
+            _build_candidates(fits, case.truth.row_direction_deg, config),
+            config.wall_cluster_tolerance_m,
+        )
+        self.assertEqual(len(groups), 2)
+        stable_angle, stable_groups, _ = _refine_wall_association(
+            groups, case.truth.row_direction_deg, config
+        )
+        calls = []
+
+        def swap_once(candidates, refined_groups, angle_deg, active_config):
+            calls.append(tuple(
+                tuple(sorted(item.segment.observation_id for item in group))
+                for group in refined_groups
+            ))
+            if len(calls) == 1:
+                return [refined_groups[1], refined_groups[0]]
+            return refined_groups
+
+        with mock.patch.object(
+            estimator_module,
+            "_associate_candidates_to_modes",
+            side_effect=swap_once,
+        ):
+            _refine_wall_association(
+                stable_groups,
+                stable_angle,
+                config,
+                candidate_pool=fits,
+            )
+
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

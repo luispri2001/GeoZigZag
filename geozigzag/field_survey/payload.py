@@ -206,6 +206,9 @@ def estimate_diagnostics(estimate: FieldEstimate) -> dict:
             }
             for wall in estimate.walls
         ],
+        "model_selection": [
+            dict(candidate) for candidate in estimate.model_selection_candidates
+        ],
     }
 
 

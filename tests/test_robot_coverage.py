@@ -20,6 +20,26 @@ def field_xy(points):
     return [xy_to_ll(x, y, 42, -5) for x, y in points]
 
 
+def row_offsets(result, bearing_deg):
+    origin = result["origin_wgs84"]
+    angle = math.radians(bearing_deg % 180)
+    normal = math.cos(angle), -math.sin(angle)
+    offsets = []
+    for path in result["row_paths"]:
+        endpoints = [ll_to_xy(*point, *origin) for point in path]
+        offsets.append(
+            sum(point[0] * normal[0] + point[1] * normal[1] for point in endpoints)
+            / len(endpoints)
+        )
+    return sorted(offsets)
+
+
+def point_offset(result, point, bearing_deg):
+    xy = ll_to_xy(*point, *result["origin_wgs84"])
+    angle = math.radians(bearing_deg % 180)
+    return xy[0] * math.cos(angle) - xy[1] * math.sin(angle)
+
+
 class DubinsTests(unittest.TestCase):
     def test_all_six_words_reach_pose_with_bounded_curvature(self):
         rng = random.Random(42)
@@ -250,6 +270,221 @@ class RobotCoverageTests(unittest.TestCase):
             self.field, 2, 1, 27, robot=RobotProfile(headland_m=3)
         )
         self.assertGreater(result["rows"], 1)
+
+    def test_explicit_none_anchor_preserves_centered_grid(self):
+        profile = RobotProfile(clearance_m=0.4, headland_m=3)
+        centered = generate_robot_coverage(
+            self.field, 2, 1, 0, robot=profile
+        )
+        explicit_none = generate_robot_coverage(
+            self.field,
+            2,
+            1,
+            0,
+            robot=profile,
+            row_anchor=None,
+            lane_count=None,
+        )
+
+        self.assertEqual(explicit_none["waypoints"], centered["waypoints"])
+        self.assertEqual(explicit_none["row_paths"], centered["row_paths"])
+        self.assertEqual(explicit_none["metrics"]["row_spacing_m"], 2)
+
+    def test_anchor_sets_row_phase_for_multiple_orientations(self):
+        field = field_xy([(-40, -40), (40, -40), (40, 40), (-40, 40)])
+        profile = RobotProfile(clearance_m=0.4, headland_m=3)
+
+        for bearing in (0, 35, 90, 135):
+            with self.subTest(bearing=bearing):
+                anchor = xy_to_ll(0, 0, 42, -5)
+                result = generate_robot_coverage(
+                    field,
+                    row_spacing_m=2,
+                    point_spacing_m=1,
+                    row_direction_deg=bearing,
+                    robot=profile,
+                    row_anchor=anchor,
+                    lane_count=3,
+                )
+                offsets = row_offsets(result, bearing)
+
+                self.assertEqual(len(offsets), 3)
+                self.assertAlmostEqual(offsets[0], 0, places=4)
+                self.assertAlmostEqual(offsets[1] - offsets[0], 2, places=4)
+                self.assertAlmostEqual(offsets[2] - offsets[1], 2, places=4)
+
+    def test_anchor_uses_requested_spacing(self):
+        field = field_xy([(-20, -30), (20, -30), (20, 30), (-20, 30)])
+        profile = RobotProfile(clearance_m=0.4, headland_m=3)
+        anchor = xy_to_ll(-5, 0, 42, -5)
+
+        for spacing in (1, 2.5):
+            with self.subTest(spacing=spacing):
+                result = generate_robot_coverage(
+                    field,
+                    row_spacing_m=spacing,
+                    point_spacing_m=1,
+                    row_direction_deg=0,
+                    robot=profile,
+                    row_anchor=anchor,
+                    lane_count=3,
+                )
+                offsets = row_offsets(result, 0)
+                self.assertEqual(len(offsets), 3)
+                for first, second in zip(offsets, offsets[1:]):
+                    self.assertAlmostEqual(second - first, spacing, places=4)
+
+    def test_anchor_without_lane_count_spans_field_on_anchored_phase(self):
+        field = field_xy([(-20, -30), (20, -30), (20, 30), (-20, 30)])
+        anchor = xy_to_ll(12, 0, 42, -5)
+        result = generate_robot_coverage(
+            field,
+            row_spacing_m=3,
+            point_spacing_m=1,
+            row_direction_deg=35,
+            robot=RobotProfile(clearance_m=0.4, headland_m=3),
+            row_anchor=anchor,
+        )
+        offsets = row_offsets(result, 35)
+        anchor_offset = point_offset(result, anchor, 35)
+
+        self.assertGreater(len(offsets), 2)
+        self.assertTrue(any(math.isclose(offset, anchor_offset, abs_tol=1e-4) for offset in offsets))
+        for offset in offsets:
+            index = round((offset - anchor_offset) / 3)
+            self.assertAlmostEqual(offset, anchor_offset + index * 3, places=4)
+
+    def test_anchor_phase_is_kept_for_asymmetric_field(self):
+        trapezoid = field_xy([(0, 0), (20, 0), (14, 36), (6, 36)])
+        anchor = xy_to_ll(8, 18, 42, -5)
+        result = generate_robot_coverage(
+            trapezoid,
+            row_spacing_m=2,
+            point_spacing_m=1,
+            row_direction_deg=0,
+            robot=RobotProfile(clearance_m=0.4, headland_m=2),
+            row_anchor=anchor,
+            lane_count=2,
+        )
+        offsets = row_offsets(result, 0)
+
+        self.assertEqual(len(offsets), 2)
+        self.assertAlmostEqual(offsets[0], point_offset(result, anchor, 0), places=3)
+        self.assertAlmostEqual(offsets[1] - offsets[0], 2, places=3)
+
+    def test_three_crop_walls_produce_two_clear_interior_lanes(self):
+        field = field_xy([(-3, 0), (5, 0), (5, 40), (-3, 40)])
+        walls_xy = [[(x, 5), (x, 35)] for x in (0, 1, 2)]
+        walls = [[xy_to_ll(x, y, 42, -5) for x, y in wall] for wall in walls_xy]
+        profile = RobotProfile(clearance_m=0.4, headland_m=2)
+        result = generate_robot_coverage(
+            field,
+            row_spacing_m=1,
+            point_spacing_m=1,
+            row_direction_deg=0,
+            robot=profile,
+            row_anchor=xy_to_ll(0.5, 20, 42, -5),
+            lane_count=2,
+            crop_walls=walls,
+        )
+        origin = result["origin_wgs84"]
+        route = LineString(
+            [ll_to_xy(w["latitude"], w["longitude"], *origin) for w in result["waypoints"]]
+        )
+        wall_lines = [
+            LineString([ll_to_xy(*point, *origin) for point in wall])
+            for wall in walls
+        ]
+        offsets = row_offsets(result, 0)
+
+        self.assertEqual(result["rows"], 2)
+        self.assertEqual(len(result["row_paths"]), 2)
+        anchor = xy_to_ll(0.5, 20, 42, -5)
+        self.assertAlmostEqual(offsets[0], point_offset(result, anchor, 0), places=3)
+        self.assertAlmostEqual(offsets[1] - offsets[0], 1, places=3)
+        for wall in wall_lines:
+            self.assertFalse(route.intersects(wall.buffer(profile.clearance_m)))
+        for path in result["headland_paths"]:
+            turn = LineString([ll_to_xy(*point, *origin) for point in path])
+            for wall in wall_lines:
+                self.assertFalse(turn.intersects(wall.buffer(profile.clearance_m)))
+        self.assertTrue(any(w["action"] == "rotate" for w in result["waypoints"]))
+
+    def test_headland_connection_that_crosses_crop_wall_is_rejected(self):
+        field = field_xy([(-3, 0), (5, 0), (5, 40), (-3, 40)])
+        walls = [
+            [xy_to_ll(x, y, 42, -5) for y in (0, 40)]
+            for x in (0, 1, 2)
+        ]
+        with self.assertRaisesRegex(ValueError, "crop wall"):
+            generate_robot_coverage(
+                field,
+                row_spacing_m=1,
+                point_spacing_m=1,
+                row_direction_deg=0,
+                robot=RobotProfile(clearance_m=0.4, headland_m=2),
+                row_anchor=xy_to_ll(0.5, 20, 42, -5),
+                lane_count=2,
+                crop_walls=walls,
+            )
+
+    def test_navigation_lane_that_intersects_crop_wall_clearance_is_rejected(self):
+        field = field_xy([(-3, 0), (5, 0), (5, 40), (-3, 40)])
+        wall = [xy_to_ll(0.7, y, 42, -5) for y in (5, 35)]
+
+        with self.assertRaisesRegex(ValueError, "Navigation lane 1 intersects crop wall"):
+            generate_robot_coverage(
+                field,
+                row_spacing_m=1,
+                point_spacing_m=1,
+                row_direction_deg=0,
+                robot=RobotProfile(clearance_m=0.4, headland_m=2),
+                row_anchor=xy_to_ll(0.5, 20, 42, -5),
+                lane_count=1,
+                crop_walls=[wall],
+            )
+
+    def test_invalid_anchor_lane_count_and_crop_walls(self):
+        for anchor in (
+            [85.1, -5],
+            [42, 181],
+            [42],
+            [float("nan"), -5],
+            [True, -5],
+            "42,-5",
+        ):
+            with self.subTest(anchor=anchor), self.assertRaises(ValueError):
+                coverage_request({"vertices": self.field, "row_anchor": anchor})
+        for count in (0, -1, 1.5, True):
+            with self.subTest(lane_count=count), self.assertRaises(ValueError):
+                coverage_request(
+                    {"vertices": self.field, "row_anchor": [42, -5], "lane_count": count}
+                )
+        with self.assertRaisesRegex(ValueError, "requires row_anchor"):
+            coverage_request({"vertices": self.field, "lane_count": 2})
+        with self.assertRaises(ValueError):
+            coverage_request(
+                {
+                    "vertices": self.field,
+                    "crop_walls": [[[42, -5]]],
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "working area"):
+            generate_robot_coverage(
+                self.field,
+                row_anchor=xy_to_ll(100, 100, 42, -5),
+                robot=RobotProfile(headland_m=2),
+            )
+        with self.assertRaisesRegex(ValueError, "beyond the working area"):
+            generate_robot_coverage(
+                self.field,
+                row_spacing_m=2,
+                row_anchor=xy_to_ll(15, 30, 42, -5),
+                lane_count=100,
+                robot=RobotProfile(headland_m=2),
+            )
+        with self.assertRaises(ValueError):
+            generate_robot_coverage(self.field, row_direction_deg=True)
 
     def test_infeasible_turns_fail_without_returning_partial_route(self):
         with self.assertRaisesRegex(ValueError, "No checked ackermann turn"):

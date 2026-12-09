@@ -241,9 +241,6 @@ def classify_terminal(
                 "boundary_pair": boundary_pair,
                 "image_border_clearance_px": clearance,
                 "reasons": reasons,
-                "mask_source": None,
-                "inside_is_target": inside_is_target,
-                "outside_is_target": outside_is_target,
             }
         reasons.append("no_adjacent_pixel_beyond_terminal")
         return {
@@ -253,9 +250,6 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": None,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
         }
 
     if (
@@ -270,9 +264,6 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": None,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
         }
 
     if inside_is_target is None and outside_is_target is None:
@@ -281,6 +272,11 @@ def classify_terminal(
         inside_is_target = requests_color_mask(inside_rgb, hsv)
         outside_is_target = requests_color_mask(outside_rgb, hsv)
         mask_source = MASK_SOURCE_APPROXIMATION
+        mask_metadata = {
+            "mask_source": mask_source,
+            "inside_is_target": inside_is_target,
+            "outside_is_target": outside_is_target,
+        }
     elif inside_is_target is None or outside_is_target is None:
         # A partial authoritative decision is not enough to establish a
         # transition. Recomputing the missing side would silently discard the
@@ -299,6 +295,11 @@ def classify_terminal(
         }
     else:
         mask_source = MASK_SOURCE_AUTHORITATIVE
+        mask_metadata = {
+            "mask_source": mask_source,
+            "inside_is_target": inside_is_target,
+            "outside_is_target": outside_is_target,
+        }
 
     if inside_is_target is None or outside_is_target is None:
         reasons.append("boundary_pair_rgb_invalid")
@@ -309,9 +310,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": mask_source,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
+            **mask_metadata,
         }
     if inside_is_target is not True:
         reasons.append("terminal_pixel_not_target_colour")
@@ -328,9 +327,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": mask_source,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
+            **mask_metadata,
         }
 
     if (
@@ -349,9 +346,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": mask_source,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
+            **mask_metadata,
         }
 
     depth_delta = float(outside_depth_m) - float(inside_depth_m)
@@ -364,9 +359,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": mask_source,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
+            **mask_metadata,
         }
     if depth_delta <= -MIN_DEPTH_BOUNDARY_M:
         reasons.append("surface_behind_terminal_is_nearer_occluder")
@@ -377,9 +370,7 @@ def classify_terminal(
             "boundary_pair": boundary_pair,
             "image_border_clearance_px": clearance,
             "reasons": reasons,
-            "mask_source": mask_source,
-            "inside_is_target": inside_is_target,
-            "outside_is_target": outside_is_target,
+            **mask_metadata,
         }
     reasons.append("depth_step_below_boundary_threshold")
     return {
@@ -389,9 +380,7 @@ def classify_terminal(
         "boundary_pair": boundary_pair,
         "image_border_clearance_px": clearance,
         "reasons": reasons,
-        "mask_source": mask_source,
-        "inside_is_target": inside_is_target,
-        "outside_is_target": outside_is_target,
+        **mask_metadata,
     }
 
 
@@ -465,4 +454,21 @@ def physical_endpoint_candidates(evidence):
         for item in evidence
         if item.endpoint_class == ENDPOINT_CLASS_PHYSICAL_ENDPOINT
         and item.status == "observed"
+        and has_physical_mask_transition(item)
     )
+
+
+def has_physical_mask_transition(evidence):
+    """Check that physical endpoint evidence has an orange-to-non-orange edge.
+
+    New records retain their original authoritative or approximate mask
+    decisions. Older records without mask provenance are checked from their
+    stored RGB boundary samples for compatibility.
+    """
+    if evidence.mask_source is None:
+        boundary = evidence.boundary_pair
+        return (
+            requests_color_mask(boundary.get("inside_rgb")) is True
+            and requests_color_mask(boundary.get("outside_rgb")) is False
+        )
+    return evidence.inside_is_target is True and evidence.outside_is_target is False

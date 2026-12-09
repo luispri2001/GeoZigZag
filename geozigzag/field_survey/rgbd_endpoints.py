@@ -21,6 +21,7 @@ from .endpoints import (
     adjacent_outside_pixel,
     build_endpoint_evidence,
     classify_terminal,
+    has_physical_mask_transition,
     normalize_mask_decision,
     physical_endpoint_candidates,
 )
@@ -113,10 +114,12 @@ def classify_wall_terminal(
     terminal_uv = (int(terminal_uv[0]), int(terminal_uv[1]))
     reference_uv = (int(reference_uv[0]), int(reference_uv[1]))
     inside_rgb = sampler.rgb(*terminal_uv)
-    inside_depth = sampler.depth(*terminal_uv)
+    raw_inside_depth = sampler.depth(*terminal_uv)
+    inside_depth = float(raw_inside_depth) if _valid_depth(raw_inside_depth) else None
     outside_uv = adjacent_outside_pixel(terminal_uv, reference_uv, width, height)
     outside_rgb = sampler.rgb(*outside_uv) if outside_uv is not None else None
-    outside_depth = sampler.depth(*outside_uv) if outside_uv is not None else None
+    raw_outside_depth = sampler.depth(*outside_uv) if outside_uv is not None else None
+    outside_depth = float(raw_outside_depth) if _valid_depth(raw_outside_depth) else None
     inside_is_target = normalize_mask_decision(
         sampler.is_target(*terminal_uv), "inside mask decision"
     )
@@ -152,14 +155,14 @@ def classify_wall_terminal(
         "outside_depth_m": outside_depth,
     }
 
-    if not _valid_depth(inside_depth):
+    if inside_depth is None:
         result["reason"] = "terminal_depth_invalid"
         return result
 
     odom_xyz_m = project_to_odom(terminal_uv[0], terminal_uv[1], float(inside_depth))
     outside_odom_xyz_m = (
         project_to_odom(outside_uv[0], outside_uv[1], float(outside_depth))
-        if outside_uv is not None and _valid_depth(outside_depth)
+        if outside_uv is not None and outside_depth is not None
         else None
     )
 
@@ -198,6 +201,7 @@ def is_physical_endpoint(evidence):
         evidence is not None
         and evidence.endpoint_class == ENDPOINT_CLASS_PHYSICAL_ENDPOINT
         and evidence.status == "observed"
+        and has_physical_mask_transition(evidence)
     )
 
 

@@ -29,6 +29,28 @@ class _SegmentCandidate:
     end_m: float
 
 
+@dataclass(frozen=True)
+class _WallModelCandidate:
+    angle_deg: float
+    groups: tuple[tuple[_SegmentCandidate, ...], ...]
+    group_fits: tuple[SegmentLineFit, ...] | None
+    spacing_m: float
+    spacing_residual_m: float
+    common_intervals_m: tuple[tuple[float, float], ...]
+    common_coverage_m: float
+    coverage_by_group_m: tuple[float, ...]
+    orientation_spread_deg: float
+    score: float
+    orientation_pool: tuple[tuple[object, SegmentLineFit], ...] = ()
+
+
+@dataclass(frozen=True)
+class _OrientationFamily:
+    angle_deg: float
+    members: tuple[tuple[object, SegmentLineFit], ...]
+    spread_deg: float
+
+
 def _median(values):
     ordered = sorted(values)
     middle = len(ordered) // 2
@@ -39,6 +61,104 @@ def _median(values):
 
 def _axial_difference_deg(first: float, second: float) -> float:
     return abs((first - second + 90.0) % 180.0 - 90.0)
+
+
+def _weighted_orientation_mean(members, config):
+    cos_sum = sin_sum = 0.0
+    weights = []
+    for _, fit in members:
+        weight = min(
+            fit.longitudinal_extent_m[1] - fit.longitudinal_extent_m[0],
+            config.max_orientation_weight_m,
+        )
+        weights.append(weight)
+        doubled = math.radians(2.0 * fit.direction_deg)
+        cos_sum += weight * math.cos(doubled)
+        sin_sum += weight * math.sin(doubled)
+    angle = (math.degrees(0.5 * math.atan2(sin_sum, cos_sum))) % 180.0
+    total_weight = max(sum(weights), 1e-12)
+    spread = math.sqrt(
+        sum(
+            weight * _axial_difference_deg(fit.direction_deg, angle) ** 2
+            for weight, (_, fit) in zip(weights, members)
+        )
+        / total_weight
+    )
+    return angle, spread
+
+
+def _orientation_families(fits, config):
+    """Find observed axial-bearing modes and collapse overlapping seed neighborhoods."""
+    ordered = sorted(fits, key=lambda item: item[0].observation_id)
+    candidates = []
+    radius = min(
+        config.orientation_tolerance_deg,
+        2.0 * config.max_model_orientation_spread_deg,
+    )
+    for _, seed_fit in ordered:
+        angle = seed_fit.direction_deg % 180.0
+        members = ()
+        for _ in range(4):
+            members = tuple(
+                item
+                for item in ordered
+                if _axial_difference_deg(item[1].direction_deg, angle) <= radius
+            )
+            if len(members) < 2:
+                break
+            updated_angle, _ = _weighted_orientation_mean(members, config)
+            if _axial_difference_deg(updated_angle, angle) < 1e-4:
+                angle = updated_angle
+                break
+            angle = updated_angle
+        members = tuple(
+            item
+            for item in ordered
+            if _axial_difference_deg(item[1].direction_deg, angle) <= radius
+        )
+        if len(members) < 2:
+            continue
+        angle, spread = _weighted_orientation_mean(members, config)
+        if spread > radius:
+            continue
+        expanded_members = tuple(
+            item
+            for item in ordered
+            if _axial_difference_deg(item[1].direction_deg, angle)
+            <= config.orientation_tolerance_deg
+        )
+        candidates.append(_OrientationFamily(angle, expanded_members, spread))
+
+    candidates.sort(
+        key=lambda family: (
+            -len(family.members),
+            family.spread_deg,
+            family.angle_deg,
+        )
+    )
+    families = []
+    for candidate in candidates:
+        candidate_ids = {item[0].observation_id for item in candidate.members}
+        match = None
+        for index, existing in enumerate(families):
+            if _axial_difference_deg(candidate.angle_deg, existing.angle_deg) > radius:
+                continue
+            existing_ids = {item[0].observation_id for item in existing.members}
+            overlap = len(candidate_ids & existing_ids) / max(
+                min(len(candidate_ids), len(existing_ids)), 1
+            )
+            if overlap >= 0.8:
+                match = index
+                break
+        if match is None:
+            families.append(candidate)
+            continue
+        existing = families[match]
+        if (len(candidate.members), -candidate.spread_deg) > (
+            len(existing.members), -existing.spread_deg
+        ):
+            families[match] = candidate
+    return tuple(sorted(families, key=lambda family: family.angle_deg))
 
 
 def _orientation_consensus(fits, tolerance_deg, max_weight_m=1.0):
@@ -130,87 +250,41 @@ def _densest_offset_windows(offsets, weights, tolerance_m, max_windows):
 
 
 def _select_orientation(fits, config):
-    """Pick the parallel-line bearing that explains the most observed support.
-
-    Every candidate bearing is scored by the inlier weight of the strongest
-    disjoint offset modes it produces, so a bearing is never chosen because it
-    matches an expected geometry. Ties break towards the lowest angular spread.
-    """
+    """Return the best orientation consensus without using a wall-count prior."""
     if not fits:
         raise InsufficientObservationsError("No valid wall line segments were observed.")
-    centroids = [
-        (
-            sum(point[0] for point in fit.inlier_points_enu_m)
-            / len(fit.inlier_points_enu_m),
-            sum(point[1] for point in fit.inlier_points_enu_m)
-            / len(fit.inlier_points_enu_m),
-        )
-        for _, fit in fits
-    ]
-    weights = [float(fit.inlier_count) for _, fit in fits]
-    max_windows = config.expected_wall_count + 2
-    minimum_support = config.expected_wall_count
-
-    def score(angle_deg):
-        theta = math.radians(angle_deg)
-        normal = math.cos(theta), -math.sin(theta)
-        offsets = []
-        selected_weights = []
-        selected_fits = []
-        for (segment, fit), centroid, weight in zip(fits, centroids, weights):
-            if (
-                _axial_difference_deg(fit.direction_deg, angle_deg)
-                > config.orientation_tolerance_deg
-            ):
-                continue
-            offsets.append(centroid[0] * normal[0] + centroid[1] * normal[1])
-            selected_weights.append(weight)
-            selected_fits.append((segment, fit))
-        if len(offsets) < minimum_support:
-            return None
-        windows = _densest_offset_windows(
-            offsets, selected_weights, config.wall_cluster_tolerance_m, max_windows
-        )
-        if len(windows) < config.expected_wall_count:
-            return None
-        ranked = sorted(
-            windows,
-            key=lambda window: -sum(selected_weights[index] for index in window),
-        )[: config.expected_wall_count]
-        members = [selected_fits[index] for window in ranked for index in window]
-        total_weight = sum(
-            selected_weights[index] for window in ranked for index in window
-        )
+    ordered_fits = sorted(fits, key=lambda item: item[0].observation_id)
+    best = None
+    for angle_deg in range(180):
+        members = [
+            item
+            for item in ordered_fits
+            if _axial_difference_deg(item[1].direction_deg, angle_deg)
+            <= config.orientation_tolerance_deg
+        ]
+        if len(members) < 2:
+            continue
+        weights = [
+            min(
+                fit.longitudinal_extent_m[1] - fit.longitudinal_extent_m[0],
+                config.max_orientation_weight_m,
+            )
+            for _, fit in members
+        ]
+        total_weight = sum(weights)
         spread = math.sqrt(
             sum(
-                _axial_difference_deg(fit.direction_deg, angle_deg) ** 2
-                for _, fit in members
+                weight * _axial_difference_deg(fit.direction_deg, angle_deg) ** 2
+                for weight, (_, fit) in zip(weights, members)
             )
-            / len(members)
+            / max(total_weight, 1e-12)
         )
-        return (total_weight, -spread), members
-
-    best = None
-    for step, span in ((1.0, 180.0), (0.1, 1.0)):
-        if best is None:
-            candidates = [index * step for index in range(int(span / step))]
-        else:
-            center = best[1]
-            candidates = [
-                center + offset * step
-                for offset in range(-int(span / step), int(span / step) + 1)
-            ]
-        for angle_deg in candidates:
-            result = score(angle_deg % 180.0)
-            if result is None:
-                continue
-            value, members = result
-            if best is None or value > best[0]:
-                best = (value, angle_deg % 180.0, members)
+        score = total_weight, -spread
+        if best is None or score > best[0]:
+            best = score, angle_deg, members
     if best is None:
         raise InsufficientObservationsError(
-            f"Expected {config.expected_wall_count} wall clusters, but no parallel "
-            f"orientation could explain the observed segments."
+            "No parallel orientation has enough observed line support."
         )
     return best[1], best[2]
 
@@ -249,7 +323,13 @@ def _build_candidates(members, angle_deg, config):
 def _cluster_offsets_bounded(candidates, tolerance_m):
     """Cluster offsets without chaining: no cluster may exceed the tolerance."""
     groups = []
-    for candidate in sorted(candidates, key=lambda item: item.offset_m):
+    for candidate in sorted(
+        candidates,
+        key=lambda item: (
+            item.offset_m,
+            getattr(item.segment, "observation_id", ""),
+        ),
+    ):
         if groups and candidate.offset_m - groups[-1][0].offset_m <= tolerance_m:
             groups[-1].append(candidate)
             continue
@@ -299,9 +379,46 @@ def _enforce_width_bound(group, tolerance_m):
     return kept
 
 
-def _refine_wall_association(groups, angle_deg, config):
-    """Refit each wall, then re-filter and re-bound its accepted observations."""
+def _associate_candidates_to_modes(candidates, groups, angle_deg, config):
+    """Reassociate views to existing modes after the common heading is refined."""
+    if not groups or any(not group for group in groups):
+        raise InsufficientObservationsError(
+            "A selected wall mode has no residual-supported observation for reassociation."
+        )
+    centers = [
+        _median([item.offset_m for item in group])
+        for group in groups
+    ]
+    reassociated = [[] for _ in groups]
+    for candidate in sorted(
+        candidates,
+        key=lambda item: (
+            item.offset_m,
+            getattr(item.segment, "observation_id", ""),
+        ),
+    ):
+        distances = [abs(candidate.offset_m - center) for center in centers]
+        mode_index = min(range(len(centers)), key=lambda index: (distances[index], index))
+        if distances[mode_index] <= config.wall_cluster_tolerance_m:
+            reassociated[mode_index].append(candidate)
+
+    result = []
+    for group in reassociated:
+        filtered = _filter_group_by_residual(group, angle_deg, config.point_inlier_threshold_m)
+        result.append(
+            _enforce_width_bound(filtered, config.wall_cluster_tolerance_m)
+        )
+    if any(not group for group in result):
+        raise InsufficientObservationsError(
+            "A selected wall mode has no residual-supported observation after reassociation."
+        )
+    return result
+
+
+def _refine_wall_association(groups, angle_deg, config, candidate_pool=None):
+    """Refit walls, then re-filter and reassociate all views at the new heading."""
     threshold_m = config.point_inlier_threshold_m
+    converged = False
     for _ in range(_MAX_REFINEMENT_ITERATIONS):
         group_fits = [
             fit_segment_line(
@@ -345,22 +462,30 @@ def _refine_wall_association(groups, angle_deg, config):
             refined_groups.append(
                 _enforce_width_bound(filtered, config.wall_cluster_tolerance_m)
             )
+        if candidate_pool is not None:
+            all_candidates = _build_candidates(
+                candidate_pool, refined_angle, config
+            )
+            refined_groups = _associate_candidates_to_modes(
+                all_candidates, refined_groups, refined_angle, config
+            )
         for group in refined_groups:
             if not group:
                 raise InsufficientObservationsError(
-                    f"Expected {config.expected_wall_count} wall clusters, but "
-                    f"refinement rejected every observation on a wall."
+                    "Residual refinement rejected every observation on a selected wall."
                 )
-        converged = abs(
-            _axial_difference_deg(refined_angle, angle_deg)
-        ) < 1e-6 and all(
-            len(before) == len(after)
-            for before, after in zip(groups, refined_groups)
+        converged = (
+            _axial_difference_deg(refined_angle, angle_deg) < 1e-6
+            and _model_signature(groups) == _model_signature(refined_groups)
         )
         angle_deg = refined_angle
         groups = refined_groups
         if converged:
             break
+    if not converged:
+        raise InsufficientObservationsError(
+            "Wall association did not stabilize under the refined orientation."
+        )
     group_fits = [
         fit_segment_line(
             [point for item in group for point in item.fit.inlier_points_enu_m],
@@ -369,45 +494,6 @@ def _refine_wall_association(groups, angle_deg, config):
         for group in groups
     ]
     return angle_deg, groups, group_fits
-
-
-def _choose_equal_spaced_clusters(groups, expected_count, tolerance_m):
-    centers = [_median([item.offset_m for item in group]) for group in groups]
-    if len(groups) < expected_count:
-        raise InsufficientObservationsError(
-            f"Expected {expected_count} wall clusters, found {len(groups)}."
-        )
-
-    options = []
-    max_support = max(len(group) for group in groups)
-    minimum_support = max(1, math.ceil(max_support * 0.1))
-    eligible = [
-        index for index, group in enumerate(groups) if len(group) >= minimum_support
-    ]
-    for indices in itertools.combinations(eligible, expected_count):
-        ordered = sorted(indices, key=lambda index: centers[index])
-        offsets = [centers[index] for index in ordered]
-        spacings = [second - first for first, second in zip(offsets, offsets[1:])]
-        if any(spacing <= 0.0 for spacing in spacings):
-            continue
-        spacing = _median(spacings)
-        residual = math.sqrt(
-            sum((item - spacing) ** 2 for item in spacings) / len(spacings)
-        )
-        if max(abs(item - spacing) for item in spacings) > tolerance_m:
-            continue
-        support = sum(len(groups[index]) for index in ordered)
-        span_support = sum(
-            sum(item.end_m - item.start_m for item in groups[index])
-            for index in ordered
-        )
-        options.append(((support, span_support, -residual), ordered, spacing, residual))
-    if not options:
-        raise InsufficientObservationsError(
-            f"Could not associate {expected_count} equally spaced wall clusters."
-        )
-    _, selected, spacing, residual = max(options, key=lambda item: item[0])
-    return [groups[index] for index in selected], spacing, residual
 
 
 def _project(x, y, along, normal):
@@ -434,6 +520,401 @@ def _intersect_interval_sets(first, second):
             if high > low:
                 intersections.append((low, high))
     return _merge_intervals(intersections, 0.0)
+
+
+def _group_coverage(group, config):
+    return _merge_intervals(
+        [(item.start_m, item.end_m) for item in group],
+        config.max_unobserved_gap_m,
+    )
+
+
+def _interval_length(intervals):
+    return sum(high - low for low, high in intervals)
+
+
+def _model_signature(groups):
+    return tuple(
+        tuple(sorted(item.segment.observation_id for item in group))
+        for group in groups
+    )
+
+
+def _evaluate_wall_model(
+    groups, angle_deg, config, group_fits=None, orientation_pool=()
+):
+    """Score one observed equally spaced set using unique longitudinal support."""
+    if group_fits is not None and len(group_fits) != len(groups):
+        return None
+    if group_fits is None:
+        ordered = tuple(
+            sorted(groups, key=lambda group: _median([item.offset_m for item in group]))
+        )
+        ordered_fits = None
+    else:
+        aligned = sorted(
+            zip(groups, group_fits),
+            key=lambda item: _median([candidate.offset_m for candidate in item[0]]),
+        )
+        ordered = tuple(item[0] for item in aligned)
+        ordered_fits = tuple(item[1] for item in aligned)
+    if len(ordered) < 2 or any(not group for group in ordered):
+        return None
+    centers = [_median([item.offset_m for item in group]) for group in ordered]
+    spacings = [second - first for first, second in zip(centers, centers[1:])]
+    if any(spacing <= config.wall_cluster_tolerance_m for spacing in spacings):
+        return None
+    spacing = _median(spacings)
+    residual = math.sqrt(
+        sum((item - spacing) ** 2 for item in spacings) / len(spacings)
+    )
+    if max(abs(item - spacing) for item in spacings) > config.equal_spacing_tolerance_m:
+        return None
+
+    coverage_by_group = tuple(
+        _interval_length(_group_coverage(group, config)) for group in ordered
+    )
+    common = _group_coverage(ordered[0], config)
+    for group in ordered[1:]:
+        common = _intersect_interval_sets(common, _group_coverage(group, config))
+    common_coverage = _interval_length(common)
+    if common_coverage < config.min_common_span_m:
+        return None
+
+    spreads = []
+    spread_weights = []
+    for index, group in enumerate(ordered):
+        if group_fits is None:
+            errors = [
+                _axial_difference_deg(item.fit.direction_deg, angle_deg)
+                for item in group
+            ]
+        else:
+            errors = [
+                _axial_difference_deg(ordered_fits[index].direction_deg, angle_deg)
+            ]
+        spreads.append(_median(errors))
+        spread_weights.append(
+            min(coverage_by_group[index], config.max_orientation_weight_m)
+        )
+    orientation_spread = math.sqrt(
+        sum(weight * spread**2 for weight, spread in zip(spread_weights, spreads))
+        / max(sum(spread_weights), 1e-12)
+    )
+    spread_limit = (
+        config.max_model_orientation_spread_deg
+        if group_fits is not None
+        else config.orientation_tolerance_deg
+    )
+    if orientation_spread > spread_limit:
+        return None
+    orientation_quality = math.exp(
+        -orientation_spread / max(spread_limit, 0.1)
+    )
+    spacing_quality = math.exp(
+        -residual / max(config.equal_spacing_tolerance_m, 0.01)
+    )
+    # Each selected mode contributes its merged longitudinal coverage. Repeated
+    # overlapping frames therefore do not increase the model score; a partially
+    # viewed but repeated wall can still contribute independently of common span.
+    score = sum(coverage_by_group) * orientation_quality * spacing_quality
+    return _WallModelCandidate(
+        angle_deg=angle_deg % 180.0,
+        groups=ordered,
+        group_fits=ordered_fits,
+        spacing_m=spacing,
+        spacing_residual_m=residual,
+        common_intervals_m=tuple(common),
+        common_coverage_m=common_coverage,
+        coverage_by_group_m=coverage_by_group,
+        orientation_spread_deg=orientation_spread,
+        score=score,
+        orientation_pool=tuple(orientation_pool),
+    )
+
+
+def _spaced_group_models(groups, config):
+    """Generate observed arithmetic offset modes without a configured count."""
+    supported = [
+        group
+        for group in groups
+        if _interval_length(_group_coverage(group, config))
+        >= config.min_common_span_m
+    ]
+    ordered = sorted(
+        supported,
+        key=lambda group: (
+            _median([item.offset_m for item in group]),
+            min(item.segment.observation_id for item in group),
+        ),
+    )
+    centers = [_median([item.offset_m for item in group]) for group in ordered]
+    seen = set()
+    for first_index, second_index in itertools.combinations(range(len(ordered)), 2):
+        spacing = centers[second_index] - centers[first_index]
+        if spacing <= config.wall_cluster_tolerance_m:
+            continue
+        progression = [first_index, second_index]
+        initial_model = (ordered[first_index], ordered[second_index])
+        seen.add(_model_signature(initial_model))
+        yield initial_model
+        cursor = second_index
+        while True:
+            target = centers[cursor] + spacing
+            matches = []
+            for candidate_index in range(cursor + 1, len(ordered)):
+                difference = abs(centers[candidate_index] - target)
+                if centers[candidate_index] > target + config.equal_spacing_tolerance_m:
+                    break
+                if difference <= config.equal_spacing_tolerance_m:
+                    coverage = _interval_length(
+                        _group_coverage(ordered[candidate_index], config)
+                    )
+                    matches.append((difference, -coverage, candidate_index))
+            if not matches:
+                break
+            cursor = min(matches)[2]
+            progression.append(cursor)
+            for length in range(2, len(progression) + 1):
+                model = tuple(ordered[index] for index in progression[:length])
+                signature = _model_signature(model)
+                if signature not in seen:
+                    seen.add(signature)
+                    yield model
+
+
+def _candidate_is_equivalent(first, second, config):
+    """Collapse angle-grid duplicates while retaining distinct evidence families."""
+    if len(first.groups) != len(second.groups):
+        return False
+    if _axial_difference_deg(first.angle_deg, second.angle_deg) > 1.0:
+        return False
+    first_ids = {item.segment.observation_id for group in first.groups for item in group}
+    second_ids = {item.segment.observation_id for group in second.groups for item in group}
+    union = first_ids | second_ids
+    if not union or len(first_ids & second_ids) / len(union) < 0.7:
+        return False
+    first_offsets = [
+        _median([item.offset_m for item in group]) for group in first.groups
+    ]
+    second_offsets = [
+        _median([item.offset_m for item in group]) for group in second.groups
+    ]
+    return all(
+        abs(left - right) <= config.wall_cluster_tolerance_m
+        for left, right in zip(first_offsets, second_offsets)
+    )
+
+
+def _raise_if_partial_mode_is_ambiguous(fits, selected, config):
+    """Flag an alternative equal-spacing progression with incomplete coverage."""
+    selected_ids = {
+        item.segment.observation_id
+        for group in selected.groups
+        for item in group
+    }
+    selected_offsets = [
+        _median([item.offset_m for item in group]) for group in selected.groups
+    ]
+    angle = selected.angle_deg
+    aligned = [
+        item
+        for item in fits
+        if _axial_difference_deg(item[1].direction_deg, angle)
+        <= config.max_model_orientation_spread_deg
+    ]
+    all_groups = _cluster_offsets_bounded(
+        _build_candidates(aligned, angle, config),
+        config.wall_cluster_tolerance_m,
+    )
+    minimum_partial_extent = (
+        selected.common_coverage_m * config.partial_mode_min_extent_ratio
+    )
+    for group in all_groups:
+        group_ids = {item.segment.observation_id for item in group}
+        if (
+            group_ids & selected_ids
+            or len(group_ids) < config.partial_mode_min_observations
+        ):
+            continue
+        intervals = _group_coverage(group, config)
+        coverage = _interval_length(intervals)
+        longitudinal_extent = intervals[-1][1] - intervals[0][0]
+        if longitudinal_extent < minimum_partial_extent:
+            continue
+        offset = _median([item.offset_m for item in group])
+        if min(abs(offset - selected_offset) for selected_offset in selected_offsets) <= (
+            config.wall_cluster_tolerance_m
+        ):
+            continue
+        candidate_offsets = sorted((*selected_offsets, offset))
+        candidate_spacings = [
+            second - first
+            for first, second in zip(candidate_offsets, candidate_offsets[1:])
+        ]
+        if any(spacing <= config.wall_cluster_tolerance_m for spacing in candidate_spacings):
+            continue
+        candidate_spacing = _median(candidate_spacings)
+        if max(
+            abs(spacing - candidate_spacing) for spacing in candidate_spacings
+        ) <= config.equal_spacing_tolerance_m:
+            selected_summary = _wall_model_summary(selected)
+            selected_summary["candidate_type"] = "selected_wall_model"
+            partial_summary = {
+                "selected": False,
+                "candidate_type": "partial_offset_mode",
+                "row_direction_deg": angle,
+                "wall_count": len(candidate_offsets),
+                "row_spacing_m": candidate_spacing,
+                "normal_offset_m": offset,
+                "unique_coverage_m": coverage,
+                "longitudinal_extent_m": [
+                    intervals[0][0],
+                    intervals[-1][1],
+                ],
+                "observation_count": len(group_ids),
+                "support_discontinuous": len(intervals) > 1,
+            }
+            raise InsufficientObservationsError(
+                "Ambiguous field model: repeated observations support an additional "
+                f"partial equal-spacing offset mode near {offset:.3f} m, with "
+                f"{coverage:.2f} m observed across {longitudinal_extent:.2f} m.",
+                model_selection_candidates=[selected_summary, partial_summary],
+            )
+
+
+def _wall_model_summary(candidate, selected=False):
+    return {
+        "selected": bool(selected),
+        "row_direction_deg": candidate.angle_deg,
+        "wall_count": len(candidate.groups),
+        "row_spacing_m": candidate.spacing_m,
+        "spacing_residual_m": candidate.spacing_residual_m,
+        "common_coverage_m": candidate.common_coverage_m,
+        "orientation_spread_deg": candidate.orientation_spread_deg,
+        "score": candidate.score,
+        "walls": [
+            {
+                "normal_offset_m": _median([item.offset_m for item in group]),
+                "unique_coverage_m": candidate.coverage_by_group_m[index],
+                "observation_count": len(
+                    {item.segment.observation_id for item in group}
+                ),
+            }
+            for index, group in enumerate(candidate.groups)
+        ],
+    }
+
+
+def _select_wall_model(fits, config):
+    """Jointly select orientation and supported offset-mode count from evidence."""
+    ordered_fits = sorted(fits, key=lambda item: item[0].observation_id)
+    raw_candidates = {}
+    for family in _orientation_families(ordered_fits, config):
+        angle_deg = family.angle_deg
+        candidates = _build_candidates(family.members, angle_deg, config)
+        groups = _cluster_offsets_bounded(
+            candidates, config.wall_cluster_tolerance_m
+        )
+        for groups_for_model in _spaced_group_models(groups, config):
+            model = _evaluate_wall_model(
+                groups_for_model,
+                angle_deg,
+                config,
+                orientation_pool=family.members,
+            )
+            if model is None:
+                continue
+            signature = (round(angle_deg, 3), _model_signature(model.groups))
+            previous = raw_candidates.get(signature)
+            if previous is None or model.score > previous.score:
+                raw_candidates[signature] = model
+    if not raw_candidates:
+        raise InsufficientObservationsError(
+            "No orientation and equally spaced wall-mode model has the required "
+            "common observed coverage."
+        )
+
+    ranked_raw = sorted(
+        raw_candidates.values(), key=lambda item: (-item.score, item.angle_deg)
+    )
+    refinement_margin = max(
+        0.2, config.model_ambiguity_relative_tolerance * 4.0
+    )
+    raw_by_angle_and_count = {}
+    for candidate in ranked_raw:
+        key = (round(candidate.angle_deg, 3), len(candidate.groups))
+        raw_by_angle_and_count.setdefault(key, []).append(candidate)
+    refinement_candidates = []
+    for candidates_at_angle in raw_by_angle_and_count.values():
+        best_score = candidates_at_angle[0].score
+        refinement_candidates.extend(
+            candidate
+            for candidate in candidates_at_angle
+            if candidate.score >= best_score * (1.0 - refinement_margin)
+        )
+    refined_by_signature = {}
+    for raw in refinement_candidates:
+        try:
+            angle, groups, group_fits = _refine_wall_association(
+                raw.groups,
+                raw.angle_deg,
+                config,
+                candidate_pool=raw.orientation_pool,
+            )
+        except InsufficientObservationsError:
+            continue
+        refined = _evaluate_wall_model(
+            groups,
+            angle,
+            config,
+            group_fits,
+            orientation_pool=raw.orientation_pool,
+        )
+        if refined is None:
+            continue
+        signature = (round(refined.angle_deg, 3), _model_signature(refined.groups))
+        previous = refined_by_signature.get(signature)
+        if previous is None or refined.score > previous.score:
+            refined_by_signature[signature] = refined
+    if not refined_by_signature:
+        raise InsufficientObservationsError(
+            "All candidate wall models failed residual and coverage revalidation."
+        )
+
+    ranked = sorted(
+        refined_by_signature.values(),
+        key=lambda item: (-item.score, item.angle_deg, len(item.groups)),
+    )
+    distinct = []
+    for candidate in ranked:
+        if not any(
+            _candidate_is_equivalent(candidate, existing, config)
+            for existing in distinct
+        ):
+            distinct.append(candidate)
+    winner = distinct[0]
+    if len(distinct) > 1:
+        runner_up = distinct[1]
+        minimum_score = winner.score * (
+            1.0 - config.model_ambiguity_relative_tolerance
+        )
+        if runner_up.score >= minimum_score:
+            summaries = [
+                _wall_model_summary(candidate)
+                for candidate in (winner, runner_up)
+            ]
+            raise InsufficientObservationsError(
+                "Ambiguous field model: comparable orientation/count candidates "
+                f"remain ({summaries}).",
+                model_selection_candidates=summaries,
+            )
+    _raise_if_partial_mode_is_ambiguous(fits, winner, config)
+    summaries = tuple(
+        _wall_model_summary(candidate, selected=(index == 0))
+        for index, candidate in enumerate(distinct[:5])
+    )
+    return winner, summaries
 
 
 def _point_coverage_intervals(points, along, maximum_gap_m):
@@ -517,22 +998,38 @@ def _classified_endpoint_claim(
             or float(outside_depth) - float(inside_depth) < MIN_DEPTH_BOUNDARY_M
         ):
             continue
-        # Consume the mask decision recorded with the evidence. An authoritative
-        # OpenCV decision must not be replaced by the pure-Python approximation
-        # here, because the two can disagree exactly on a hue threshold.
-        if item.inside_is_target is not None and item.outside_is_target is not None:
-            inside_decision = item.inside_is_target
-            outside_decision = item.outside_is_target
+        if item.mask_source is None:
+            # Compatibility for older evidence that predates mask-decision
+            # provenance. New evidence must retain and consume its original
+            # decision rather than being reclassified from RGB samples.
+            has_target_transition = (
+                requests_color_mask(inside_rgb) is True
+                and requests_color_mask(outside_rgb) is False
+            )
         else:
-            inside_decision = requests_color_mask(inside_rgb)
-            outside_decision = requests_color_mask(outside_rgb)
-        if inside_decision is not True or outside_decision is not False:
+            has_target_transition = (
+                item.inside_is_target is True and item.outside_is_target is False
+            )
+        if not has_target_transition:
             continue
         offset = item.odom_xyz_m[0] * normal[0] + item.odom_xyz_m[1] * normal[1]
         if abs(offset - normal_offset_m) > endpoint_candidate_tolerance_m:
             continue
         s_value = item.odom_xyz_m[0] * along[0] + item.odom_xyz_m[1] * along[1]
-        if abs(s_value - extreme_s_m) > endpoint_candidate_tolerance_m:
+        # Candidate-to-support alignment is a strict 2D gate, separate from the
+        # looser per-candidate uncertainty tolerance. Axial and lateral error
+        # both matter when assigning a boundary to this support endpoint.
+        support_alignment_tolerance_m = min(
+            endpoint_candidate_tolerance_m,
+            endpoint_support_consistency_tolerance_m,
+        )
+        if abs(s_value - extreme_s_m) > support_alignment_tolerance_m:
+            continue
+        support_alignment_error_m = math.hypot(
+            s_value - extreme_s_m,
+            offset - normal_offset_m,
+        )
+        if support_alignment_error_m > support_alignment_tolerance_m:
             continue
         # A reported physical edge cannot sit well inside the continuously
         # observed wall support. Permit only a small penetration explained by
@@ -644,6 +1141,7 @@ def _wall_estimate(
     endpoint_candidate_tolerance_m=0.15,
     endpoint_support_consistency_tolerance_m=0.1,
     max_unobserved_gap_m=0.75,
+    endpoint_evidence_items=None,
 ):
     theta = math.radians(angle_deg)
     along = math.sin(theta), math.cos(theta)
@@ -665,16 +1163,17 @@ def _wall_estimate(
     coverage = _merge_intervals(observed_intervals, max_unobserved_gap_m)
     supported_start = min(interval[0] for interval in coverage)
     supported_end = max(interval[1] for interval in coverage)
-    has_classified_evidence = any(
-        item.segment.endpoint_evidence for item in group
-    )
-    start_claim = end_claim = None
-    if has_classified_evidence:
+    if endpoint_evidence_items is None:
         endpoint_items = [
             evidence
             for item in group
             for evidence in item.segment.endpoint_evidence
         ]
+    else:
+        endpoint_items = list(endpoint_evidence_items)
+    has_classified_evidence = bool(endpoint_items)
+    start_claim = end_claim = None
+    if has_classified_evidence:
         start_claim = _classified_endpoint_claim(
             endpoint_items,
             along,
@@ -801,24 +1300,19 @@ def estimate_field(
         except InsufficientObservationsError:
             continue
         fits.append((segment, fit))
-    if len(fits) < config.expected_wall_count:
+    if len(fits) < 2:
         raise InsufficientObservationsError(
-            f"Expected {config.expected_wall_count} wall clusters, but only "
-            f"{len(fits)} line segments were usable."
+            f"At least two usable line segments are required; found {len(fits)}."
         )
 
-    angle, orientation_members = _select_orientation(fits, config)
-    candidates = _build_candidates(orientation_members, angle, config)
-    groups = _cluster_offsets_bounded(candidates, config.wall_cluster_tolerance_m)
-    selected_groups, row_spacing, spacing_residual = _choose_equal_spaced_clusters(
-        groups, config.expected_wall_count, config.equal_spacing_tolerance_m
-    )
-    # Short camera views carry noisy direction estimates. Refit each associated
-    # wall using its full surveyed span, then re-filter and re-bound the accepted
-    # observations against the refined wall lines.
-    angle, selected_groups, group_fits = _refine_wall_association(
-        selected_groups, angle, config
-    )
+    selected_model, model_summaries = _select_wall_model(fits, config)
+    angle = selected_model.angle_deg
+    selected_groups = list(selected_model.groups)
+    group_fits = list(selected_model.group_fits or ())
+    if len(group_fits) != len(selected_groups):
+        raise InsufficientObservationsError(
+            "Selected wall model is missing its refined line fits."
+        )
     ordered = sorted(
         zip(selected_groups, group_fits),
         key=lambda item: _median([candidate.offset_m for candidate in item[0]]),
@@ -854,6 +1348,11 @@ def estimate_field(
     theta = math.radians(angle)
     along = math.sin(theta), math.cos(theta)
     normal = math.cos(theta), -math.sin(theta)
+    endpoint_evidence_items = tuple(
+        evidence
+        for segment in dataset.segments
+        for evidence in segment.endpoint_evidence
+    )
     wall_estimates = tuple(
         _wall_estimate(
             group,
@@ -865,6 +1364,7 @@ def estimate_field(
                 config.endpoint_support_consistency_tolerance_m
             ),
             max_unobserved_gap_m=config.max_unobserved_gap_m,
+            endpoint_evidence_items=endpoint_evidence_items,
         )
         for group, offset, group_fit in zip(selected_groups, wall_offsets, group_fits)
     )
@@ -898,7 +1398,11 @@ def estimate_field(
         anchor_s * along[1] + lane_offsets[0] * normal[1],
     )
     selected_candidates = [item for group in selected_groups for item in group]
-    residual_weights = [fit.inlier_count for fit in group_fits]
+    unique_wall_coverage = [
+        _interval_length(wall.observed_coverage_intervals_m)
+        for wall in wall_estimates
+    ]
+    residual_weights = [max(coverage, 1e-9) for coverage in unique_wall_coverage]
     total_residual_weight = sum(residual_weights)
     mean_residual = sum(
         fit.rmse_m * weight
@@ -914,9 +1418,10 @@ def estimate_field(
     spacing_quality = math.exp(
         -spacing_residual / max(config.equal_spacing_tolerance_m, 0.01)
     )
-    support_quality = min(
-        1.0, len(selected_candidates) / (config.expected_wall_count * 5.0)
-    )
+    support_quality = sum(
+        min(1.0, coverage / max(2.0 * config.min_common_span_m, 1e-9))
+        for coverage in unique_wall_coverage
+    ) / len(unique_wall_coverage)
     confidence = (
         fit_quality
         * orientation_quality
@@ -945,4 +1450,5 @@ def estimate_field(
         common_coverage_m=common_span,
         overlap_fraction=overlap_fraction,
         confidence=confidence,
+        model_selection_candidates=model_summaries,
     )

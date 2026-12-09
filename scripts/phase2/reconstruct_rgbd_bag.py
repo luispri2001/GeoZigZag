@@ -954,6 +954,7 @@ def main():
                 "counts": dict(counts),
                 "coordinate_frame": f"local {ODOM_FRAME} XY; no georeferencing",
                 "internal_origin_wgs84": [0.0, 0.0],
+                "model_selection_candidates": list(exc.model_selection_candidates),
             }
         except Exception as exc:
             result = {

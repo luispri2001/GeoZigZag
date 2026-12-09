@@ -102,6 +102,59 @@ class CoverageAPI(unittest.TestCase):
         self.assertEqual(result["rows"], 5)
         self.assertAlmostEqual(result["metrics"]["average_row_length_m"], 13.5, places=2)
 
+    def test_anchored_lane_parameters_flow_through_http_and_cli_config(self):
+        field_xy_points = [(-3, 0), (5, 0), (5, 40), (-3, 40)]
+        walls_xy = [[(x, 5), (x, 35)] for x in (0, 1, 2)]
+        payload = {
+            "vertices": [xy_to_ll(x, y, 42, -5) for x, y in field_xy_points],
+            "row_spacing_m": 1,
+            "point_spacing_m": 1,
+            "row_direction_deg": 0,
+            "row_anchor": xy_to_ll(0.5, 20, 42, -5),
+            "lane_count": 2,
+            "crop_walls": [
+                [xy_to_ll(x, y, 42, -5) for x, y in wall]
+                for wall in walls_xy
+            ],
+            "robot": {
+                "kind": "differential",
+                "clearance_m": 0.4,
+                "headland_m": 2,
+            },
+        }
+        wire_payload = json.loads(json.dumps(payload))
+        expected = coverage_request(wire_payload)
+        status, body = self.request("POST", "/api/coverage", json.dumps(wire_payload))
+
+        self.assertEqual(status, 200, body.decode())
+        self.assertEqual(json.loads(body)["waypoints"], expected["waypoints"])
+        self.assertEqual(json.loads(body)["rows"], 2)
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder, "anchored.json")
+            output = Path(folder, "run")
+            config.write_text(json.dumps(wire_payload))
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "geozigzag.coverage_cli",
+                    "--config",
+                    str(config),
+                    "--out",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(Path(output, "plan.json").read_text())
+            request = json.loads(Path(output, "request.json").read_text())
+            self.assertEqual(plan["waypoints"], expected["waypoints"])
+            self.assertEqual(plan["rows"], 2)
+            self.assertEqual(request["row_anchor"], wire_payload["row_anchor"])
+            self.assertEqual(request["lane_count"], 2)
+            self.assertEqual(request["crop_walls"], wire_payload["crop_walls"])
+
     def test_invalid_requests_and_unknown_route(self):
         for body, content_type in [
             ("broken", "application/json"),
