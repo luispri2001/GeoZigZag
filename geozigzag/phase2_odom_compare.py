@@ -271,6 +271,7 @@ def compare_odometry_streams(
     tf_topic: str = "/tf",
     tf_static_topic: str = "/tf_static",
     sync_tolerance_ns: int = 100_000_000,
+    time_window_ns: tuple[int, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read bag odometry and TF streams and compare frames, extrinsics, and trajectories."""
     import rosbag2_py
@@ -279,6 +280,13 @@ def compare_odometry_streams(
     from rclpy.time import Time
     from rosidl_runtime_py.utilities import get_message
     from tf2_ros import Buffer
+
+    win_lo: int | None = None
+    win_hi: int | None = None
+    if time_window_ns is not None:
+        win_lo, win_hi = int(time_window_ns[0]), int(time_window_ns[1])
+        if win_lo >= win_hi:
+            raise ValueError("time_window_ns must have start_ns < end_ns.")
 
     storage_uri = _db3_storage_uri(bag_path)
     reader = rosbag2_py.SequentialReader()
@@ -294,6 +302,12 @@ def compare_odometry_streams(
     child_frame_ids: dict[str, Counter] = defaultdict(Counter)
     tf_poses: dict[tuple[str, str, int], tuple[float, float, float, float, float, float, float]] = {}
     tf_edges: Counter = Counter()
+    static_tf_deferred: list[Any] = []
+    dynamic_tf_edges: set[tuple[str, str]] = set()
+    preferred_dynamic_edges = {
+        ("zed_camera_center", "zed_left_camera_frame"),
+        ("zed_camera_center", "zed_right_camera_frame"),
+    }
 
     target_topics = {
         t for t in (primary_topic, wheel_topic, zed_topic, tf_topic, tf_static_topic)
@@ -308,15 +322,18 @@ def compare_odometry_streams(
         msg = deserialize_message(raw, msg_classes[topic])
         if topic == tf_static_topic:
             for tr in msg.transforms:
-                tf_buffer.set_transform_static(tr, "odom_compare")
+                static_tf_deferred.append(tr)
                 tf_edges[(tr.header.frame_id, tr.child_frame_id, "static")] += 1
         elif topic == tf_topic:
             for tr in msg.transforms:
                 tf_buffer.set_transform(tr, "odom_compare")
                 tf_frame = str(tr.header.frame_id)
                 tf_child = str(tr.child_frame_id)
+                dynamic_tf_edges.add((tf_frame, tf_child))
                 tf_edges[(tf_frame, tf_child, "dynamic")] += 1
                 stamp = _header_ns(tr.header)
+                if win_lo is not None and not (win_lo <= stamp < win_hi):
+                    continue
                 tf_poses[(tf_frame, tf_child, stamp)] = (
                     float(tr.transform.translation.x),
                     float(tr.transform.translation.y),
@@ -327,12 +344,15 @@ def compare_odometry_streams(
                     float(tr.transform.rotation.w),
                 )
         else:
+            stamp = _header_ns(msg.header)
+            if win_lo is not None and not (win_lo <= stamp < win_hi):
+                continue
             p = msg.pose.pose.position
             q = msg.pose.pose.orientation
             frame_ids[topic][str(msg.header.frame_id)] += 1
             child_frame_ids[topic][str(msg.child_frame_id)] += 1
             raw_streams[topic].append({
-                "timestamp_ns": _header_ns(msg.header),
+                "timestamp_ns": stamp,
                 "frame_id": str(msg.header.frame_id),
                 "child_frame_id": str(msg.child_frame_id),
                 "x_m": float(p.x),
@@ -344,6 +364,12 @@ def compare_odometry_streams(
                 "vy_mps": float(msg.twist.twist.linear.y),
                 "wz_radps": float(msg.twist.twist.angular.z),
             })
+
+    for tr in static_tf_deferred:
+        edge = (str(tr.header.frame_id), str(tr.child_frame_id))
+        if edge in dynamic_tf_edges and edge in preferred_dynamic_edges:
+            continue
+        tf_buffer.set_transform_static(tr, "odom_compare")
 
     # Discover static extrinsics relative to base_link / base_footprint
     extrinsics: dict[str, Any] = {}
@@ -507,6 +533,7 @@ def compare_odometry_streams(
         "primary_topic": primary_topic,
         "wheel_topic": wheel_topic,
         "zed_topic": zed_topic,
+        "time_window_ns": [win_lo, win_hi] if win_lo is not None and win_hi is not None else None,
         "alignment": {
             "common_t0_ns": common_t0_ns,
             "synchronized_common_t0": synchronized_common_t0,

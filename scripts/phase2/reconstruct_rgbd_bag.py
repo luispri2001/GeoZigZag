@@ -48,6 +48,12 @@ ODOM_FRAME = os.environ.get("GEOZIGZAG_ODOM_FRAME", "odom")
 TF_CACHE_SECONDS = float(os.environ.get("GEOZIGZAG_TF_CACHE_SECONDS", "3600.0"))
 RGBD_SYNC_TOLERANCE_NS = int(os.environ.get("GEOZIGZAG_RGBD_SYNC_TOLERANCE_NS", "0"))
 CAMERA_INFO_TOLERANCE_NS = int(os.environ.get("GEOZIGZAG_CAMERA_INFO_TOLERANCE_NS", "0"))
+# Optional independent reconstruction interval "start_ns,end_ns" (header stamps, start inclusive,
+# end exclusive). Frames outside are skipped and counted; TF/odometry remain loaded unmodified.
+_TIME_WINDOW_RAW = os.environ.get("GEOZIGZAG_TIME_WINDOW_NS", "").strip()
+TIME_WINDOW_NS = tuple(int(v) for v in _TIME_WINDOW_RAW.split(",")) if _TIME_WINDOW_RAW else None
+if TIME_WINDOW_NS is not None and (len(TIME_WINDOW_NS) != 2 or TIME_WINDOW_NS[0] >= TIME_WINDOW_NS[1]):
+    raise SystemExit("GEOZIGZAG_TIME_WINDOW_NS must be 'start_ns,end_ns' with start < end.")
 SEGMENTATION_MODE = os.environ.get("GEOZIGZAG_SEGMENTATION_MODE", "hsv").strip().lower()
 INTERNAL_ANCHOR_WGS84 = (0.0, 0.0)  # API compatibility only; this is not a geographic origin.
 MAX_LINE_MODELS_PER_FRAME = 8
@@ -458,6 +464,73 @@ def validate_camera_info_series(records_by_stamp, topic):
     }
 
 
+# --- TF static/dynamic conflict policy -------------------------------------------
+# The ZED wrapper publishes zed_camera_center -> zed_{left,right}_camera_frame both on
+# /tf (continuous, header stamps) and on /tf_static (latched, republished on node restart).
+# Loading the static copy into a tf2 buffer after the dynamic history erases that history,
+# so for these known duplicated edges the dynamic source is authoritative. Any *other*
+# edge published on both topics is an unexplained conflict and fails closed.
+TF_DYNAMIC_PREFERRED_EDGES = frozenset({
+    ("zed_camera_center", "zed_left_camera_frame"),
+    ("zed_camera_center", "zed_right_camera_frame"),
+})
+
+
+def _transform_pose(transform):
+    t = transform.transform.translation
+    q = transform.transform.rotation
+    return (float(t.x), float(t.y), float(t.z)), (float(q.x), float(q.y), float(q.z), float(q.w))
+
+
+def tf_transform_difference(a, b):
+    (ta, qa), (tb, qb) = _transform_pose(a), _transform_pose(b)
+    dot = abs(sum(x * y for x, y in zip(qa, qb)))
+    dot = min(1.0, dot / max(math.sqrt(sum(x * x for x in qa)) * math.sqrt(sum(y * y for y in qb)), 1e-12))
+    return {
+        "translation_delta_xyz_m": [tb[i] - ta[i] for i in range(3)],
+        "translation_delta_norm_m": math.sqrt(sum((tb[i] - ta[i]) ** 2 for i in range(3))),
+        "rotation_delta_deg": math.degrees(2.0 * math.acos(dot)),
+    }
+
+
+def resolve_tf_static_dynamic_conflicts(static_transforms, dynamic_edges, preferred_edges=TF_DYNAMIC_PREFERRED_EDGES):
+    """Split deferred static transforms into those to load and those superseded by dynamic data.
+
+    dynamic_edges maps (parent, child) -> {"first": TransformStamped, "count": int}.
+    Returns (static_to_apply, conflict_records). Unknown static/dynamic conflicts raise.
+    """
+    to_apply, grouped = [], {}
+    for transform in static_transforms:
+        edge = (transform.header.frame_id, transform.child_frame_id)
+        if edge not in dynamic_edges:
+            to_apply.append(transform)
+        else:
+            grouped.setdefault(edge, []).append(transform)
+    unexpected = sorted(edge for edge in grouped if edge not in preferred_edges)
+    if unexpected:
+        raise RuntimeError(
+            "Unresolved /tf vs /tf_static conflict on edges not covered by the explicit policy: "
+            + ", ".join(f"{p}->{c}" for p, c in unexpected)
+        )
+    records = []
+    for edge, statics in sorted(grouped.items()):
+        dynamic = dynamic_edges[edge]
+        records.append({
+            "parent": edge[0],
+            "child": edge[1],
+            "policy": "dynamic_preferred_known_zed_duplicate_edge",
+            "selected_source": "/tf",
+            "discarded_source": "/tf_static",
+            "dynamic_message_count": int(dynamic["count"]),
+            "static_message_count_discarded": len(statics),
+            "static_header_ns": [header_ns(item.header) for item in statics],
+            "static_translation_xyz_m": list(_transform_pose(statics[0])[0]),
+            "dynamic_first_translation_xyz_m": list(_transform_pose(dynamic["first"])[0]),
+            "difference_static_to_dynamic": tf_transform_difference(statics[0], dynamic["first"]),
+        })
+    return to_apply, records
+
+
 def project_pixel_to_odom(pixel_uv, depth_m, camera_info, rotation, translation):
     u, v = (int(value) for value in pixel_uv)
     fx, fy = float(camera_info["K"][0]), float(camera_info["K"][4])
@@ -790,6 +863,8 @@ def main():
     odom_samples = []
     odom_child_counts = Counter()
     tf_counts = Counter()
+    dynamic_tf_edges = {}
+    static_tf_deferred = []
     odom_frame_pairs = Counter()
     camera_info_by_topic = {RGB_INFO_TOPIC: {}, DEPTH_INFO_TOPIC: {}}
     camera_info_counts = Counter()
@@ -799,11 +874,16 @@ def main():
             msg = deserialize_message(raw, tf_cls)
             for transform in msg.transforms:
                 tf_buffer.set_transform(transform, "offline_recorded_bag")
+                edge = (transform.header.frame_id, transform.child_frame_id)
+                dynamic_tf_edges[edge] = dynamic_tf_edges.get(edge) or {"first": transform, "count": 0}
+                dynamic_tf_edges[edge]["count"] += 1
                 tf_counts[(transform.header.frame_id, transform.child_frame_id, "dynamic")] += 1
         elif topic == TF_STATIC_TOPIC:
             msg = deserialize_message(raw, tf_static_cls)
             for transform in msg.transforms:
-                tf_buffer.set_transform_static(transform, "offline_recorded_bag")
+                # Deferred: a static republication of an edge that is also dynamic would
+                # otherwise wipe that edge's dynamic history inside the tf2 buffer.
+                static_tf_deferred.append(transform)
                 tf_counts[(transform.header.frame_id, transform.child_frame_id, "static")] += 1
         elif topic == ODOM_TOPIC:
             msg = deserialize_message(raw, odom_cls)
@@ -837,6 +917,10 @@ def main():
             record = camera_info_record(deserialize_message(raw, depth_info_cls))
             camera_info_by_topic[DEPTH_INFO_TOPIC][record["header_ns"]] = record
             camera_info_counts[DEPTH_INFO_TOPIC] += 1
+
+    static_to_apply, tf_conflicts = resolve_tf_static_dynamic_conflicts(static_tf_deferred, dynamic_tf_edges)
+    for transform in static_to_apply:
+        tf_buffer.set_transform_static(transform, "offline_recorded_bag")
 
     # Validate calibration from this rosbag. An optional bag-gate report can add an
     # independent acceptance record, but is not required for replaying a new bag.
@@ -971,6 +1055,9 @@ def main():
         rgb_encodings[str(rgb_msg.encoding)] += 1
         depth_encodings[str(depth_msg.encoding)] += 1
         counts["paired_frames"] += 1
+        if TIME_WINDOW_NS is not None and not (TIME_WINDOW_NS[0] <= t < TIME_WINDOW_NS[1]):
+            counts["excluded_outside_time_window"] += 1
+            return
         rgb_info_frame = _lookup_camera_info(
             camera_info_by_topic[RGB_INFO_TOPIC], rgb_info_stamps, t, CAMERA_INFO_TOLERANCE_NS
         )
@@ -1221,6 +1308,8 @@ def main():
         "tf_edge_counts": [{"parent": p, "child": c, "kind": kind, "count": n} for (p, c, kind), n in sorted(tf_counts.items())],
         "rgb_depth_header_pairing": "exact-stamp dictionary pairing" if RGBD_SYNC_TOLERANCE_NS == 0 else f"nearest-stamp 1-to-1 pairing within {RGBD_SYNC_TOLERANCE_NS} ns",
         "camera_info_header_pairing": "exact timestamp match per paired RGB-D frame" if CAMERA_INFO_TOLERANCE_NS == 0 else f"latest CameraInfo not later than the image, within {CAMERA_INFO_TOLERANCE_NS} ns",
+        "tf_static_dynamic_conflicts": tf_conflicts,
+        "time_window_ns": list(TIME_WINDOW_NS) if TIME_WINDOW_NS is not None else None,
         "camera_info_calibration": {
             "policy": "each RGB-D frame is projected with the CameraInfo in force at its own header stamp (never a future one); frames whose RGB and depth CameraInfo differ are dropped and counted",
             "limits": camera_info_limits(),

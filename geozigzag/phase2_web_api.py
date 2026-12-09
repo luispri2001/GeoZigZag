@@ -16,6 +16,8 @@ DEFAULT_PHASE2_RUNS_DIR = Path.home() / ".local/share/geozigzag/phase2/artifacts
 ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "topdown_png": ("visualizations/topdown_reconstruction.png", "image/png"),
     "topdown_svg": ("visualizations/topdown_reconstruction.svg", "image/svg+xml"),
+    "experimental_topdown_png": ("visualizations/topdown_experimental_mission.png", "image/png"),
+    "experimental_topdown_svg": ("visualizations/topdown_experimental_mission.svg", "image/svg+xml"),
     "odometry_png": ("odometry/odometry_comparison.png", "image/png"),
     "sample_rgbd_png": ("visualizations/sample_rgbd_panels.png", "image/png"),
     "report_md": ("FIELD_EVALUATION_REPORT.md", "text/markdown; charset=utf-8"),
@@ -147,6 +149,8 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             "physical_robot_accessed": bool(manifest.get("physical_robot_accessed", False)),
             "has_geometry": geom_path.is_file(),
             "has_mission": mission_path.is_file(),
+            "has_experimental_mission": (run_dir / "planning" / "experimental_mission_candidate.json").is_file(),
+            "has_parameter_summary": (run_dir / "planning" / "parameter_summary.json").is_file(),
             "assets": assets,
         }
         items.append((mtime_ns, run_id, summary))
@@ -171,6 +175,15 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
     odometry_comparison = _read_json_optional(run_dir / "odometry" / "odometry_comparison.json")
     odom_recon_comparison = _read_json_optional(run_dir / "odometry" / "odom_reconstruction_comparison.json")
     frame_processing = _read_json_optional(run_dir / "reconstruction" / "frame_processing.json")
+    parameter_summary = _read_json_optional(run_dir / "planning" / "parameter_summary.json")
+    experimental_mission_candidate = _read_json_optional(run_dir / "planning" / "experimental_mission_candidate.json")
+    experimental_parameter_completion = _read_json_optional(
+        run_dir / "planning" / "experimental_parameter_completion.json"
+    )
+    experimental_mission_comparison = _read_json_optional(
+        run_dir / "odometry" / "experimental_mission_comparison.json"
+    )
+    odometry_validity = _read_json_optional(run_dir / "odometry" / "odometry_validity.json")
 
     observation_points_xy = _load_observation_xy(run_dir / "reconstruction" / "observations.jsonl")
     trajectory_xy: list[list[float]] = []
@@ -216,6 +229,11 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         "observation_points_xy": observation_points_xy,
         "trajectory_xy": trajectory_xy,
         "parameters_by_status": parameters_by_status,
+        "parameter_summary": parameter_summary,
+        "experimental_mission_candidate": experimental_mission_candidate,
+        "experimental_parameter_completion": experimental_parameter_completion,
+        "experimental_mission_comparison": experimental_mission_comparison,
+        "odometry_validity": odometry_validity,
         "available_assets": available_assets,
     }
 

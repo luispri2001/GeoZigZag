@@ -346,6 +346,9 @@ def _reconstruction_environment(env: dict[str, str], config: dict[str, Any]) -> 
         env["GEOZIGZAG_RGBD_SYNC_TOLERANCE_NS"] = str(int(recon["rgbd_sync_tolerance_ns"]))
     if recon.get("camera_info_tolerance_ns") is not None:
         env["GEOZIGZAG_CAMERA_INFO_TOLERANCE_NS"] = str(int(recon["camera_info_tolerance_ns"]))
+    window = recon.get("time_window_ns")
+    if window:
+        env["GEOZIGZAG_TIME_WINDOW_NS"] = f"{int(window[0])},{int(window[1])}"
     seg = recon.get("segmentation", {})
     if isinstance(seg, dict):
         if seg.get("mode"):
@@ -550,11 +553,17 @@ def _run_field_survey_stages(
     from .phase2_field_planner import estimate_field_geometry, plan_mission_from_geometry
     from .phase2_field_report import generate_field_evaluation_report
     from .phase2_odom_compare import compare_odometry_streams, render_odometry_comparison_plot
+    from .phase2_parameter_completion import (
+        build_parameter_summary,
+        complete_parameters_and_plan_experimental_mission,
+    )
     from .phase2_visualization import render_sample_rgbd_panels, render_topdown_reconstruction
 
     topics = config.get("topics", {})
     odom_dir = run_dir / "odometry"
     odom_dir.mkdir(parents=True, exist_ok=True)
+    raw_window = config.get("reconstruction", {}).get("time_window_ns")
+    time_window_ns = (int(raw_window[0]), int(raw_window[1])) if raw_window else None
     odom_report, odom_series = compare_odometry_streams(
         source_bag,
         primary_topic=str(topics.get("odom", "/wildboar2/odom")),
@@ -562,6 +571,7 @@ def _run_field_survey_stages(
         zed_topic=str(topics.get("zed_odom", "/wildboar2/zed/odom")),
         tf_topic=str(topics.get("tf", "/tf")),
         tf_static_topic=str(topics.get("tf_static", "/tf_static")),
+        time_window_ns=time_window_ns,
     )
     odom_json_path = odom_dir / "odometry_comparison.json"
     odom_png_path = odom_dir / "odometry_comparison.png"
@@ -659,7 +669,185 @@ def _run_field_survey_stages(
         }
         final_status = str(field_result["status"])
 
+    param_summary = build_parameter_summary(
+        geom_result,
+        frame_data,
+        config,
+        odom_poses=primary_raw_poses,
+        observations_jsonl=obs_jsonl,
+        complete_missing=False,
+    )
+    param_summary_path = planning_dir / "parameter_summary.json"
+    write_json_new(param_summary_path, param_summary)
+    stages["planner"]["parameter_summary"] = str(param_summary_path)
+
     viz_dir = run_dir / "visualizations"
+    if config.get("planning", {}).get("complete_experimental_mission", False):
+        exp_res = complete_parameters_and_plan_experimental_mission(
+            geom_result,
+            frame_data,
+            config,
+            odom_poses=primary_raw_poses,
+            observations_jsonl=obs_jsonl,
+        )
+        exp_comp_path = planning_dir / "experimental_parameter_completion.json"
+        write_json_new(exp_comp_path, exp_res["parameter_completion"])
+        exp_stage: dict[str, Any] = {
+            "status": exp_res["status"],
+            "validation_status": exp_res["validation_status"],
+            "execution_authorized": False,
+            "parameter_completion": str(exp_comp_path),
+            "mandatory_parameter_counts": exp_res["parameter_completion"]["mandatory_parameter_counts"],
+            "assumed_parameter_count": len(exp_res["parameter_completion"]["assumed_parameters"]),
+        }
+        if exp_res["status"] in ("PLANNED", "EXPERIMENTAL_PLANNED"):
+            exp_req = planning_dir / "experimental_planner_request.json"
+            exp_resp = planning_dir / "experimental_planner_response.json"
+            exp_cand = planning_dir / "experimental_mission_candidate.json"
+            write_json_new(exp_req, exp_res["planner_request"])
+            write_json_new(exp_resp, exp_res["planner_response"])
+            write_json_new(exp_cand, exp_res["mission_candidate"])
+            banner = (
+                "UNVALIDATED EXPERIMENTAL PROPOSAL — OFFLINE EVALUATION ONLY"
+                if exp_res["validation_status"] != "validated_offline_proposal"
+                else "OFFLINE SURVEY PROPOSAL — EXECUTION DISABLED"
+            )
+            exp_viz = render_topdown_reconstruction(
+                out_dir=viz_dir,
+                frame_processing=frame_data,
+                field_result=exp_res,
+                observations_jsonl=obs_jsonl,
+                odom_poses=primary_raw_poses,
+                odom_comparison_series=odom_series,
+                out_stem="topdown_experimental_mission",
+                banner_text=banner,
+            )
+            exp_stage.update({
+                "planner_request": str(exp_req),
+                "planner_response": str(exp_resp),
+                "mission_candidate": str(exp_cand),
+                "waypoint_count": exp_res["mission_candidate"]["waypoint_count"],
+                "route_length_m": exp_res["mission_candidate"]["route_length_m"],
+                "minimum_wall_clearance_m": exp_res["mission_candidate"]["minimum_wall_clearance_m"],
+                **exp_viz,
+            })
+
+            # Compare experimental parameter completion & mission across all usable odometry sources
+            exp_sources: dict[str, Any] = {
+                "primary_odom": {
+                    "topic": str(topics.get("odom", "/wildboar2/odom")),
+                    "status": exp_res["status"],
+                    "validation_status": exp_res["validation_status"],
+                    "automatic_geometry_status": exp_res["automatic_geometry_status"],
+                    "mandatory_parameter_counts": exp_res["parameter_completion"]["mandatory_parameter_counts"],
+                    "parameters": {
+                        k: {
+                            "automatic_estimate": v["automatic_estimate"],
+                            "automatic_provenance": v["automatic_provenance"],
+                            "final_value": v["final_value"],
+                            "final_provenance": v["final_provenance"],
+                        }
+                        for k, v in exp_res["parameter_completion"]["parameters"].items()
+                        if v["mandatory"]
+                    },
+                    "waypoint_count": exp_res["mission_candidate"]["waypoint_count"],
+                    "route_length_m": exp_res["mission_candidate"]["route_length_m"],
+                    "minimum_wall_clearance_m": exp_res["mission_candidate"]["minimum_wall_clearance_m"],
+                    "topdown_png": exp_viz["topdown_png"],
+                }
+            }
+            t0_ns = odom_report.get("alignment", {}).get("common_t0_ns")
+            primary_ref = None
+            if primary_raw_poses:
+                primary_ref = next(
+                    (p for p in primary_raw_poses if t0_ns is None or p["timestamp_ns"] >= t0_ns),
+                    primary_raw_poses[0],
+                )
+            for src_key, topic_key, default_topic in (
+                ("wheel_odom", "wheel_odom", "/wildboar2/wheel/odometry"),
+                ("zed_odom", "zed_odom", "/wildboar2/zed/odom"),
+            ):
+                src_dir = odom_dir / "reconstructions" / src_key
+                fp_file = src_dir / "frame_processing.json"
+                if not fp_file.is_file():
+                    continue
+                sub_fd = json.loads(fp_file.read_text(encoding="utf-8"))
+                sub_obs = src_dir / "observations.jsonl"
+                sub_topic = str(topics.get(topic_key, default_topic))
+                aligned_pts = odom_series.get("aligned_streams", {}).get(src_key, [])
+                if aligned_pts and primary_ref is not None:
+                    x0 = float(primary_ref["x_m"])
+                    y0 = float(primary_ref["y_m"])
+                    yaw0 = float(primary_ref["yaw_rad"])
+                    c0, s0 = math.cos(yaw0), math.sin(yaw0)
+                    sub_poses = [
+                        {
+                            "x_m": x0 + c0 * float(p["x_m"]) - s0 * float(p["y_m"]),
+                            "y_m": y0 + s0 * float(p["x_m"]) + c0 * float(p["y_m"]),
+                            "yaw_rad": yaw0 + float(p["yaw_rad"]),
+                        }
+                        for p in aligned_pts
+                    ]
+                else:
+                    sub_poses = [
+                        {"x_m": float(rec["transform_translation_odom"][0]), "y_m": float(rec["transform_translation_odom"][1]), "yaw_rad": 0.0}
+                        for rec in sub_fd.get("frame_records", [])
+                        if isinstance(rec.get("transform_translation_odom"), (list, tuple))
+                        and len(rec["transform_translation_odom"]) >= 2
+                    ] or odom_series.get("raw_streams", {}).get(sub_topic, [])
+                sub_geom = estimate_field_geometry(
+                    sub_fd,
+                    config=config,
+                    observations_jsonl=sub_obs,
+                    odom_poses=sub_poses,
+                )
+                sub_exp = complete_parameters_and_plan_experimental_mission(
+                    sub_geom,
+                    sub_fd,
+                    config,
+                    odom_poses=sub_poses,
+                    observations_jsonl=sub_obs,
+                )
+                sub_entry: dict[str, Any] = {
+                    "topic": sub_topic,
+                    "status": sub_exp["status"],
+                    "validation_status": sub_exp["validation_status"],
+                    "automatic_geometry_status": sub_exp["automatic_geometry_status"],
+                    "mandatory_parameter_counts": sub_exp["parameter_completion"]["mandatory_parameter_counts"],
+                    "assumed_parameters": sub_exp["parameter_completion"]["assumed_parameters"],
+                    "parameters": {
+                        k: {
+                            "automatic_estimate": v["automatic_estimate"],
+                            "automatic_provenance": v["automatic_provenance"],
+                            "final_value": v["final_value"],
+                            "final_provenance": v["final_provenance"],
+                        }
+                        for k, v in sub_exp["parameter_completion"]["parameters"].items()
+                        if v["mandatory"]
+                    },
+                }
+                if sub_exp["status"] in ("PLANNED", "EXPERIMENTAL_PLANNED"):
+                    sub_viz = render_topdown_reconstruction(
+                        out_dir=viz_dir,
+                        frame_processing=sub_fd,
+                        field_result=sub_exp,
+                        observations_jsonl=sub_obs,
+                        odom_poses=sub_poses,
+                        out_stem=f"topdown_experimental_{src_key}",
+                        banner_text=f"UNVALIDATED EXPERIMENTAL PROPOSAL ({src_key}) — OFFLINE ONLY",
+                    )
+                    sub_entry.update({
+                        "waypoint_count": sub_exp["mission_candidate"]["waypoint_count"],
+                        "route_length_m": sub_exp["mission_candidate"]["route_length_m"],
+                        "minimum_wall_clearance_m": sub_exp["mission_candidate"]["minimum_wall_clearance_m"],
+                        **sub_viz,
+                    })
+                exp_sources[src_key] = sub_entry
+            exp_cmp_path = odom_dir / "experimental_mission_comparison.json"
+            write_json_new(exp_cmp_path, {"sources": exp_sources})
+            exp_stage["experimental_mission_comparison"] = str(exp_cmp_path)
+        stages["experimental_mission"] = exp_stage
+
     viz_paths = render_topdown_reconstruction(
         out_dir=viz_dir,
         frame_processing=frame_data,
@@ -758,6 +946,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip multi-odometry RGB-D re-projection comparison in field_survey mode.",
     )
     parser.add_argument(
+        "--time-window-ns",
+        help="Optional header timestamp interval 'start_ns,end_ns' for independent segmented reconstruction.",
+    )
+    parser.add_argument(
+        "--complete-experimental-mission", action="store_true",
+        help="Complete unavailable parameters provisionally and export an unvalidated offline experimental mission proposal.",
+    )
+    parser.add_argument(
         "--execute", action="store_true",
         help="Build an isolated Gazebo overlay, run disarmed preflight, then wait for the controller ARM handshake.",
     )
@@ -774,6 +970,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.segmentation_mode is not None:
         config.setdefault("reconstruction", {}).setdefault("segmentation", {})["mode"] = args.segmentation_mode
+    if args.time_window_ns is not None:
+        parts = [int(v.strip()) for v in str(args.time_window_ns).split(",")]
+        if len(parts) != 2 or parts[0] >= parts[1]:
+            raise ValueError("--time-window-ns must be 'start_ns,end_ns' with start_ns < end_ns.")
+        config.setdefault("reconstruction", {})["time_window_ns"] = parts
+    if args.complete_experimental_mission:
+        config.setdefault("planning", {})["complete_experimental_mission"] = True
 
     pipeline_mode = str(config.get("experiment", {}).get("pipeline_mode", "nominal_pilot"))
     execution_cfg = config.get("execution", {})
@@ -863,6 +1066,8 @@ def main(argv: list[str] | None = None) -> int:
             env["GEOZIGZAG_EXPECTED_BAG_SHA256"] = str(expected_db3_sha)
         if config.get("source", {}).get("bag_gate"):
             env["GEOZIGZAG_BAG_GATE"] = str(Path(config["source"]["bag_gate"]).expanduser().resolve())
+        if pipeline_mode == "field_survey":
+            env.setdefault("GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR", "0")
         print("[phase2] Replaying RGB-D, odometry, and recorded TF from the configured rosbag.", flush=True)
         reconstruct = _run_logged(
             [sys.executable, str(root / "scripts" / "phase2" / "reconstruct_rgbd_bag.py")],

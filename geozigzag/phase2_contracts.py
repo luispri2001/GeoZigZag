@@ -13,6 +13,54 @@ from pathlib import Path
 from typing import Any
 
 PARAMETER_STATUSES = {"detected", "inferred", "configured"}
+SURVEY_PARAMETER_STATUSES = {"detected", "inferred", "missing", "assumed", "manual", "configured"}
+
+
+def _build_parameter_record(
+    value: Any,
+    status: str,
+    source: str,
+    *,
+    allowed_statuses: set[str],
+    method: str | None = None,
+    uncertainty: Any | None = None,
+    units: str | None = None,
+    coordinate_frame: str | None = None,
+    validation_status: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    if status not in allowed_statuses:
+        raise ValueError(f"Parameter status must be one of {sorted(allowed_statuses)}.")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("Parameter source must be a non-empty string.")
+    if isinstance(value, bool):
+        raise ValueError("Parameter value must be a finite number or a non-empty string.")
+    if value is None:
+        if status != "missing":
+            raise ValueError("Parameter value must be a finite number or a non-empty string.")
+    else:
+        if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+            raise ValueError("Parameter value must be finite.")
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("Parameter value must not be empty.")
+    result: dict[str, Any] = {"value": value, "status": status, "source": source}
+    if method:
+        result["method"] = method
+    if uncertainty is not None:
+        if isinstance(uncertainty, bool) or not isinstance(uncertainty, (int, float)):
+            raise ValueError("Parameter uncertainty must be a finite non-negative number.")
+        if not math.isfinite(float(uncertainty)) or uncertainty < 0:
+            raise ValueError("Parameter uncertainty must be a finite non-negative number.")
+        result["uncertainty"] = float(uncertainty)
+    if units is not None:
+        result["units"] = str(units)
+    if coordinate_frame is not None:
+        result["coordinate_frame"] = str(coordinate_frame)
+    if validation_status is not None:
+        result["validation_status"] = str(validation_status)
+    if reason is not None:
+        result["reason"] = str(reason)
+    return result
 
 
 def parameter_record(
@@ -23,27 +71,42 @@ def parameter_record(
     method: str | None = None,
     uncertainty: Any | None = None,
 ) -> dict[str, Any]:
-    """Return a JSON-ready parameter with explicit data/config provenance."""
-    if status not in PARAMETER_STATUSES:
-        raise ValueError(f"Parameter status must be one of {sorted(PARAMETER_STATUSES)}.")
-    if not isinstance(source, str) or not source.strip():
-        raise ValueError("Parameter source must be a non-empty string.")
-    if isinstance(value, bool) or value is None:
-        raise ValueError("Parameter value must be a finite number or a non-empty string.")
-    if isinstance(value, (int, float)) and not math.isfinite(float(value)):
-        raise ValueError("Parameter value must be finite.")
-    if isinstance(value, str) and not value.strip():
-        raise ValueError("Parameter value must not be empty.")
-    result: dict[str, Any] = {"value": value, "status": status, "source": source}
-    if method:
-        result["method"] = method
-    if uncertainty is not None:
-        if isinstance(uncertainty, bool) or not isinstance(uncertainty, (int, float)):
-            raise ValueError("Parameter uncertainty must be a finite non-negative number.")
-        if not math.isfinite(float(uncertainty)) or uncertainty < 0:
-            raise ValueError("Parameter uncertainty must be a finite non-negative number.")
-        result["uncertainty"] = float(uncertainty)
-    return result
+    """Return a strict JSON-ready parameter with validated detected/inferred/configured provenance."""
+    return _build_parameter_record(
+        value,
+        status,
+        source,
+        allowed_statuses=PARAMETER_STATUSES,
+        method=method,
+        uncertainty=uncertainty,
+    )
+
+
+def survey_parameter_record(
+    value: Any,
+    status: str,
+    source: str,
+    *,
+    method: str | None = None,
+    uncertainty: Any | None = None,
+    units: str | None = None,
+    coordinate_frame: str | None = None,
+    validation_status: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Return a JSON-ready experimental survey parameter supporting missing/assumed/manual provenance."""
+    return _build_parameter_record(
+        value,
+        status,
+        source,
+        allowed_statuses=SURVEY_PARAMETER_STATUSES,
+        method=method,
+        uncertainty=uncertainty,
+        units=units,
+        coordinate_frame=coordinate_frame,
+        validation_status=validation_status,
+        reason=reason,
+    )
 
 
 def sha256_file(path: Path) -> str:

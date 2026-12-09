@@ -1,0 +1,140 @@
+# GeoZigZag Phase 2 — Backend & Perception to Web UI Handoff (Codex Frontend Contract)
+
+Date: 2026-12-09  
+Branch: `phase2/reusable-pipeline`  
+Worktree: `/home/robotica/.codex/worktrees/phase2-sensorless-execution/GeoZigZag`  
+Artifacts root: `/home/robotica/.local/share/geozigzag/phase2/artifacts`
+
+---
+
+## 1. Ownership Split
+
+- **Backend / Offline Perception / Odometry / Planner (completed here):** rosbag validation, variable `CameraInfo` association, `/tf` vs `/tf_static` conflict resolution, odometry validity & segmentation, 3-odometry comparison, local-metric wall estimation with partial-result preservation, autonomous parameter summary/completion, HTTP API data exposure (`geozigzag/phase2_web_api.py`, `geozigzag/web_server.py`).
+- **Frontend (Codex scope tomorrow, `web/`):** rosbag selection UI, offline processing trigger UI (when wired), interactive parameter review/editing table (`detected` / `inferred` / `assumed` / `manual` / `missing` / `configured`), confirmation gating, and local-metric mission visualization. No `web/` files were modified in this branch update.
+
+---
+
+## 2. Offline Pipeline Commands, Flags & Exit Codes
+
+### Full field-survey pipeline
+```bash
+source /opt/ros/humble/setup.bash
+python3 -m geozigzag.phase2_pipeline \
+  --config configs/phase2_wildboar2_survey.json \
+  --bag /path/to/rosbag_dir \
+  --out /path/to/new_output_dir \
+  [--time-window-ns START_NS,END_NS] \
+  [--complete-experimental-mission] \
+  [--segmentation-mode {hsv,height_band,hsv_and_height,hsv_or_height}] \
+  [--row-direction-deg {auto|<deg>}] \
+  [--skip-odom-recon-compare]
+```
+Shell wrapper for Jetson / local Wildboar 2 bags:
+```bash
+bash scripts/phase2/run_wildboar2_pipeline.sh --bag /path/to/rosbag_dir [--time-window-ns ...] [--complete-experimental-mission]
+```
+- **Output directory guard:** refuses to overwrite an existing non-empty `--out` directory (`FileExistsError`).
+- **Execution guard:** `--execute` is hard-blocked on any `real_robot` or `field_survey` configuration (exits `2`).
+- **Preliminary estimator optimization:** in `field_survey` mode, `GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR=0` is set by default so `reconstruct_rgbd_bag.py` skips the unused combinatorial `estimate_field()` pass and runs `estimate_field_geometry()` directly.
+- **Process exit codes:**
+  - `0`: completed (`PLAN_READY_EXECUTION_DISABLED` or `PASS`), OR clean geometric/clearance abstention (`ABSTAINED_*`). Partial parameters, visualizations, and experimental proposals (if `--complete-experimental-mission` was supplied) are still emitted cleanly on `ABSTAINED_*`.
+  - `2`: fatal input/calibration/TF error (`FAILED`) or blocked `--execute` safety refusal.
+
+### Standalone odometry validity & segmentation analyzer (read-only)
+```bash
+python3 scripts/phase2/analyze_odom_validity.py \
+  --bag /path/to/rosbag_dir \
+  --out /path/to/odometry_validity_dir
+```
+Generates `odometry_validity.json`, `odometry_validity_timeline.csv`, and `odometry_validity.png`, listing valid intervals per source and non-bridged `segments` (`start_ns`, `end_ns`) ready to pass into `--time-window-ns`.
+
+---
+
+## 3. Run Artifact Directory Layout
+
+Under `<output_root>/<run_name>/` (`discover_phase2_runs` discovers any folder up to depth 4 containing `manifest.json`):
+
+- `manifest.json`: run metadata, `status`, `source.db3_sha256`, safety flags (`gnss_used: false`, `physical_robot_accessed: false`, `ground_truth_used_as_reconstruction_or_planner_input: false`), per-stage statuses (`reconstruction`, `odometry_comparison`, `planner`, `mission_export`, `experimental_mission`, `visualization`, `report`).
+- `configuration.json`: exact resolved config snapshot.
+- `reconstruction/`:
+  - `frame_processing.json`: per-frame ledger, `counts`, `tf_edge_counts`, `tf_static_dynamic_conflicts`, `time_window_ns`, `camera_info_calibration` (calibration table, transitions, transition drop count), `observation_records`.
+  - `observations.jsonl`: projected 3D points per line cluster (`points_odom_xyz_m`).
+  - `reconstruction_preliminary.json`: auxiliary ledger (`status: "skipped_by_env"` in `field_survey`).
+- `odometry/`:
+  - `odometry_comparison.json` & `odometry_comparison.png`: `base_link`-equivalent SE(2)-aligned trajectory metrics (`primary_odom`, `wheel_odom`, `zed_odom`) + `/tf` consistency residual, scoped to `time_window_ns` when set.
+  - `odom_reconstruction_comparison.json`: independent automatic geometry comparison across `primary_odom`, `wheel_odom`, and `zed_odom`, with per-source artifacts in `odometry/reconstructions/{wheel_odom,zed_odom}/`.
+  - `experimental_mission_comparison.json`: when `--complete-experimental-mission` is set, compares completed parameter tables and offline experimental missions across all three odometry sources.
+  - `odometry_validity.json` *(optional, present when produced alongside run)*: kinematic plausibility & multi-source consistency segments.
+- `planning/`:
+  - `parameter_summary.json`: **always emitted** (even on `ABSTAINED_*`); standardized parameter table with provenance (`detected` / `inferred` / `missing` / `assumed` / `manual` / `configured`), uncertainty, units, coordinate frame, and `mandatory_parameter_counts`.
+  - `field_geometry.json`: emitted only when `estimate_field_geometry` returns `GEOMETRY_READY`.
+  - `mission_candidate.json`, `planner_request.json`, `planner_response.json`: emitted only when automatic `plan_mission_from_geometry` returns `PLANNED`.
+  - `abstention_report.json`: emitted on `ABSTAINED_*`; includes `"partial_estimates"` preserving all partial orientation families, wall candidates, spacings, and trajectory summary.
+  - `experimental_parameter_completion.json`, `experimental_planner_request.json`, `experimental_planner_response.json`, `experimental_mission_candidate.json`: emitted when `--complete-experimental-mission` succeeds (`status: "EXPERIMENTAL_PLANNED"` or `"PLANNED"`), always flagging `execution_authorized: false`, `gnss_used: false`, `requires_operator_confirmation: true`, and full `assumed_parameters` rationales.
+- `visualizations/`:
+  - `topdown_reconstruction.png`, `topdown_reconstruction.svg`
+  - `sample_rgbd_panels.png`
+  - `topdown_experimental_mission.png`, `topdown_experimental_mission.svg` *(when `--complete-experimental-mission` plans a route)*
+  - `topdown_experimental_{wheel_odom,zed_odom}.{png,svg}` *(per-source comparison plots)*
+- `FIELD_EVALUATION_REPORT.md`: human-readable summary in Spanish.
+
+---
+
+## 4. Parameter Specification, Units, Coordinate Frames & Provenance
+
+All geometric planning coordinates are **local metric XY in the rosbag `odom` frame (`units="m"`)**. Never treat them as WGS84/GNSS. Bearings (`row_direction_deg`) are in `[0, 180)` degrees **clockwise from local `+Y`**, matching `geozigzag.field_survey.geography.row_basis`: `along = (sin θ, cos θ)`, `normal = (cos θ, -sin θ)`.
+
+### Six Mandatory Planning Parameters (`planning/parameter_summary.json -> parameters.<name>`)
+
+| Parameter | Meaning | Units | Frame | Typical Automatic Source |
+|---|---|---|---|---|
+| `row_direction_deg` | Axial row bearing (`[0, 180)`) | `deg` | `odom` | Parallel line orientation consensus (or trajectory chord fallback as `inferred`) |
+| `row_spacing_m` | Navigable inter-lane distance | `m` | `odom` | Equal-spacing clusters (`detected`) or median navigable macro-wall gap (`inferred`/`assumed`) |
+| `lane_count` | Navigable interior lanes (`>= 1`) | `count` | `odom` | `wall_count - 1` (`inferred`) or trajectory/macro-wall lateral extent (`assumed`) |
+| `row_length_m` | Common longitudinal pass length (`common_longitudinal_extent_m` companion `[s_lo, s_hi]`) | `m` | `odom` | Intersection of wall `s_interval_m` (`detected`/`inferred`) or clipped pose span (`assumed`) |
+| `row_anchor_xy_odom_m` | Centerline point `[x_m, y_m]` of lane 0 (`s_mid`) | `m` | `odom` | Midpoint of first wall corridor (`inferred`) or centered on surveyed footprint (`assumed`) |
+| `headland_m` | Turning clearance beyond row ends | `m` | `odom` | **Always `missing` from perception**; populated as `configured` (`complete_missing=False`) or `assumed` (`complete_missing=True`) |
+
+Additional planner/robot settings included with `mandatory: false`, `final_provenance: "configured"`: `clearance_m` (`m`), `lateral_field_margin_m` (`m`), `point_spacing_m` (`m`), `wheelbase_m` (`m`), `max_steering_deg` (`deg`), `robot_kind` (`"differential"` | `"ackermann"`), `start_corner` (`"nw"` | `"ne"` | `"sw"` | `"se"`).
+
+### Six-Class Provenance Taxonomy & Validation Separation
+
+- **Legacy strict contract (`geozigzag/phase2_contracts.py::parameter_record`):** strictly restricted to `{"detected", "inferred", "configured"}` inside `field_geometry.json`, `mission_candidate.json`, and `parameters_by_status`. Passing `"assumed"` or `None` to `parameter_record` raises `ValueError`.
+- **Extended survey parameter schema (`survey_parameter_record` & `parameter_summary.json`):** supports `{"detected", "inferred", "missing", "assumed", "manual", "configured"}`.
+- Every entry in `parameter_summary.json` exposes:
+  - `automatic_estimate`, `automatic_provenance` (`detected` | `inferred` | `missing`), `automatic_uncertainty`, `automatic_source`
+  - `final_value`, `final_provenance`, `overridden_or_assumed`, `validation_status`
+  - `assumption_record` *(non-null whenever `final_provenance == "assumed"`)*: `{parameter, assumed_value, units, reason_selected, why_not_estimated_automatically, expected_mission_impact}`.
+
+---
+
+## 5. Partial Results & UI Confirmation Requirements
+
+1. **Always inspect `parameter_summary` even when `manifest.status` is `ABSTAINED_*`:** individual useful estimates (e.g., `row_direction_deg`, partial `row_spacing_m`, `row_length_m`, plus `partial_estimates.trajectory_summary` and `abstention_report.diagnostics.orientation_families`) are preserved so the UI can pre-fill fields instead of showing a blank form.
+2. **Never disguise assumptions as measurements:** visually distinguish `detected` (green), `inferred` (blue/amber), `assumed` (warning badge with tooltip displaying `assumption_record.why_not_estimated_automatically`), `manual` (operator badge), and `missing` (required input prompt).
+3. **Confirmation gate before validated planning:** any mission using `assumed` or `missing` mandatory parameters **must** remain labeled `unvalidated_experimental_proposal` (`requires_operator_confirmation: true`) until the operator explicitly confirms or edits each missing/assumed mandatory parameter (updating provenance to `manual` or operator-confirmed before treating the plan as ready for dry-run / future Phase 3 evaluation).
+4. **Hard safety invariants:** `execution_authorized` is always `false`, `gnss_used` is always `false`, and `clearance_m` safety guards remain active on every replan (`ABSTAINED_CLEARANCE_UNSAFE` must be displayed cleanly, never bypassed).
+
+---
+
+## 6. HTTP Backend API Contract (`geozigzag/phase2_web_api.py` & `geozigzag/web_server.py`)
+
+| Method & Route | Request / Query | Response & Status Codes |
+|---|---|---|
+| `GET /api/phase2/runs` | — | `200`: `{"runs": [{run_id, task_id, pipeline_mode, status, source_rosbag, gnss_used, physical_robot_accessed, has_geometry, has_mission, has_experimental_mission, has_parameter_summary, assets}], "count": N}` |
+| `GET /api/phase2/runs/<run_id>` | Path param `run_id` (`^[A-Za-z0-9._-]+$`) | `200`: `{run_id, gnss_used: false, physical_robot_accessed: false, execution_authorized: false, manifest, configuration, geometry_model, mission_candidate, abstention_report, odometry_comparison, odom_reconstruction_comparison, frame_summary, observation_points_xy, trajectory_xy, parameters_by_status, parameter_summary, experimental_mission_candidate, experimental_parameter_completion, experimental_mission_comparison, odometry_validity, available_assets}` (`400` invalid id, `404` unknown id) |
+| `GET /api/phase2/runs/<run_id>/asset/<asset_key>` | Allowlisted `asset_key`: `topdown_png`, `topdown_svg`, `experimental_topdown_png`, `experimental_topdown_svg`, `odometry_png`, `sample_rgbd_png`, `report_md` | `200`: binary/markdown payload (`Cache-Control: no-store`); `400` traversal/invalid id; `404` unknown key or absent asset |
+| `POST /api/phase2/plan` | JSON `{run_id?, geometry_model?, config?, overrides?}` (`overrides` allowed: `row_direction_deg`, `row_spacing_m`, `clearance_m`, `headland_m`, `point_spacing_m`, `lateral_field_margin_m`, `wheelbase_m`, `max_steering_deg`, `robot_kind`, `start_corner`) | `200`: `{gnss_used: false, physical_robot_accessed: false, execution_authorized: false, status ("PLANNED" \| "ABSTAINED_CLEARANCE_UNSAFE" \| "ABSTAINED_PLANNER_INFEASIBLE"), geometry_model, mission_candidate, parameters_by_status}`; `400` bad input/missing geometry; `404` unknown `run_id` |
+| `POST /api/coverage/local` | JSON `{vertices_xy, row_spacing_m, point_spacing_m, row_direction_deg?, start_corner?, row_anchor_xy?, lane_count?, crop_walls_xy?, frame_id?, robot?}` | `200`: direct local metric plan (`frame_id: "odom"`, `gnss_used: false`, `waypoints[]`, `row_paths_xy[]`, `headland_paths_xy[]`, `minimum_wall_clearance_m`); `400` validation/infeasibility error |
+
+- **Top-level run status enum (`manifest.status`):** `RUNNING`, `PLAN_READY_EXECUTION_DISABLED`, `ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY`, `ABSTAINED_ORIENTATION_AMBIGUOUS`, `ABSTAINED_SPACING_INCONSISTENT`, `ABSTAINED_INSUFFICIENT_COMMON_SUPPORT`, `ABSTAINED_CLEARANCE_UNSAFE`, `ABSTAINED_PLANNER_INFEASIBLE`, `FAILED`.
+- **`stages.experimental_mission.status`:** `EXPERIMENTAL_PLANNED`, `PLANNED`, `ABSTAINED_CLEARANCE_UNSAFE`, `ABSTAINED_PLANNER_INFEASIBLE`.
+
+---
+
+## 7. Future Acquisition Modes (Architecture Roadmap — Not Yet Implemented)
+
+The backend contract above (`run_id` artifacts + `parameter_summary.json` + operator overrides) is structured to support three acquisition workflows in the web interface:
+1. **Mode 1 — Import existing rosbag (available now via CLI):** operator selects an immutable rosbag (and optional `odometry_validity` segment / `--time-window-ns`), triggering offline reconstruction + parameter extraction + UI review.
+2. **Mode 2 — UI-triggered manual survey recording (future):** UI starts/stops a read-only `ros2 bag record` session on `/wildboar2/*` perception/odom/TF topics while operator teleoperates manually (no autonomous motion commands from GeoZigZag), then immediately runs Mode 1's pipeline on the recorded bag.
+3. **Mode 3 — Stationary multisensor snapshot (future):** while robot is stationary before entering rows, capture a short burst (`~2–5 s`) of RGB-D + TF + IMU + odometry, extract visible row orientation, local inter-wall spacing, and lane-0 lateral offset from the single viewpoint, mark unobserved longitudinal length / lane count / headland as `missing`, and let the operator complete them in the UI before generating an operator-confirmed local mission.

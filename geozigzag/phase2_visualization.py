@@ -38,7 +38,9 @@ def _format_parameter_summary(field_result: dict[str, Any], frame_processing: di
         f"RGB-D paired: {counts.get('paired_frames', 0)} | TF ok: {counts.get('tf_resolved_frames', 0)} | Line obs: {counts.get('observations', 0)}",
         f"Seg mode: {frame_processing.get('segmentation_mode', 'hsv')} | Frame: {frame_processing.get('odom_frame', 'odom')}",
     ]
-    if status != "PLANNED":
+    mission = field_result.get("mission_candidate") or field_result.get("experimental_mission_candidate")
+    geom = field_result.get("geometry_model")
+    if status not in ("PLANNED", "EXPERIMENTAL_PLANNED") or not geom:
         reason = field_result.get("reason") or "No valid field geometry"
         lines.append(f"Reason: {reason[:120]}")
         families = field_result.get("diagnostics", {}).get("orientation_families", [])
@@ -47,21 +49,39 @@ def _format_parameter_summary(field_result: dict[str, Any], frame_processing: di
             lines.append(f"Orientation families: {fam_str}")
         return "\n".join(lines)
 
-    geom = field_result["geometry_model"]
     params = geom["parameters_by_status"]
     det = params.get("detected", {})
-    inf = params.get("inferred", {})
     cfg = params.get("configured", {})
 
     lines.append("")
-    lines.append("DETECTED (from RGB-D + TF):")
-    if "row_direction_deg" in det:
-        unc = det["row_direction_deg"].get("uncertainty")
-        unc_txt = f" ± {unc:.2f}°" if unc is not None else ""
-        lines.append(f"  row_direction: {det['row_direction_deg']['value']:.2f}°{unc_txt}")
-    if "row_spacing_m" in det:
-        unc = det["row_spacing_m"].get("uncertainty", 0.0)
-        lines.append(f"  row_spacing: {det['row_spacing_m']['value']:.3f} m (±{unc:.3f} m)")
+    prov = geom.get("wall_provenance")
+    is_provisional = prov == "provisional_from_completed_parameters"
+    header = "PROVISIONAL COMPLETED GEOMETRY:" if is_provisional else "DETECTED (from RGB-D + TF):"
+    lines.append(header)
+    if is_provisional:
+        dir_unc = geom.get("row_direction_uncertainty_deg")
+        unc_txt = f" ± {dir_unc:.2f}°" if dir_unc is not None else ""
+        dir_prov = geom.get("row_direction_status", "completed")
+        lines.append(f"  row_direction: {geom['row_direction_deg']:.2f}°{unc_txt} ({dir_prov})")
+        sp_prov = (
+            (mission or {}).get("parameter_summary", {})
+            .get("parameters", {})
+            .get("row_spacing_m", {})
+            .get("final_provenance", "completed")
+        )
+        lines.append(f"  row_spacing: {geom['row_spacing_m']:.3f} m ({sp_prov})")
+    else:
+        if "row_direction_deg" in det:
+            unc = det["row_direction_deg"].get("uncertainty")
+            unc_txt = f" ± {unc:.2f}°" if unc is not None else ""
+            lines.append(f"  row_direction: {det['row_direction_deg']['value']:.2f}°{unc_txt}")
+        elif "row_direction_deg" in geom:
+            lines.append(f"  row_direction: {geom['row_direction_deg']:.2f}°")
+        if "row_spacing_m" in det:
+            unc = det["row_spacing_m"].get("uncertainty", 0.0)
+            lines.append(f"  row_spacing: {det['row_spacing_m']['value']:.3f} m (±{unc:.3f} m)")
+        elif "row_spacing_m" in geom:
+            lines.append(f"  row_spacing: {geom['row_spacing_m']:.3f} m (assumed/completed)")
     lines.append(f"  walls: {geom['wall_count']} @ offsets {[round(w['offset_m'], 3) for w in geom['walls']]}")
     lines.append(f"  endpoints_all_observed: {geom['endpoints_all_observed']}")
 
@@ -77,11 +97,10 @@ def _format_parameter_summary(field_result: dict[str, Any], frame_processing: di
         f"  clearance={cfg['clearance_m']['value']} m, headland={cfg['headland_m']['value']} m, "
         f"step={cfg['point_spacing_m']['value']} m"
     )
-    mission = field_result.get("mission_candidate")
     if mission:
         lines.append(
-            f"MISSION: {mission['waypoint_count']} waypoints, length={mission['route_length_m']:.2f} m, "
-            f"min_wall_clr={mission['minimum_wall_clearance_m']:.3f} m"
+            f"MISSION ({mission.get('validation_status', 'offline')}): {mission['waypoint_count']} wps, "
+            f"len={mission['route_length_m']:.2f} m, min_clr={mission['minimum_wall_clearance_m']:.3f} m"
         )
     return "\n".join(lines)
 
@@ -94,6 +113,8 @@ def render_topdown_reconstruction(
     observations_jsonl: Path | None = None,
     odom_poses: list[dict[str, float]] | None = None,
     odom_comparison_series: dict[str, Any] | None = None,
+    out_stem: str = "topdown_reconstruction",
+    banner_text: str | None = None,
 ) -> dict[str, str]:
     """Render cenital PNG and SVG plots of trajectory, RGB-D observations, walls, and mission."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -138,19 +159,38 @@ def render_topdown_reconstruction(
                     color=color, linestyle=":", linewidth=1.3, alpha=0.85, label=label,
                 )
 
-    # 3. Reconstructed walls, lanes, and GeoZigZag mission
+    # 2b. Unvalidated raw candidate crop walls when planning used completed/provisional walls
+    diag_cands = field_result.get("diagnostics", {}).get("detected_candidate_walls") or []
+    for idx, cw in enumerate(diag_cands):
+        ends = cw.get("endpoints_xy_odom_m")
+        if ends and len(ends) == 2:
+            ax.plot(
+                [ends[0][0], ends[1][0]],
+                [ends[0][1], ends[1][1]],
+                color="#78716c",
+                linestyle=":",
+                linewidth=1.5,
+                alpha=0.8,
+                label="Raw candidate wall clusters (unvalidated)" if idx == 0 else None,
+            )
+
+    # 3. Reconstructed (or provisional planning) walls, lanes, and GeoZigZag mission
     geom = field_result.get("geometry_model")
     if geom:
+        is_provisional_walls = geom.get("wall_provenance") == "provisional_from_completed_parameters"
         emitted_wall_labels: set[str] = set()
         for w in geom.get("walls", []):
             (x0, y0), (x1, y1) = w["endpoints_xy_odom_m"]
             statuses = w.get("endpoint_status", ["inferred", "inferred"])
             all_obs = statuses == ["observed", "observed"]
-            wall_label = (
-                "Reconstructed wall (observed ends)"
-                if all_obs
-                else "Reconstructed wall (inferred ends)"
-            )
+            if is_provisional_walls:
+                wall_label = "Provisional crop walls (completed parameters)"
+            else:
+                wall_label = (
+                    "Reconstructed wall (observed ends)"
+                    if all_obs
+                    else "Reconstructed wall (inferred ends)"
+                )
             if wall_label in emitted_wall_labels:
                 plot_label = None
             else:
@@ -158,27 +198,27 @@ def render_topdown_reconstruction(
                 plot_label = wall_label
             ax.plot(
                 [x0, x1], [y0, y1],
-                color="#b91c1c",
+                color="#b91c1c" if not is_provisional_walls else "#c2410c",
                 linestyle="-" if all_obs else "--",
-                linewidth=2.5,
+                linewidth=2.3,
                 label=plot_label,
             )
             for (ex, ey), st in (((x0, y0), statuses[0]), ((x1, y1), statuses[1])):
                 if st == "observed":
                     ax.scatter([ex], [ey], color="#b91c1c", marker="o", s=45, zorder=6)
                 else:
-                    ax.scatter([ex], [ey], facecolors="none", edgecolors="#b91c1c", marker="D", s=45, zorder=6)
+                    ax.scatter([ex], [ey], facecolors="none", edgecolors="#b91c1c" if not is_provisional_walls else "#c2410c", marker="D", s=45, zorder=6)
             mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
             ax.annotate(f"W{w['wall_index']} ({w['offset_m']:.2f}m)", (mx, my), fontsize=8, color="#7f1d1d", xytext=(4, 4), textcoords="offset points")
 
-    mission = field_result.get("mission_candidate")
+    mission = field_result.get("mission_candidate") or field_result.get("experimental_mission_candidate")
     if mission:
         for idx, path in enumerate(mission.get("row_paths_odom_m", [])):
             if len(path) >= 2:
                 ax.plot(
                     [p[0] for p in path], [p[1] for p in path],
                     color="#0284c7", linestyle="-.", linewidth=1.8,
-                    label="Inferred navigation lanes" if idx == 0 else None,
+                    label="Inferred/completed navigation lanes" if idx == 0 else None,
                 )
         wps = mission.get("waypoints", [])
         if wps:
@@ -197,16 +237,23 @@ def render_topdown_reconstruction(
     if handles:
         ax.legend(loc="upper right", fontsize=8, framealpha=0.9)
 
+    if banner_text:
+        fig.text(
+            0.5, 0.985, banner_text,
+            ha="center", va="top", fontsize=9.5, fontweight="bold", color="#7f1d1d",
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "#fef2f2", "edgecolor": "#dc2626"},
+        )
+
     summary_text = _format_parameter_summary(field_result, frame_processing)
     fig.text(
         0.02, 0.015, summary_text,
         ha="left", va="bottom", fontsize=8, family="monospace",
         bbox={"boxstyle": "round,pad=0.45", "facecolor": "#f8fafc", "edgecolor": "#94a3b8"},
     )
-    fig.tight_layout(rect=(0, 0.22, 1, 1))
+    fig.tight_layout(rect=(0, 0.22, 1, 0.94 if banner_text else 1))
 
-    png_path = out_dir / "topdown_reconstruction.png"
-    svg_path = out_dir / "topdown_reconstruction.svg"
+    png_path = out_dir / f"{out_stem}.png"
+    svg_path = out_dir / f"{out_stem}.svg"
     fig.savefig(png_path)
     fig.savefig(svg_path, format="svg")
     plt.close(fig)
@@ -307,6 +354,12 @@ def render_sample_rgbd_panels(
         target_stamp_list = sorted(target_rgb_set)
 
     tf_buffer = Buffer(cache_time=Duration(seconds=3600.0))
+    static_tf_deferred: list[Any] = []
+    dynamic_tf_edges: set[tuple[str, str]] = set()
+    preferred_dynamic_edges = {
+        ("zed_camera_center", "zed_left_camera_frame"),
+        ("zed_camera_center", "zed_right_camera_frame"),
+    }
     rgb_selected: dict[int, Any] = {}
     depth_selected: dict[int, Any] = {}
     rgb_matches: dict[int, tuple[int, int, Any]] = {}
@@ -320,10 +373,11 @@ def render_sample_rgbd_panels(
         msg = deserialize_message(raw, classes[topic])
         if topic == tf_static_topic:
             for tr in msg.transforms:
-                tf_buffer.set_transform_static(tr, "viz")
+                static_tf_deferred.append(tr)
         elif topic == tf_topic:
             for tr in msg.transforms:
                 tf_buffer.set_transform(tr, "viz")
+                dynamic_tf_edges.add((str(tr.header.frame_id), str(tr.child_frame_id)))
         elif topic == rgb_info_topic:
             t = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
             if not info_by_ns or t in target_rgb_set or any(abs(t - tt) <= tol_ns for tt in target_stamp_list):
@@ -352,6 +406,12 @@ def render_sample_rgbd_panels(
                         prev = depth_matches.get(t_target)
                         if prev is None or (delta, t) < (prev[0], prev[1]):
                             depth_matches[t_target] = (delta, t, msg)
+
+    for tr in static_tf_deferred:
+        edge = (str(tr.header.frame_id), str(tr.child_frame_id))
+        if edge in dynamic_tf_edges and edge in preferred_dynamic_edges:
+            continue
+        tf_buffer.set_transform_static(tr, "viz")
 
     if not target_stamps_ns:
         pairs = [

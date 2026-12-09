@@ -200,6 +200,109 @@ def _build_evidence_objects(record: dict[str, Any]) -> list[EndpointEvidence]:
     return items
 
 
+def _extract_trajectory_summary(odom_poses: list[dict[str, float]] | None) -> dict[str, Any]:
+    """Summarize local odometry motion and dominant straight-pass compass bearing."""
+    if not odom_poses:
+        return {"pose_count": 0, "travel_m": 0.0, "dominant_segment_bearing_deg": None}
+    xs = [float(p["x_m"]) for p in odom_poses]
+    ys = [float(p["y_m"]) for p in odom_poses]
+    travel_m = sum(math.hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]) for i in range(len(xs) - 1))
+    # Accumulate ~1.0 m straight-ish chords for dominant pass bearing in [0, 180) deg CW from +Y.
+    chord_bearings: list[tuple[float, float]] = []
+    anchor_x, anchor_y = xs[0], ys[0]
+    for x, y in zip(xs[1:], ys[1:]):
+        dist = math.hypot(x - anchor_x, y - anchor_y)
+        if dist >= 1.0:
+            bearing = math.degrees(math.atan2(x - anchor_x, y - anchor_y)) % 180.0
+            chord_bearings.append((bearing, dist))
+            anchor_x, anchor_y = x, y
+    dominant_bearing: float | None = None
+    if chord_bearings:
+        best_score = -1.0
+        for deg in range(180):
+            score = sum(w for b, w in chord_bearings if _axial_difference_deg(b, float(deg)) <= 7.5)
+            if score > best_score:
+                best_score = score
+                dominant_bearing = float(deg)
+    return {
+        "pose_count": len(odom_poses),
+        "travel_m": float(travel_m),
+        "start_xy_m": [xs[0], ys[0]],
+        "end_xy_m": [xs[-1], ys[-1]],
+        "net_displacement_m": float(math.hypot(xs[-1] - xs[0], ys[-1] - ys[0])),
+        "bbox_xy_m": [min(xs), min(ys), max(xs), max(ys)],
+        "dominant_segment_bearing_deg": dominant_bearing,
+    }
+
+
+def _partial_estimates_payload(
+    *,
+    traj_summary: dict[str, Any],
+    orientation_families: list[dict[str, Any]] | None = None,
+    row_direction_deg: float | None = None,
+    direction_spread_deg: float | None = None,
+    direction_status: str = "missing",
+    walls: list[dict[str, Any]] | None = None,
+    spacings: list[float] | None = None,
+    common_lo: float | None = None,
+    common_hi: float | None = None,
+    clearance_m: float = 0.30,
+) -> dict[str, Any]:
+    """Package partial data-derived estimates preserved on geometric abstention."""
+    top_fam = (orientation_families or [None])[0]
+    eff_dir = row_direction_deg if row_direction_deg is not None else (top_fam["angle_deg"] if top_fam else None)
+    eff_spread = (
+        direction_spread_deg
+        if direction_spread_deg is not None
+        else (top_fam["angular_spread_deg"] if top_fam else None)
+    )
+    eff_dir_status = (
+        direction_status
+        if row_direction_deg is not None
+        else ("inferred" if top_fam is not None else "missing")
+    )
+    spacings_list = list(spacings or [])
+    min_navigable = 2.0 * float(clearance_m) + 0.10
+    navigable_spacings = [float(s) for s in spacings_list if float(s) > min_navigable]
+    spacing_mean = statistics.mean(spacings_list) if spacings_list else None
+    spacing_median = statistics.median(spacings_list) if spacings_list else None
+    spacing_rms = (
+        math.sqrt(sum((s - spacing_mean) ** 2 for s in spacings_list) / len(spacings_list))
+        if spacings_list and spacing_mean is not None
+        else None
+    )
+    walls_list = list(walls or [])
+    union_ext = (
+        [min(float(w["s_interval_m"][0]) for w in walls_list), max(float(w["s_interval_m"][1]) for w in walls_list)]
+        if walls_list
+        else None
+    )
+    common_ext = (
+        [float(common_lo), float(common_hi)]
+        if common_lo is not None and common_hi is not None
+        else None
+    )
+    return {
+        "trajectory_summary": traj_summary,
+        "row_direction": {
+            "value_deg": float(eff_dir) if eff_dir is not None else None,
+            "uncertainty_deg": float(eff_spread) if eff_spread is not None else None,
+            "status": eff_dir_status,
+        },
+        "orientation_families_top": list((orientation_families or [])[:5]),
+        "wall_candidates": walls_list,
+        "wall_count": len(walls_list),
+        "lane_count_from_walls": max(0, len(walls_list) - 1),
+        "spacings_m": spacings_list,
+        "navigable_spacings_m": navigable_spacings,
+        "spacing_mean_m": float(spacing_mean) if spacing_mean is not None else None,
+        "spacing_median_m": float(spacing_median) if spacing_median is not None else None,
+        "spacing_rms_m": float(spacing_rms) if spacing_rms is not None else None,
+        "longitudinal_union_extent_m": union_ext,
+        "common_longitudinal_extent_m": common_ext,
+    }
+
+
 def _configured_planner_parameters(planner_cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "clearance_m": parameter_record(float(planner_cfg.get("clearance_m", 0.30)), "configured", "configuration.planner.clearance_m"),
@@ -245,12 +348,11 @@ def estimate_field_geometry(
         "configured": cfg if cfg is not None else dict(configured_params),
     }
 
+    clearance_m = float(planner_cfg.get("clearance_m", 0.30))
+    traj_summary = _extract_trajectory_summary(odom_poses)
     survey_travel_m = None
     if odom_poses and len(odom_poses) >= 2:
-        survey_travel_m = sum(
-            math.hypot(b["x_m"] - a["x_m"], b["y_m"] - a["y_m"])
-            for a, b in zip(odom_poses, odom_poses[1:])
-        )
+        survey_travel_m = traj_summary["travel_m"]
 
     base_diagnostics: dict[str, Any] = {
         "total_line_observations": len(raw_records),
@@ -267,6 +369,10 @@ def estimate_field_geometry(
             ),
             "diagnostics": base_diagnostics,
             "parameters_by_status": base_params(),
+            "partial_estimates": _partial_estimates_payload(
+                traj_summary=traj_summary,
+                clearance_m=clearance_m,
+            ),
         }
 
     configured_axis = recon_cfg.get("row_direction_deg")
@@ -289,6 +395,11 @@ def estimate_field_geometry(
                 "reason": "No parallel multi-wall orientation family met minimum observation and span thresholds.",
                 "diagnostics": base_diagnostics,
                 "parameters_by_status": base_params(),
+                "partial_estimates": _partial_estimates_payload(
+                    traj_summary=traj_summary,
+                    orientation_families=families,
+                    clearance_m=clearance_m,
+                ),
             }
         if len(families) >= 2:
             top, second = families[0], families[1]
@@ -302,6 +413,14 @@ def estimate_field_geometry(
                     ),
                     "diagnostics": base_diagnostics,
                     "parameters_by_status": base_params(),
+                    "partial_estimates": _partial_estimates_payload(
+                        traj_summary=traj_summary,
+                        orientation_families=families,
+                        row_direction_deg=float(top["angle_deg"]),
+                        direction_spread_deg=float(top["angular_spread_deg"]),
+                        direction_status="inferred",
+                        clearance_m=clearance_m,
+                    ),
                 }
         row_direction_deg = float(families[0]["angle_deg"])
         direction_spread_deg = float(families[0]["angular_spread_deg"])
@@ -335,6 +454,14 @@ def estimate_field_geometry(
             "reason": f"Only {len(selected)} observations match row direction {row_direction_deg:.2f} deg.",
             "diagnostics": base_diagnostics,
             "parameters_by_status": base_params(det=det_partial),
+            "partial_estimates": _partial_estimates_payload(
+                traj_summary=traj_summary,
+                orientation_families=families,
+                row_direction_deg=row_direction_deg,
+                direction_spread_deg=direction_spread_deg,
+                direction_status=direction_status,
+                clearance_m=clearance_m,
+            ),
         }
 
     along, normal = row_basis(row_direction_deg)
@@ -458,6 +585,15 @@ def estimate_field_geometry(
             "reason": f"Found only {len(walls)} valid parallel wall(s); need at least 2 walls to form 1 navigation lane.",
             "diagnostics": {**base_diagnostics, "candidate_walls": walls},
             "parameters_by_status": base_params(det=det_partial),
+            "partial_estimates": _partial_estimates_payload(
+                traj_summary=traj_summary,
+                orientation_families=families,
+                row_direction_deg=row_direction_deg,
+                direction_spread_deg=direction_spread_deg,
+                direction_status=direction_status,
+                walls=walls,
+                clearance_m=clearance_m,
+            ),
         }
 
     walls.sort(key=lambda w: w["offset_m"])
@@ -517,6 +653,18 @@ def estimate_field_geometry(
             ),
             "diagnostics": {**base_diagnostics, "walls": walls, "spacings_m": spacings},
             "parameters_by_status": base_params(det=detected_base),
+            "partial_estimates": _partial_estimates_payload(
+                traj_summary=traj_summary,
+                orientation_families=families,
+                row_direction_deg=row_direction_deg,
+                direction_spread_deg=direction_spread_deg,
+                direction_status=direction_status,
+                walls=walls,
+                spacings=spacings,
+                common_lo=max(w["s_interval_m"][0] for w in walls),
+                common_hi=min(w["s_interval_m"][1] for w in walls),
+                clearance_m=clearance_m,
+            ),
         }
 
     common_lo = max(w["s_interval_m"][0] for w in walls)
@@ -542,6 +690,18 @@ def estimate_field_geometry(
                 "common_observed_coverage_intervals_m": [[float(a), float(b)] for a, b in common_intervals],
             },
             "parameters_by_status": base_params(det=detected_base),
+            "partial_estimates": _partial_estimates_payload(
+                traj_summary=traj_summary,
+                orientation_families=families,
+                row_direction_deg=row_direction_deg,
+                direction_spread_deg=direction_spread_deg,
+                direction_status=direction_status,
+                walls=walls,
+                spacings=spacings,
+                common_lo=common_lo,
+                common_hi=common_hi,
+                clearance_m=clearance_m,
+            ),
         }
 
     lane_offsets = [(a["offset_m"] + b["offset_m"]) / 2.0 for a, b in zip(walls, walls[1:])]
