@@ -27,8 +27,9 @@ python -m geozigzag --port 8080 --no-auto-port
 python -m geozigzag --help
 ```
 
-Runtime dependencies are Shapely (field geometry), Pillow (DEM tiles) and pyproj
-(Catastro coordinate transforms). Leaflet and map imagery load from public
+Runtime dependencies include Shapely (field geometry), Pillow (DEM tiles),
+pyproj (Catastro coordinate transforms) and PyYAML (read-only rosbag metadata
+catalogue). Leaflet and map imagery load from public
 services. Uncached elevation, Catastro, OSM and optional OSRM requests require
 internet access; downloaded geospatial responses are cached locally.
 
@@ -77,6 +78,37 @@ rejected to prevent overwriting results.
 
 See [robot headland planning](docs/robot_headlands.md) for parameters, geometry,
 actions and limitations.
+
+## Phase 2 field survey
+
+Use **Field survey** to select a ROS 2 bag already stored on the server, validate
+its metadata and SQLite storage, and run the existing offline pipeline. The UI
+also opens prior Phase 2 experiments without reprocessing them. It keeps
+detected, inferred, assumed, missing, configured and manually entered values
+distinct, and requires operator confirmation for changed or unvalidated
+mandatory parameters. The map uses only local `odom` XY in metres; it does not
+fabricate GNSS coordinates or authorize physical execution.
+
+Configure the directories that the web server may access:
+
+```bash
+python -m geozigzag \
+  --phase2-bag-root /data/rosbags \
+  --phase2-runs-dir ~/.local/share/geozigzag/phase2/artifacts \
+  --phase2-jobs-dir ~/.local/share/geozigzag/phase2/web_jobs
+```
+
+Repeat `--phase2-bag-root` to add more recording roots. The default bag root is
+`~/.local/share/geozigzag/phase2/rosbags`; run artifacts and persistent web job
+state default to the paths shown above. The browser sends opaque recording IDs,
+not filesystem paths. Jobs continue after the page closes, report real pipeline
+stages and elapsed time, and retain partial artifacts when cancelled. If the
+pipeline environment requires ROS 2 Humble, source its setup before starting
+the server. The UI offers no robot execution control.
+
+See the [Phase 2 web workflow](docs/phase2/web_workflow.md) for API routes,
+parameter confirmation, exports, screenshots, and integration notes. Quick
+multisensor capture and live manual survey are visible as disabled future modes.
 
 ## Mission routing
 

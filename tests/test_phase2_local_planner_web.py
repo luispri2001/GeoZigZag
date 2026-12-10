@@ -14,7 +14,14 @@ from urllib.request import Request, urlopen
 
 from geozigzag import web_server
 from geozigzag.phase2_field_planner import estimate_field_geometry
-from geozigzag.phase2_web_api import discover_phase2_runs, load_phase2_run, resolve_run_asset
+from geozigzag.phase2_web_api import (
+    ParameterReviewError,
+    discover_phase2_runs,
+    load_phase2_run,
+    replan_phase2_request,
+    resolve_run_asset,
+    validate_parameter_review,
+)
 from geozigzag.robot_coverage import local_coverage_request
 
 
@@ -59,6 +66,62 @@ def _sample_geometry_model() -> dict:
         return res["geometry_model"]
 
 
+def _sample_parameter_summary() -> dict:
+    values = {
+        "row_direction_deg": (90.0, "detected", "passed_automatic_acceptance", "deg"),
+        "row_spacing_m": (1.25, "detected", "passed_automatic_acceptance", "m"),
+        "lane_count": (2, "inferred", "partial_estimate_below_automatic_gate", "count"),
+        "row_length_m": (6.0, "inferred", "partial_estimate_below_automatic_gate", "m"),
+        "row_anchor_xy_odom_m": ([2.0, 0.625], "missing", "missing", "m"),
+        "headland_m": (0.5, "configured", "configured_default", "m"),
+    }
+    parameters = {}
+    for name, (value, provenance, validation, units) in values.items():
+        parameters[name] = {
+            "mandatory": True,
+            "units": units,
+            "coordinate_frame": "odom",
+            "automatic_estimate": None if provenance == "missing" else value,
+            "automatic_provenance": provenance,
+            "automatic_uncertainty": 0.15 if provenance in {"detected", "inferred"} else None,
+            "automatic_source": "fixture_estimator",
+            "final_value": None if provenance == "missing" else value,
+            "final_provenance": provenance,
+            "validation_status": validation,
+        }
+    return {"parameters": parameters}
+
+
+def _sample_review() -> dict:
+    values = {
+        "row_direction_deg": 90.0,
+        "row_spacing_m": 1.25,
+        "lane_count": 2,
+        "row_length_m": 6.0,
+        "row_anchor_xy_odom_m": [2.0, 0.625],
+        "headland_m": 0.75,
+    }
+    return {"parameters": {name: {"value": value, "confirmed": True} for name, value in values.items()}}
+
+
+def _write_review_run(runs_root: Path) -> str:
+    run_id = "GZP2-REVIEW-001__run_review"
+    run_dir = runs_root / "GZP2-REVIEW-001" / "run_review"
+    planning_dir = run_dir / "planning"
+    planning_dir.mkdir(parents=True)
+    (run_dir / "manifest.json").write_text(json.dumps({
+        "task_id": "GZP2-REVIEW-001",
+        "pipeline_mode": "field_survey",
+        "status": "ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY",
+        "source": {"rosbag": "/server/bags/field-day"},
+    }), encoding="utf-8")
+    config = json.loads(Path("configs/phase2_wildboar2_survey.json").read_text(encoding="utf-8"))
+    (run_dir / "configuration.json").write_text(json.dumps(config), encoding="utf-8")
+    (planning_dir / "field_geometry.json").write_text(json.dumps(_sample_geometry_model()), encoding="utf-8")
+    (planning_dir / "parameter_summary.json").write_text(json.dumps(_sample_parameter_summary()), encoding="utf-8")
+    return run_id
+
+
 class Phase2LocalPlannerWebTests(unittest.TestCase):
     def test_local_coverage_request_plans_without_gnss(self) -> None:
         result = local_coverage_request({
@@ -97,6 +160,9 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
             }), encoding="utf-8")
             (run_dir / "configuration.json").write_text(json.dumps(cfg), encoding="utf-8")
             (run_dir / "planning" / "field_geometry.json").write_text(json.dumps(geom), encoding="utf-8")
+            (run_dir / "planning" / "parameter_summary.json").write_text(
+                json.dumps(_sample_parameter_summary()), encoding="utf-8"
+            )
             (run_dir / "visualizations" / "topdown_reconstruction.png").write_bytes(b"\x89PNG\r\n\x1a\n")
 
             runs = discover_phase2_runs(runs_root)
@@ -166,6 +232,33 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
                     self.assertEqual(cfg_dir["value"], 89.0)
                     self.assertAlmostEqual(cfg_dir["original_detected_value"], 90.0, delta=0.5)
 
+                blocked_review = _sample_review()
+                blocked_review["parameters"]["lane_count"]["confirmed"] = False
+                req_review_blocked = Request(
+                    f"{base}/api/phase2/plan",
+                    data=json.dumps({"run_id": run_id, "parameter_review": blocked_review}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(req_review_blocked)
+                self.assertEqual(context.exception.code, 400)
+                details = json.loads(context.exception.read().decode("utf-8"))
+                self.assertIn("lane_count", details["blocking_parameters"])
+
+                req_review_ready = Request(
+                    f"{base}/api/phase2/plan",
+                    data=json.dumps({"run_id": run_id, "parameter_review": _sample_review()}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_review_ready) as resp:
+                    reviewed = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(reviewed["status"], "PLANNED")
+                self.assertEqual(reviewed["parameter_review"]["status"], "READY")
+                self.assertFalse(reviewed["execution_authorized"])
+                self.assertFalse(reviewed["gnss_used"])
+
                 # Unsafe clearance abstains instead of relaxing safety guards
                 req_unsafe = Request(
                     f"{base}/api/phase2/plan",
@@ -190,6 +283,89 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
                 server.server_close()
+
+    def test_parameter_review_requires_confirmation_and_preserves_estimate(self) -> None:
+        summary = _sample_parameter_summary()
+        review = _sample_review()
+        review["parameters"]["lane_count"]["confirmed"] = False
+        review["parameters"]["row_anchor_xy_odom_m"] = {"value": None, "confirmed": False}
+
+        with self.assertRaises(ParameterReviewError) as context:
+            validate_parameter_review(summary, review)
+        self.assertIn("lane_count", context.exception.details["blocking_parameters"])
+        self.assertIn("row_anchor_xy_odom_m", context.exception.details["blocking_parameters"])
+
+        accepted = validate_parameter_review(summary, _sample_review())
+        lane = accepted["parameters"]["lane_count"]
+        self.assertEqual(accepted["status"], "READY")
+        self.assertEqual(lane["automatic_estimate"], 2)
+        self.assertEqual(lane["automatic_provenance"], "inferred")
+        self.assertEqual(lane["final_provenance"], "manual")
+        self.assertTrue(lane["confirmed_by_operator"])
+        self.assertIsNone(accepted["parameters"]["row_anchor_xy_odom_m"]["automatic_estimate"])
+
+    def test_replan_uses_reviewed_geometry_and_leaves_run_artifacts_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root = Path(temporary)
+            run_id = _write_review_run(runs_root)
+            summary_path = runs_root / "GZP2-REVIEW-001" / "run_review" / "planning" / "parameter_summary.json"
+            original_summary = summary_path.read_bytes()
+
+            result = replan_phase2_request({
+                "run_id": run_id,
+                "parameter_review": _sample_review(),
+                "overrides": {"clearance_m": 0.3},
+            }, runs_root=runs_root)
+
+            self.assertEqual(result["status"], "PLANNED")
+            self.assertFalse(result["gnss_used"])
+            self.assertFalse(result["execution_authorized"])
+            self.assertEqual(result["planner_request"]["frame_id"], "odom")
+            self.assertEqual(result["planner_request"]["lane_count"], 2)
+            self.assertEqual(result["planner_request"]["row_anchor_xy"], [2.0, 0.625])
+            self.assertEqual(result["planner_request"]["row_spacing_m"], 1.25)
+            self.assertEqual(result["planner_request"]["robot"]["headland_m"], 0.75)
+            self.assertEqual(result["parameter_review"]["parameters"]["row_length_m"]["value"], 6.0)
+            self.assertEqual(summary_path.read_bytes(), original_summary)
+
+    def test_unconfirmed_assumption_is_rejected_before_planner_and_clearance_still_abstains(self) -> None:
+        summary = _sample_parameter_summary()
+        summary["parameters"]["row_spacing_m"].update({
+            "automatic_provenance": "assumed",
+            "final_provenance": "assumed",
+            "validation_status": "assumed_provisional",
+        })
+        review = _sample_review()
+        review["parameters"]["row_spacing_m"]["confirmed"] = False
+        with self.assertRaises(ParameterReviewError) as context:
+            validate_parameter_review(summary, review)
+        self.assertIn("row_spacing_m", context.exception.details["blocking_parameters"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root = Path(temporary)
+            run_id = _write_review_run(runs_root)
+            summary_path = runs_root / "GZP2-REVIEW-001" / "run_review" / "planning" / "parameter_summary.json"
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            with self.assertRaises(ParameterReviewError):
+                replan_phase2_request({
+                    "run_id": run_id,
+                    "parameter_review": review,
+                }, runs_root=runs_root)
+
+            unsafe = replan_phase2_request({
+                "run_id": run_id,
+                "parameter_review": _sample_review(),
+                "overrides": {"clearance_m": 0.7},
+            }, runs_root=runs_root)
+            self.assertEqual(unsafe["status"], "ABSTAINED_CLEARANCE_UNSAFE")
+            self.assertIsNone(unsafe.get("mission_candidate"))
+
+    def test_parameter_review_rejects_out_of_range_values(self) -> None:
+        review = _sample_review()
+        review["parameters"]["row_direction_deg"]["value"] = 180.0
+        with self.assertRaises(ParameterReviewError) as context:
+            validate_parameter_review(_sample_parameter_summary(), review)
+        self.assertIn("row_direction_deg", context.exception.details["blocking_parameters"])
 
     def test_web_ui_declares_field_survey_mode_without_gnss(self) -> None:
         html = Path("web/index.html").read_text(encoding="utf-8")

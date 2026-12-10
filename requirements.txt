@@ -2,3 +2,4 @@
 Pillow>=9,<13
 pyproj>=3.4,<4
 shapely>=2,<3
+PyYAML>=6,<7

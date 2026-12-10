@@ -652,6 +652,8 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
     elevation_model: Any | None = None
     catastro_source: Any | None = None
     phase2_runs_dir: Path | None = None
+    phase2_bag_roots: list[Path] | None = None
+    phase2_job_manager: Any | None = None
 
     def end_headers(self) -> None:
         if not urlparse(self.path).path.startswith("/api/"):
@@ -674,6 +676,18 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
 
         return DEFAULT_PHASE2_RUNS_DIR
 
+    def _effective_phase2_bag_roots(self) -> list[Path]:
+        if self.phase2_bag_roots is not None:
+            return [Path(root).expanduser() for root in self.phase2_bag_roots]
+        from geozigzag.phase2_recordings import DEFAULT_PHASE2_BAG_ROOT
+
+        return [DEFAULT_PHASE2_BAG_ROOT]
+
+    def _effective_phase2_job_manager(self) -> Any:
+        if self.phase2_job_manager is None:
+            raise RuntimeError("Phase 2 background jobs are not configured on this server.")
+        return self.phase2_job_manager
+
     def _read_json_body(self, *, max_bytes: int = 128_000) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 < length <= max_bytes:
@@ -684,6 +698,69 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/phase2/jobs":
+            try:
+                body = self._read_json_body(max_bytes=8_000)
+                if not isinstance(body, dict):
+                    raise ValueError("Expected a JSON object.")
+                allowed = {"recording_id", "config_id", "experimental_proposal"}
+                unknown = set(body) - allowed
+                if unknown:
+                    raise ValueError(f"Unsupported request field(s): {sorted(unknown)}")
+                if "recording_id" not in body:
+                    raise ValueError("recording_id is required.")
+                job = self._effective_phase2_job_manager().start(
+                    body["recording_id"],
+                    body.get("config_id", "wildboar2_survey"),
+                    body.get("experimental_proposal", False),
+                )
+                self._json_response(202, job)
+            except KeyError as exc:
+                self._json_response(404, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(503, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Phase 2 job creation failed: %s", exc)
+                self._json_response(500, {"error": "Could not start Phase 2 processing."})
+            return
+        if path.startswith("/api/phase2/jobs/"):
+            suffix = path[len("/api/phase2/jobs/") :]
+            parts = [unquote(part) for part in suffix.split("/") if part]
+            if len(parts) == 2 and parts[1] == "cancel":
+                try:
+                    job = self._effective_phase2_job_manager().cancel(parts[0])
+                    self._json_response(202, job)
+                except KeyError as exc:
+                    self._json_response(404, {"error": str(exc)})
+                except ValueError as exc:
+                    self._json_response(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self._json_response(503, {"error": str(exc)})
+                except Exception as exc:
+                    self.log_error("Phase 2 job cancellation failed: %s", exc)
+                    self._json_response(500, {"error": "Could not cancel Phase 2 processing."})
+                return
+        if path == "/api/phase2/recordings/validate":
+            try:
+                from geozigzag.phase2_recordings import resolve_recording, validate_recording
+
+                body = self._read_json_body(max_bytes=8_000)
+                if not isinstance(body, dict) or set(body) != {"recording_id"}:
+                    raise ValueError("Expected only a recording_id field.")
+                recording_id = body.get("recording_id")
+                recording = resolve_recording(self._effective_phase2_bag_roots(), recording_id)
+                result = validate_recording(recording)
+                self._json_response(200, {"recording_id": recording_id, **result})
+            except KeyError as exc:
+                self._json_response(404, {"error": str(exc)})
+            except (ValueError, TypeError, OSError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Phase 2 recording validation failed: %s", exc)
+                self._json_response(500, {"error": "Recording validation failed."})
+            return
         if path == "/api/coverage":
             try:
                 from geozigzag.robot_coverage import coverage_request
@@ -714,13 +791,15 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/phase2/plan":
             try:
-                from geozigzag.phase2_web_api import replan_phase2_request
+                from geozigzag.phase2_web_api import ParameterReviewError, replan_phase2_request
 
                 body = self._read_json_body(max_bytes=2_000_000)
                 result = replan_phase2_request(
                     body, runs_root=self._effective_phase2_runs_dir()
                 )
                 self._json_response(200, result)
+            except ParameterReviewError as exc:
+                self._json_response(400, {"error": str(exc), **exc.details})
             except KeyError as exc:
                 self._json_response(404, {"error": str(exc)})
             except (ValueError, TypeError, OverflowError) as exc:
@@ -735,6 +814,41 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/phase2/recordings":
+            try:
+                from geozigzag.phase2_recordings import discover_recordings
+
+                recordings = discover_recordings(self._effective_phase2_bag_roots())
+                self._json_response(200, {"recordings": recordings, "count": len(recordings)})
+            except Exception as exc:
+                self.log_error("Phase 2 recording catalog failed: %s", exc)
+                self._json_response(500, {"error": "Recording catalog unavailable."})
+            return
+        if parsed.path == "/api/phase2/jobs":
+            try:
+                jobs = self._effective_phase2_job_manager().list()
+                self._json_response(200, {"jobs": jobs, "count": len(jobs)})
+            except RuntimeError as exc:
+                self._json_response(503, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Phase 2 job listing failed: %s", exc)
+                self._json_response(500, {"error": "Phase 2 jobs are unavailable."})
+            return
+        if parsed.path.startswith("/api/phase2/jobs/"):
+            job_id = unquote(parsed.path[len("/api/phase2/jobs/") :])
+            try:
+                job = self._effective_phase2_job_manager().get(job_id)
+                self._json_response(200, job)
+            except KeyError as exc:
+                self._json_response(404, {"error": str(exc)})
+            except ValueError as exc:
+                self._json_response(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(503, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Phase 2 job lookup failed: %s", exc)
+                self._json_response(500, {"error": "Phase 2 job is unavailable."})
+            return
         if parsed.path == "/api/phase2/runs":
             try:
                 from geozigzag.phase2_web_api import discover_phase2_runs
@@ -926,6 +1040,8 @@ def serve(
     catastro_cache: str | Path = DEFAULT_CATASTRO_CACHE,
     catastro_cache_days: float = 7.0,
     phase2_runs_dir: str | Path | None = None,
+    phase2_bag_roots: list[str | Path] | None = None,
+    phase2_jobs_dir: str | Path | None = None,
 ) -> None:
     if phase2_runs_dir is not None:
         SemanticRequestHandler.phase2_runs_dir = Path(phase2_runs_dir).expanduser()
@@ -933,6 +1049,19 @@ def serve(
         from geozigzag.phase2_web_api import DEFAULT_PHASE2_RUNS_DIR
 
         SemanticRequestHandler.phase2_runs_dir = DEFAULT_PHASE2_RUNS_DIR
+    if phase2_bag_roots is not None:
+        SemanticRequestHandler.phase2_bag_roots = [Path(root).expanduser() for root in phase2_bag_roots]
+    else:
+        from geozigzag.phase2_recordings import DEFAULT_PHASE2_BAG_ROOT
+
+        SemanticRequestHandler.phase2_bag_roots = [DEFAULT_PHASE2_BAG_ROOT]
+    from geozigzag.phase2_jobs import DEFAULT_PHASE2_JOBS_DIR, Phase2JobManager
+
+    SemanticRequestHandler.phase2_job_manager = Phase2JobManager(
+        recording_roots=SemanticRequestHandler.phase2_bag_roots,
+        artifacts_root=SemanticRequestHandler.phase2_runs_dir,
+        state_root=phase2_jobs_dir or DEFAULT_PHASE2_JOBS_DIR,
+    )
     SemanticRequestHandler.elevation_model = build_elevation_model(
         terrain_world=terrain_world,
         dem_geotiff=dem_geotiff,
@@ -1031,6 +1160,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory of Phase 2 field-survey artifacts (defaults to ~/.local/share/geozigzag/phase2/artifacts).",
     )
+    parser.add_argument(
+        "--phase2-bag-root",
+        action="append",
+        default=None,
+        help="Allow a server-side rosbag directory for Phase 2 import; repeat to add roots.",
+    )
+    parser.add_argument(
+        "--phase2-jobs-dir",
+        default=None,
+        help="Directory for web-initiated Phase 2 job metadata and logs (defaults to ~/.local/share/geozigzag/phase2/web_jobs).",
+    )
     return parser
 
 
@@ -1049,6 +1189,8 @@ def main() -> None:
         catastro_cache=args.catastro_cache,
         catastro_cache_days=args.catastro_cache_days,
         phase2_runs_dir=args.phase2_runs_dir,
+        phase2_bag_roots=args.phase2_bag_root,
+        phase2_jobs_dir=args.phase2_jobs_dir,
     )
 
 

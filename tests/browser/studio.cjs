@@ -79,6 +79,8 @@ test("map, route controls and accessible inputs fit across both modes", async ()
       await page.setViewportSize(viewport);
       for (const mode of ["coverage", "mission"]) {
         await open(page, mode, "cost");
+        assert.equal(await page.locator("#geoWorkspaceTab").getAttribute("aria-pressed"), "true");
+        assert.equal(await page.locator("#surveyTab").getAttribute("aria-pressed"), "false");
         const issues = await page.evaluate(() => {
           const bounds = selector => document.querySelector(selector).getBoundingClientRect();
           const map = bounds("#map");
@@ -232,6 +234,33 @@ test("mobile mission supports map controls, keyboard waypoints and semantic zone
     assert.match(await route.first().locator("strong").textContent(), /UI_test_point/i);
     await drawer.getByRole("button", { name: "Clear" }).click();
     assert.equal(await route.count(), 0);
+  });
+});
+
+test("top-level workspaces keep geographic modes and survey workspace separate", async () => {
+  await withPage(sizes[0], async page => {
+    await open(page, "coverage");
+    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "true");
+    for (const viewport of sizes) {
+      await page.setViewportSize(viewport);
+      await page.locator("#surveyTab").click();
+      await page.locator("#metricWorkspace").waitFor({ state: "visible" });
+      assert.equal(await page.locator("#geoModeTabs").isVisible(), false);
+      assert.equal(await page.locator("#surveyPanel").isVisible(), true);
+      assert.equal(await page.locator("#mapWorkspace").isVisible(), false);
+      assert.equal(await page.locator("#phase2QuickCapture").isDisabled(), true);
+      assert.equal(await page.locator("#phase2LiveSurvey").isDisabled(), true);
+      const issues = await page.evaluate(() => ({
+        horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
+        unnamedInputs: [...document.querySelectorAll("#surveyPanel input, #surveyPanel select")]
+          .filter(el => el.getClientRects().length && !el.labels.length && !el.hasAttribute("aria-label"))
+          .map(el => el.id),
+      }));
+      assert.deepEqual(issues, { horizontalOverflow: false, unnamedInputs: [] }, `${viewport.width} px Phase 2`);
+      await page.locator("#geoWorkspaceTab").click();
+      assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+      assert.equal(await page.locator("#coveragePanel").isVisible(), true);
+    }
   });
 });
 

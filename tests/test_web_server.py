@@ -1,12 +1,15 @@
 import inspect
 import json
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
 from geozigzag import web_server as osm
@@ -236,6 +239,148 @@ class OsmSemanticPreloadTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_phase2_recording_routes_use_opaque_ids_and_validate_server_bags(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bag = root / "incomplete-bag"
+            bag.mkdir()
+            (bag / "recording_0.db3").write_bytes(b"partial")
+            previous_roots = getattr(osm.SemanticRequestHandler, "phase2_bag_roots", None)
+            osm.SemanticRequestHandler.phase2_bag_roots = [root]
+            handler = partial(osm.SemanticRequestHandler, directory=str(osm.REPO_ROOT))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urlopen(f"{base}/api/phase2/recordings") as response:
+                    catalog = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(catalog["count"], 1)
+                recording = catalog["recordings"][0]
+                self.assertEqual(recording["name"], "incomplete-bag")
+                self.assertNotIn(str(root), json.dumps(catalog))
+
+                request = Request(
+                    f"{base}/api/phase2/recordings/validate",
+                    data=json.dumps({"recording_id": recording["recording_id"]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(request) as response:
+                    validation = json.loads(response.read().decode("utf-8"))
+                self.assertFalse(validation["valid"])
+
+                bad_request = Request(
+                    f"{base}/api/phase2/recordings/validate",
+                    data=json.dumps({"path": str(bag)}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(bad_request)
+                self.assertEqual(context.exception.code, 400)
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                if previous_roots is None:
+                    del osm.SemanticRequestHandler.phase2_bag_roots
+                else:
+                    osm.SemanticRequestHandler.phase2_bag_roots = previous_roots
+
+    def test_phase2_job_routes_reject_client_paths_and_expose_job_state(self) -> None:
+        from geozigzag.phase2_jobs import Phase2JobManager
+        from geozigzag.phase2_recordings import discover_recordings
+        from tests.test_phase2_recordings import _write_rosbag
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            bag_root = base / "bags"
+            _write_rosbag(bag_root / "field-day")
+            config = base / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            def command_factory(config_path, bag_path, output_path, experimental_proposal):
+                code = (
+                    "import pathlib,sys,time,json; p=pathlib.Path(sys.argv[1]); "
+                    "p.mkdir(parents=True,exist_ok=False); time.sleep(.5); "
+                    "(p/'manifest.json').write_text(json.dumps({'task_id':'test','pipeline_mode':'field_survey','status':'PLAN_READY_EXECUTION_DISABLED'}))"
+                )
+                return [sys.executable, "-c", code, str(output_path)]
+
+            manager = Phase2JobManager(
+                recording_roots=[bag_root],
+                artifacts_root=base / "artifacts",
+                state_root=base / "jobs",
+                configs={"test": config},
+                command_factory=command_factory,
+            )
+            previous_roots = getattr(osm.SemanticRequestHandler, "phase2_bag_roots", None)
+            previous_manager = getattr(osm.SemanticRequestHandler, "phase2_job_manager", None)
+            osm.SemanticRequestHandler.phase2_bag_roots = [bag_root]
+            osm.SemanticRequestHandler.phase2_job_manager = manager
+            handler = partial(osm.SemanticRequestHandler, directory=str(osm.REPO_ROOT))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                recording_id = discover_recordings([bag_root])[0]["recording_id"]
+                start = Request(
+                    f"{base_url}/api/phase2/jobs",
+                    data=json.dumps({"recording_id": recording_id, "config_id": "test"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(start) as response:
+                    job = json.loads(response.read().decode("utf-8"))
+                self.assertIn(job["status"], {"PENDING", "VALIDATING", "RUNNING"})
+
+                with urlopen(f"{base_url}/api/phase2/jobs") as response:
+                    jobs = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(jobs["count"], 1)
+                with urlopen(f"{base_url}/api/phase2/jobs/{job['job_id']}") as response:
+                    detail = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(detail["job_id"], job["job_id"])
+
+                bad = Request(
+                    f"{base_url}/api/phase2/jobs",
+                    data=json.dumps({"recording_id": recording_id, "config_id": "test", "path": "/etc/passwd", "execute": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(bad)
+                self.assertEqual(context.exception.code, 400)
+
+                cancel = Request(
+                    f"{base_url}/api/phase2/jobs/{job['job_id']}/cancel",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(cancel) as response:
+                    cancelled = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(cancelled["cancel_requested"])
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    final_state = manager.get(job["job_id"])
+                    if final_state["status"] in {"CANCELLED", "COMPLETED", "FAILED"}:
+                        break
+                    time.sleep(0.05)
+                self.assertIn(final_state["status"], {"CANCELLED", "COMPLETED", "FAILED"})
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                if previous_roots is None:
+                    del osm.SemanticRequestHandler.phase2_bag_roots
+                else:
+                    osm.SemanticRequestHandler.phase2_bag_roots = previous_roots
+                if previous_manager is None:
+                    del osm.SemanticRequestHandler.phase2_job_manager
+                else:
+                    osm.SemanticRequestHandler.phase2_job_manager = previous_manager
 
 
 if __name__ == "__main__":

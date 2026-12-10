@@ -26,6 +26,7 @@ const poiGeojson = {
 const landcoverCost = {road:1, track:1.5, pastizal:10, arbustivo:30, matorral:80, forest:80, scrub:45, water:1000};
 
 let appMode = "coverage";
+let lastGeoMode = "coverage";
 let fieldMode = "rect";
 let startCorner = "nw";
 let currentWaypoints = [];
@@ -2856,10 +2857,13 @@ function updateLiveStats() {
 function setMode(mode) {
   if (mode !== "coverage" && isDrawingRect) cancelRectDraw(false);
   appMode = mode;
+  if (mode === "coverage" || mode === "mission") lastGeoMode = mode;
   markRoutePending("Planning mode selected.");
   setPressed("coverageTab", mode === "coverage");
   setPressed("missionTab", mode === "mission");
+  if ($("geoWorkspaceTab")) setPressed("geoWorkspaceTab", mode !== "survey");
   if ($("surveyTab")) setPressed("surveyTab", mode === "survey");
+  if ($("geoModeTabs")) $("geoModeTabs").classList.toggle("hidden", mode === "survey");
   $("coveragePanel").classList.toggle("hidden", mode !== "coverage");
   $("missionPanel").classList.toggle("hidden", mode !== "mission");
   if ($("surveyPanel")) $("surveyPanel").classList.toggle("hidden", mode !== "survey");
@@ -3087,6 +3091,7 @@ function bindEvents() {
   $("coverageTab").addEventListener("click", () => setMode("coverage"));
   $("missionTab").addEventListener("click", () => setMode("mission"));
   if ($("surveyTab")) $("surveyTab").addEventListener("click", () => setMode("survey"));
+  if ($("geoWorkspaceTab")) $("geoWorkspaceTab").addEventListener("click", () => setMode(lastGeoMode));
   $("gpsViewBtn").addEventListener("click", () => setBaseView("gps"));
   $("mapViewBtn").addEventListener("click", () => setBaseView("map"));
   $("generateBtn").addEventListener("click", () => generate());

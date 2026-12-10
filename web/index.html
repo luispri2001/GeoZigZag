@@ -16,11 +16,14 @@
         <h1>GeoZigZag Studio</h1>
         <a class="mobile-jump" href="#planningSettings">Settings</a>
       </div>
-      <p class="subtitle">Field coverage and mission routing · Planning only</p>
-      <div class="tabs" role="group" aria-label="Planning mode">
+      <p class="subtitle">Agricultural field planning · Local-first planning tools</p>
+      <div class="workspace-switcher" role="group" aria-label="Planning workspace">
+        <button id="geoWorkspaceTab" class="workspace-tab active" type="button" aria-controls="geoModeTabs" aria-pressed="true">Geographic planning</button>
+        <button id="surveyTab" class="workspace-tab" type="button" aria-controls="surveyPanel" aria-pressed="false">Field survey</button>
+      </div>
+      <div id="geoModeTabs" class="tabs" role="group" aria-label="Geographic planning mode">
         <button id="coverageTab" class="tab active" type="button" aria-controls="coveragePanel" aria-pressed="true">Coverage</button>
         <button id="missionTab" class="tab" type="button" aria-controls="missionPanel" aria-pressed="false">Mission route</button>
-        <button id="surveyTab" class="tab" type="button" aria-controls="surveyPanel" aria-pressed="false">Field survey</button>
       </div>
     </header>
 
@@ -145,6 +148,7 @@
       <section id="metricWorkspace" class="metric-workspace hidden" aria-label="Local metric field survey workspace">
         <div class="metric-topbar">
           <span class="metric-badge">No GNSS · Local metric odom (m) · Planning only</span>
+          <span id="metricMissionState" class="mission-state-badge">Select a Phase 2 experiment</span>
           <span id="metricScaleLabel" class="metric-scale">Frame: odom</span>
         </div>
         <div class="metric-svg-wrap">
@@ -153,9 +157,11 @@
         <div class="metric-legend-row">
           <span><span class="metric-leg-dot" style="background:#10b981"></span>RGB-D obs</span>
           <span><span class="metric-leg-dot" style="background:#334155"></span>Odom trajectory</span>
-          <span><span class="metric-leg-dot" style="background:#b91c1c"></span>Reconstructed walls</span>
+          <span><span class="metric-leg-dot" style="background:#b91c1c"></span><span id="surveyLegendWalls">Reconstructed walls</span></span>
           <span><span class="metric-leg-dot" style="background:#0284c7"></span>Inferred lanes</span>
+          <span><span class="metric-leg-dot" style="background:#d97706"></span>Headland turns</span>
           <span><span class="metric-leg-dot" style="background:#15803d"></span>GeoZigZag mission</span>
+          <span><span class="metric-leg-dot anchor"></span><span id="surveyLegendAnchor">Lane 0 anchor</span></span>
         </div>
         <div class="metric-stats-row">
           <div class="metric"><span>Walls</span><strong id="surveyStatWalls">0</strong></div>
@@ -163,13 +169,6 @@
           <div class="metric"><span>Waypoints</span><strong id="surveyStatWaypoints">0</strong></div>
           <div class="metric"><span>Length</span><strong id="surveyStatLength">—</strong></div>
           <div class="metric"><span>Min clr</span><strong id="surveyStatClearance">—</strong></div>
-        </div>
-        <div class="map-status-card">
-          <div id="surveyStatusCard" class="run-state idle"><div><strong>No survey loaded</strong><span>Choose a Phase 2 run or load field_geometry.json.</span></div></div>
-          <div class="downloads" style="margin-top:8px">
-            <a id="surveyDownloadMission" class="download" role="link" aria-disabled="true" tabindex="-1">Local Mission JSON</a>
-          </div>
-          <div id="surveyAssets" class="downloads" style="margin-top:6px"></div>
         </div>
       </section>
     </main>
@@ -488,89 +487,93 @@
 
         </div>
 
-        <div id="surveyPanel" class="hidden">
-          <details class="panel-section" open>
-            <summary>Field survey source</summary>
-            <div class="panel-body">
-              <p class="compact-note">Reconstructed in local metric odom (m) without GNSS. Planning only; execution commands disabled.</p>
+        <div id="surveyPanel" class="hidden survey-workflow" aria-label="Field survey workflow">
+          <div class="survey-intro">
+            <div class="eyebrow">PHASE 2 · LOCAL FIELD SURVEY</div>
+            <h2>From recording to mission</h2>
+            <p>Review measurements in local <code>odom</code> metres. Planning only.</p>
+          </div>
+          <ol class="workflow-steps" aria-label="Field survey steps">
+            <li class="active" data-workflow-step="source"><span>1</span><strong>Choose data</strong></li>
+            <li data-workflow-step="process"><span>2</span><strong>Process</strong></li>
+            <li data-workflow-step="review"><span>3</span><strong>Review parameters</strong></li>
+            <li data-workflow-step="mission"><span>4</span><strong>Generate mission</strong></li>
+            <li data-workflow-step="export"><span>5</span><strong>Export</strong></li>
+          </ol>
+
+          <section class="survey-step" aria-labelledby="phase2SourceTitle">
+            <div class="survey-step-head"><span class="step-number">01</span><div><h3 id="phase2SourceTitle">Choose data</h3><p>Use a recording already stored on this server.</p></div></div>
+            <div class="acquisition-cards">
+              <button id="phase2ImportMode" class="acquisition-card selected" type="button" aria-pressed="true"><strong>Import rosbag</strong><span>Browse and validate an existing recording</span><b>Available now</b></button>
+              <button id="phase2QuickCapture" class="acquisition-card future" type="button" disabled title="Quick stationary multisensor capture is planned for a future release"><strong>Quick capture</strong><span>Stationary RGB-D and odometry capture</span><b>Coming later</b></button>
+              <button id="phase2LiveSurvey" class="acquisition-card future" type="button" disabled title="Live manual survey recording is planned for a future release"><strong>Live survey</strong><span>Record while manually driving the robot</span><b>Coming later</b></button>
+            </div>
+            <div class="field spaced-field">
+              <label for="phase2RecordingSelect">Available recordings</label>
+              <select id="phase2RecordingSelect" aria-label="Available server recordings"><option value="">Loading recordings…</option></select>
+            </div>
+            <div id="phase2RecordingMeta" class="recording-meta" aria-live="polite">Choose a recording to see its size, duration and sensors.</div>
+            <div class="survey-step-actions">
+              <button id="phase2ValidateRecordingBtn" class="secondary" type="button" disabled>Validate recording</button>
+              <span id="phase2ValidateStatus" class="inline-status" role="status">Validation required before processing.</span>
+            </div>
+            <details class="previous-runs">
+              <summary>Previously processed experiments</summary>
               <div class="field">
-                <label for="surveyRunSelect">Phase 2 survey run</label>
-                <select id="surveyRunSelect" aria-label="Phase 2 survey run"></select>
+                <label for="surveyRunSelect">Open a Phase 2 run</label>
+                <select id="surveyRunSelect" aria-label="Previously processed Phase 2 run"><option value="">Loading experiments…</option></select>
               </div>
-              <div class="cache-actions">
-                <button id="surveyRefreshBtn" class="secondary" type="button">Refresh runs</button>
-              </div>
-              <div class="field spaced-field">
-                <label for="surveyFileInput">Load local geometry JSON</label>
-                <input id="surveyFileInput" type="file" accept=".json,application/json" aria-label="Load local geometry JSON">
-              </div>
-            </div>
-          </details>
+              <button id="surveyRefreshBtn" class="secondary" type="button">Refresh experiments</button>
+            </details>
+          </section>
 
-          <details class="panel-section" open>
-            <summary>Planner review &amp; overrides</summary>
-            <div class="panel-body">
-              <div class="grid2">
-                <div class="field">
-                  <label for="surveyDirInput">Row dir (deg)</label>
-                  <input id="surveyDirInput" type="number" step="0.1" aria-label="Row direction degrees">
-                </div>
-                <div class="field">
-                  <label for="surveySpacingInput">Spacing (m)</label>
-                  <input id="surveySpacingInput" type="number" min="0.1" step="0.05" aria-label="Row spacing metres">
-                </div>
-              </div>
-              <div class="grid2">
-                <div class="field">
-                  <label for="surveyClearanceInput">Clearance (m)</label>
-                  <input id="surveyClearanceInput" type="number" min="0.1" step="0.05" aria-label="Robot clearance metres">
-                </div>
-                <div class="field">
-                  <label for="surveyHeadlandInput">Headland (m)</label>
-                  <input id="surveyHeadlandInput" type="number" min="0" step="0.1" aria-label="Headland inset metres">
-                </div>
-              </div>
-              <div class="grid2">
-                <div class="field">
-                  <label for="surveyStepInput">Step (m)</label>
-                  <input id="surveyStepInput" type="number" min="0.1" step="0.1" aria-label="Waypoint step metres">
-                </div>
-                <div class="field">
-                  <label for="surveyRobotKind">Robot</label>
-                  <select id="surveyRobotKind" aria-label="Robot kind">
-                    <option value="differential" selected>differential</option>
-                    <option value="skid_steer">skid_steer</option>
-                    <option value="ackermann">ackermann</option>
-                  </select>
-                </div>
-              </div>
-              <div class="field">
-                <label for="surveyStartCorner">Start corner</label>
-                <select id="surveyStartCorner" aria-label="Start corner">
-                  <option value="nw">nw</option>
-                  <option value="ne">ne</option>
-                  <option value="sw">sw</option>
-                  <option value="se" selected>se</option>
-                </select>
-              </div>
-              <div class="route-actions" style="margin-top:8px">
-                <button id="surveyReplanBtn" class="primary" type="button">Re-plan mission</button>
-                <button id="surveyResetOverridesBtn" class="secondary" type="button">Reset</button>
-              </div>
+          <section class="survey-step" aria-labelledby="phase2ProcessTitle">
+            <div class="survey-step-head"><span class="step-number">02</span><div><h3 id="phase2ProcessTitle">Process recording</h3><p>The job continues if you refresh or close this page.</p></div></div>
+            <label class="check-row experimental-option" for="phase2ExperimentalProposal"><input id="phase2ExperimentalProposal" type="checkbox"><span>Also create an experimental proposal using assumed parameters</span></label>
+            <div class="survey-step-actions">
+              <button id="phase2ProcessBtn" class="primary" type="button" disabled>Start processing</button>
+              <button id="phase2CancelBtn" class="secondary danger" type="button" disabled>Cancel job</button>
             </div>
-          </details>
+            <div id="phase2JobStatus" class="job-status" role="status" aria-live="polite">No processing job selected.</div>
+            <pre id="phase2JobLog" class="job-log hidden" aria-label="Recent processing output"></pre>
+          </section>
 
-          <details class="panel-section" open>
-            <summary>Parameters (detected / inferred / configured)</summary>
-            <div class="panel-body">
-              <div id="surveyParamsList"></div>
+          <section class="survey-step" aria-labelledby="phase2ReviewTitle">
+            <div class="survey-step-head"><span class="step-number">03</span><div><h3 id="phase2ReviewTitle">Review parameters</h3><p>Automatic estimates stay visible beside your corrections.</p></div></div>
+            <div id="phase2ProposalWarning" class="proposal-warning hidden" role="status"></div>
+            <div id="surveyParamsList" class="parameter-review-list"><div class="empty-state">Open an experiment to review its six mandatory planning parameters.</div></div>
+            <div id="phase2ReviewGate" class="review-gate" role="status">Choose an experiment to check parameter readiness.</div>
+            <button id="surveyResetOverridesBtn" class="secondary" type="button" disabled>Reset to saved values</button>
+          </section>
+
+          <section class="survey-step" aria-labelledby="phase2MissionTitle">
+            <div class="survey-step-head"><span class="step-number">04</span><div><h3 id="phase2MissionTitle">Generate mission</h3><p>Uses the existing GeoZigZag planner and wall-clearance checks.</p></div></div>
+            <button id="surveyReplanBtn" class="primary full-width" type="button" disabled>Generate mission</button>
+            <div id="surveyStatusCard" class="run-state idle"><div><strong>No experiment loaded</strong><span>Choose an existing run or process a recording.</span></div></div>
+          </section>
+
+          <section class="survey-step" aria-labelledby="phase2ExportTitle">
+            <div class="survey-step-head"><span class="step-number">05</span><div><h3 id="phase2ExportTitle">Export</h3><p>Files include the local frame and units.</p></div></div>
+            <div class="downloads survey-downloads">
+              <a id="surveyDownloadMission" class="download" role="link" aria-disabled="true" tabindex="-1">Mission JSON</a>
+              <a id="surveyDownloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">Waypoints CSV</a>
             </div>
-          </details>
+            <div id="surveyAssets" class="downloads run-assets"></div>
+          </section>
 
-          <details class="panel-section" open>
-            <summary>3-Odometry &amp; reconstruction</summary>
-            <div class="panel-body">
-              <div id="surveyOdomSummary"></div>
+          <details class="advanced-panel survey-advanced">
+            <summary>Advanced options and diagnostics</summary>
+            <div class="advanced-body">
+              <div class="grid2">
+                <div class="field"><label for="surveyClearanceInput">Robot clearance radius (m)</label><input id="surveyClearanceInput" type="number" min="0.1" max="50" step="0.05" value="0.3"></div>
+                <div class="field"><label for="surveyStepInput">Waypoint spacing (m)</label><input id="surveyStepInput" type="number" min="0.1" max="20" step="0.1" value="0.5"></div>
+              </div>
+              <div class="grid2">
+                <div class="field"><label for="surveyRobotKind">Robot type</label><select id="surveyRobotKind"><option value="differential">Differential</option><option value="skid_steer">Skid steer</option><option value="ackermann">Ackermann</option></select></div>
+                <div class="field"><label for="surveyStartCorner">Start corner</label><select id="surveyStartCorner"><option value="nw">North-west</option><option value="ne">North-east</option><option value="sw">South-west</option><option value="se" selected>South-east</option></select></div>
+              </div>
+              <div class="field spaced-field"><label for="surveyFileInput">Load local geometry JSON</label><input id="surveyFileInput" type="file" accept=".json,application/json" aria-label="Load local geometry JSON"></div>
+              <div class="field"><span class="field-label">Odometry and reconstruction diagnostics</span><div id="surveyOdomSummary"></div></div>
             </div>
           </details>
         </div>
@@ -580,6 +583,7 @@
 
 <script src="static/robot-coverage.js"></script>
 <script src="static/phase2-survey.js"></script>
+<script src="static/phase2-workflow.js"></script>
 <script src="static/studio.js"></script>
 <script src="static/place-search.js"></script>
 </body>
