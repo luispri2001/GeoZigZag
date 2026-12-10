@@ -826,6 +826,11 @@ class SourceArbitrationTests(unittest.TestCase):
             self.assertIsNone(man["selected_odom_source"])
             gl = json.loads((out_dir / "gnss/gnss_localization.json").read_text(encoding="utf-8"))
             self.assertEqual(gl["source_arbitration"]["credible_sources"], [])
+            ps = json.loads((out_dir / "planning/parameter_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(ps["coordinate_frame"], "odom")
+            self.assertNotEqual(ps["coordinate_frame"], "local_enu")
+            confirm_keys = [c["item"] for c in ps["manual_confirmation_required"]]
+            self.assertEqual(len(confirm_keys), len(set(confirm_keys)))
 
 
 def _synthetic_wall_frame_data(

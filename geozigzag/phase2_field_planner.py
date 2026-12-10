@@ -818,7 +818,13 @@ def build_manual_confirmation_requirements(
             "action_required": "Confirm row start/end positions on the map before field execution.",
         })
 
-    if gm and not bool(gm.get("spacing_corroborated_multi_gap", int(gm.get("wall_count", 0)) >= 3)):
+    sp_entry_prov = str((entries.get("row_spacing_m") or {}).get("final_provenance", ""))
+    if (
+        gm
+        and gm.get("row_spacing_m") is not None
+        and sp_entry_prov not in {"assumed", "missing"}
+        and not bool(gm.get("spacing_corroborated_multi_gap", int(gm.get("wall_count", 0)) >= 3))
+    ):
         items.append({
             "item": "row_spacing_m",
             "status": "single_gap_uncorroborated",

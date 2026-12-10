@@ -908,10 +908,6 @@ def _run_field_survey_stages(
                 if best_ranked_key is not None
                 else None
             ) or local_primary_geom.get("partial_estimates")
-            if best_ranked_key is not None and best_ranked_key in enu_frame_data_by_source:
-                active_frame_data = enu_frame_data_by_source[best_ranked_key]
-                active_obs_jsonl = enu_obs_path_by_source[best_ranked_key]
-                active_poses = enu_poses_aligned_by_source[best_ranked_key]
             geom_result = {
                 "status": "ABSTAINED_INSUFFICIENT_LOCALIZATION_CONFIDENCE",
                 "reason": arbitration_report["selection_reason"],
