@@ -136,4 +136,6 @@
 - [x] **Step 2: Launch the app in the feature worktree and inspect existing Segment A and Segment B runs** through the browser; confirm originals are read-only and provenance is visible.
 - [x] **Step 3: Capture screenshots** of Phase 1, recording selection, active processing, parameter review, and generated mission/export in `docs/phase2/screenshots/phase2-survey-web/`.
 - [x] **Step 4: Run relevant backend, planner, contract, integration, and browser suites**; report exact commands/results and explicitly mark any unavailable real-bag execution rather than substituting a simulation claim.
-- [ ] **Step 5: Review `git diff`, confirm only `phase2/survey-web` changed, verify the local identity and GitHub email mapping for `luispri2001`, then commit with descriptive project-specific messages.**
+- [x] **Step 5: Review `git diff`, confirm only `phase2/survey-web` changed, verify the local identity and GitHub email mapping for `luispri2001`, then commit with descriptive project-specific messages.**
+
+**Implementation commit:** `6f3e082d63bbb7831ced0c029dac0e4ddc2ab416` (`feat(phase2): add rosbag survey web workflow`).
