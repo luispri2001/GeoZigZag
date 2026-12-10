@@ -1,16 +1,18 @@
 # GeoZigZag Phase 2 — Backend & Perception to Web UI Handoff (Codex Frontend Contract)
 
-Date: 2026-12-09  
+Date: 2026-12-10  
 Branch: `phase2/reusable-pipeline`  
+Baseline Tag: `phase2-wildboar2-experimental-baseline-2026-12-10`  
 Worktree: `/home/robotica/.codex/worktrees/phase2-sensorless-execution/GeoZigZag`  
-Artifacts root: `/home/robotica/.local/share/geozigzag/phase2/artifacts`
+Artifacts root: `/home/robotica/.local/share/geozigzag/phase2/artifacts`  
+Verified suites: `278` general/pipeline tests OK + `44` ROS 2 Gazebo package tests OK (`1` skipped, `0` failures)
 
 ---
 
 ## 1. Ownership Split
 
-- **Backend / Offline Perception / Odometry / Planner (completed here):** rosbag validation, variable `CameraInfo` association, `/tf` vs `/tf_static` conflict resolution, odometry validity & segmentation, 3-odometry comparison, local-metric wall estimation with partial-result preservation, autonomous parameter summary/completion, HTTP API data exposure (`geozigzag/phase2_web_api.py`, `geozigzag/web_server.py`).
-- **Frontend (Codex scope tomorrow, `web/`):** rosbag selection UI, offline processing trigger UI (when wired), interactive parameter review/editing table (`detected` / `inferred` / `assumed` / `manual` / `missing` / `configured`), confirmation gating, and local-metric mission visualization. No `web/` files were modified in this branch update.
+- **Backend / Offline Perception / Odometry / Planner (consolidated on `phase2/reusable-pipeline`):** rosbag validation, variable `CameraInfo` association, `/tf` vs `/tf_static` conflict resolution, odometry validity & segmentation, 3-odometry comparison, geometrically coherent orientation-family scoring (`37ea151`), frame-deduplicated 1D KDE physical wall association with irregular-spacing preservation (`73a40dd`), autonomous parameter summary/completion, and HTTP API data exposure (`geozigzag/phase2_web_api.py`, `geozigzag/web_server.py`).
+- **Frontend (`Codex` scope, `web/`):** rosbag selection UI, offline processing trigger UI (when wired), interactive parameter review/editing table (`detected` / `inferred` / `assumed` / `manual` / `missing` / `configured`), confirmation gating, and local-metric mission visualization. No `web/` files were modified in the consolidation updates (`c758d3c`–`73a40dd`).
 
 ---
 
@@ -130,6 +132,17 @@ Additional planner/robot settings included with `mandatory: false`, `final_prove
 - **Top-level run status enum (`manifest.status`):** `RUNNING`, `PLAN_READY_EXECUTION_DISABLED`, `ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY`, `ABSTAINED_ORIENTATION_AMBIGUOUS`, `ABSTAINED_SPACING_INCONSISTENT`, `ABSTAINED_INSUFFICIENT_COMMON_SUPPORT`, `ABSTAINED_CLEARANCE_UNSAFE`, `ABSTAINED_PLANNER_INFEASIBLE`, `FAILED`.
 - **`stages.experimental_mission.status`:** `EXPERIMENTAL_PLANNED`, `PLANNED`, `ABSTAINED_CLEARANCE_UNSAFE`, `ABSTAINED_PLANNER_INFEASIBLE`.
 
+### Additive Backward-Compatible Payload Fields (`37ea151` & `73a40dd`)
+
+All existing JSON shapes and status enums remain intact; the updates add read-only diagnostic and spacing metadata:
+- **`diagnostics.orientation_families[]`** *(from `37ea151`)*: `quality_score`, `distinct_mode_count`, `strong_mode_count`, `multiwall_support`, `mean_obs_per_wall`, `mean_continuity`, `mean_line_rmse_m`, `separation_ratio`, `spacing_regularity`, `total_covered_span_m`.
+- **`diagnostics.wall_association`** *(from `73a40dd`)*: `method` (`"frame_deduplicated_1d_kde_peak_valley"`), `bandwidth_m`, `relative_prominence_threshold`, `min_unique_frames_per_wall`, `raw_peak_count`, `prominent_peak_count`, `rejected_weak_peaks`, `rejected_low_support_peaks`, `duplicate_downweighted_observations`, `clutter_observations_filtered`, `kept_candidate_groups`, `kept_wall_count`.
+- **Per-wall objects (`walls[]` & `partial_estimates.wall_candidates[]`):** `peak_offset_m`, `peak_relative_prominence`, `effective_frame_weight`.
+- **Spacing & irregular-spacing fields:**
+  - `geometry_model` (`GEOMETRY_READY`): `spacing_median_m`, `spacing_mad_m`, `navigable_lane_count`, `irregular_spacing_detected` (`false`).
+  - `partial_estimates` (`ABSTAINED_*`): `spacing_mad_m`, `navigable_lane_count`, `navigable_lane_offsets_m`, `subnavigable_gap_count`, `irregular_spacing_detected`.
+- **Inlier-majority spacing completion (`parameter_summary.json`):** when `>= 3` and `>= 65%` of `navigable_corridor_gaps` match the median within `equal_spacing_tolerance_m` despite an outlier wide bay (e.g., Segment A `2.056 m`), `row_spacing_m` stays `inferred` with `automatic_uncertainty` set to robust MAD and both `mad` and `rms` noted in `notes`.
+
 ---
 
 ## 7. Future Acquisition Modes (Architecture Roadmap — Not Yet Implemented)
@@ -138,3 +151,34 @@ The backend contract above (`run_id` artifacts + `parameter_summary.json` + oper
 1. **Mode 1 — Import existing rosbag (available now via CLI):** operator selects an immutable rosbag (and optional `odometry_validity` segment / `--time-window-ns`), triggering offline reconstruction + parameter extraction + UI review.
 2. **Mode 2 — UI-triggered manual survey recording (future):** UI starts/stops a read-only `ros2 bag record` session on `/wildboar2/*` perception/odom/TF topics while operator teleoperates manually (no autonomous motion commands from GeoZigZag), then immediately runs Mode 1's pipeline on the recorded bag.
 3. **Mode 3 — Stationary multisensor snapshot (future):** while robot is stationary before entering rows, capture a short burst (`~2–5 s`) of RGB-D + TF + IMU + odometry, extract visible row orientation, local inter-wall spacing, and lane-0 lateral offset from the single viewpoint, mark unobserved longitudinal length / lane count / headland as `missing`, and let the operator complete them in the UI before generating an operator-confirmed local mission.
+
+---
+
+## 8. Recommended Starting Point & Verification Runs for Codex
+
+- **Git starting point:** branch from `phase2/reusable-pipeline` at tag `phase2-wildboar2-experimental-baseline-2026-12-10`. Do **not** merge into `main` or modify perception/planning modules without coordinating contract changes.
+- **Launch local web backend against recorded Wildboar 2 artifacts:**
+  ```bash
+  python3 -m geozigzag.web_server --phase2-runs-dir ~/.local/share/geozigzag/phase2/artifacts
+  ```
+- **Two verified real Wildboar 2 runs (`geozigzag_field_20261209_130857`) covering both main UI states:**
+  1. **Accepted automatic mission (`PLAN_READY_EXECUTION_DISABLED`):**
+     - `run_id`: `GZP2-P2-WILDBOAR2-SURVEY-002__segment_b_post_restart_174_211s_wall_assoc_fix`
+     - State: `has_geometry: true`, `has_mission: true`, `has_experimental_mission: true`; EKF detects `row_direction_deg = 34.8° ± 2.62°`, `row_spacing_m = 1.025 m`, `2` walls, `1` lane, `10.19 m` span (`PLAN_READY_EXECUTION_DISABLED`: `25 wps`, `11.68 m`, `min_clr = 0.513 m`; completion counts `D=2, I=3, A=1` with only `headland_m` assumed). Wheel (`32.5°`, `4` walls) and ZED (`36.8°`, `5` walls) also reach `GEOMETRY_READY`.
+  2. **Abstention + irregular spacing + experimental completion (`ABSTAINED_SPACING_INCONSISTENT`):**
+     - `run_id`: `GZP2-P2-WILDBOAR2-SURVEY-002__segment_a_pre_spin_0_116s_wall_assoc_fix`
+     - State: `has_geometry: false`, `has_mission: false`, `has_experimental_mission: true`; EKF extracts `7` physical walls at `41.0° ± 2.68°` with `6` navigable gaps `[1.214, 2.056, 1.158, 1.013, 1.132, 1.371] m` (`irregular_spacing_detected: true`), inferring `row_spacing_m = 1.186 m ± 0.113 m (MAD)` and `lane_count = 6`, with `EXPERIMENTAL_PLANNED` (`33.42 m`, `101 wps`, `min_clr = 0.400 m`, `D=1, I=2, A=3`).
+- **Concrete initial UI tasks for Codex (`web/`):**
+  1. Populate the Field Survey run selector from `GET /api/phase2/runs` and fetch details via `GET /api/phase2/runs/<run_id>`.
+  2. Render the parameter review table from `parameter_summary.json` using distinct provenance badges (`detected`, `inferred`, `assumed`, `manual`, `missing`, `configured`) and tooltips/callouts showing `assumption_record.why_not_estimated_automatically` and `expected_mission_impact`.
+  3. Wire interactive parameter overrides to `POST /api/phase2/plan` (and `POST /api/coverage/local` when adjusting polygon/lanes), keeping `unvalidated_experimental_proposal` gating visible until the operator explicitly confirms/edits all `assumed` / `missing` mandatory fields.
+  4. Display `topdown_experimental_svg` / `topdown_svg`, `odometry_png`, `sample_rgbd_png`, and multi-odometry comparison panels cleanly from `/api/phase2/runs/<run_id>/asset/<asset_key>`.
+
+---
+
+## 9. Known Backend Limitations & Pending Backend Tasks
+
+- **Non-uniform / variable `lane_offsets_m` planning (next backend priority):** `plan_mission_from_geometry` and `local_coverage_request` still generate fixed-pitch grids (`anchor + k * row_spacing_m`), so multi-bay irregular fields like Segment A (`2.056 m` bay) abstain on equal-spacing checks (`ABSTAINED_SPACING_INCONSISTENT`). Supporting explicit per-corridor `lane_offsets_m` is the next planned backend task.
+- **Unintentional spin & open-loop wheel drift in the current bag:** Segment A (`0–116.5 s`) and Segment B (`174.15–210.69 s`) are separated by a `116.5–174.15 s` spin/restart interval (EKF jump `238.5 m`, ZED reset `43.9 m`), and Segment A Wheel odometry remains `ABSTAINED_ORIENTATION_AMBIGUOUS` due to `~25–45°` heading drift on grass turns.
+- **Endpoints, headlands, and tape ground truth:** Most endpoints remain `inferred` (`segmentation_boundary` / `image_boundary`), `headland_m` is never measured by perception, and a new clean survey with physical ground-truth measurements is still pending.
+- **Parked items:** Mode 2 (UI bag recording) and Mode 3 (stationary snapshot) remain roadmap items; Gazebo Turn-16 controller diagnostics remain parked for Phase 3 (`docs/phase2/phase3_deferred_diagnostics.md`).
