@@ -346,6 +346,8 @@ def _reconstruction_environment(env: dict[str, str], config: dict[str, Any]) -> 
         env["GEOZIGZAG_RGBD_SYNC_TOLERANCE_NS"] = str(int(recon["rgbd_sync_tolerance_ns"]))
     if recon.get("camera_info_tolerance_ns") is not None:
         env["GEOZIGZAG_CAMERA_INFO_TOLERANCE_NS"] = str(int(recon["camera_info_tolerance_ns"]))
+    if recon.get("max_attitude_tilt_deg") is not None:
+        env["GEOZIGZAG_MAX_ATTITUDE_TILT_DEG"] = str(float(recon["max_attitude_tilt_deg"]))
     window = recon.get("time_window_ns")
     if window:
         env["GEOZIGZAG_TIME_WINDOW_NS"] = f"{int(window[0])},{int(window[1])}"
@@ -443,11 +445,18 @@ def _summarize_source_reconstruction(
 def _poses_in_observation_frame(
     native_poses: list[dict[str, Any]],
     frame_data: dict[str, Any],
+    *,
+    expected_odom_topic: str | None = None,
+    expected_odom_source: str | None = None,
 ) -> list[dict[str, Any]]:
     """Map native `odom_source` base_link poses into `frame_data`'s observation coordinate frame."""
     from .phase2_gnss_trajectory import extract_native_to_observation_se2
 
-    native_to_obs = extract_native_to_observation_se2(frame_data)
+    native_to_obs = extract_native_to_observation_se2(
+        frame_data,
+        expected_odom_topic=expected_odom_topic,
+        expected_odom_source=expected_odom_source,
+    )
     if native_to_obs is None:
         return [dict(pose) for pose in native_poses]
     alpha, ax, ay = native_to_obs
@@ -525,11 +534,15 @@ def _run_odom_reconstruction_comparison(
                 timeout_s=3600.0,
             )
             sub_frame_data = json.loads((sub_out / "frame_processing.json").read_text(encoding="utf-8"))
-            native_poses = (
-                odom_series.get("base_streams", {}).get(src_key)
-                or odom_series["raw_streams"].get(topic, [])
+            native_poses = odom_series.get("base_streams", {}).get(src_key, [])
+            if not native_poses and odom_series.get("stream_provenance", {}).get(src_key, {}).get("base_conversion_valid", True):
+                native_poses = odom_series["raw_streams"].get(topic, [])
+            sub_poses = _poses_in_observation_frame(
+                native_poses,
+                sub_frame_data,
+                expected_odom_topic=topic,
+                expected_odom_source="odom_topic",
             )
-            sub_poses = _poses_in_observation_frame(native_poses, sub_frame_data)
             sub_geom = estimate_field_geometry(
                 sub_frame_data,
                 config=config,
@@ -609,6 +622,7 @@ def _run_field_survey_stages(
     odom_dir.mkdir(parents=True, exist_ok=True)
     raw_window = config.get("reconstruction", {}).get("time_window_ns")
     time_window_ns = (int(raw_window[0]), int(raw_window[1])) if raw_window else None
+    gnss_cfg = dict(config.get("gnss") or {})
     odom_report, odom_series = compare_odometry_streams(
         source_bag,
         primary_topic=str(topics.get("odom", "/wildboar2/odom")),
@@ -616,6 +630,7 @@ def _run_field_survey_stages(
         zed_topic=str(topics.get("zed_odom", "/wildboar2/zed/odom")),
         tf_topic=str(topics.get("tf", "/tf")),
         tf_static_topic=str(topics.get("tf_static", "/tf_static")),
+        base_frame=str(gnss_cfg.get("base_frame", "base_link")),
         time_window_ns=time_window_ns,
     )
     odom_json_path = odom_dir / "odometry_comparison.json"
@@ -631,7 +646,7 @@ def _run_field_survey_stages(
     }
 
     primary_topic = str(topics.get("odom", "/wildboar2/odom"))
-    base_streams = odom_series.get("base_streams") or {
+    base_streams = odom_series["base_streams"] if "base_streams" in odom_series else {
         "primary_odom": odom_series["raw_streams"].get(primary_topic, []),
         "wheel_odom": odom_series["raw_streams"].get(str(topics.get("wheel_odom", "/wildboar2/wheel/odometry")), []),
         "zed_odom": odom_series["raw_streams"].get(str(topics.get("zed_odom", "/wildboar2/zed/odom")), []),
@@ -646,7 +661,6 @@ def _run_field_survey_stages(
     )
 
     # GNSS ingestion, quality assessment & ENU localization alignment
-    gnss_cfg = dict(config.get("gnss") or {})
     all_stamps = [
         int(p["timestamp_ns"])
         for poses in base_streams.values()
@@ -785,6 +799,11 @@ def _run_field_survey_stages(
                 geo_ref = {"valid": False, "datum": "WGS84", "reason": f"reconstruction_unavailable_for_{selected_src}"}
 
     if gnss_used and geo_ref.get("valid"):
+        topic_by_src = {
+            "primary_odom": primary_topic,
+            "wheel_odom": str(topics.get("wheel_odom", "/wildboar2/wheel/odometry")),
+            "zed_odom": str(topics.get("zed_odom", "/wildboar2/zed/odom")),
+        }
         src_align = gnss_localization["per_source_alignments"][selected_src]
         src_align_with_poses = {**src_align, "enu_poses": enu_poses_by_source.get(selected_src, [])}
         enu_dir = gnss_dir / "enu_reconstruction"
@@ -794,6 +813,8 @@ def _run_field_survey_stages(
             odom_poses=base_streams.get(selected_src, []),
             alignment_result=src_align_with_poses,
             out_dir=enu_dir,
+            config=config,
+            expected_odom_topic=topic_by_src.get(selected_src),
         )
         write_json_new(gnss_dir / "enu_trajectory.json", {
             "coordinate_frame": "local_enu",
@@ -847,6 +868,8 @@ def _run_field_survey_stages(
                     odom_poses=base_streams.get(s_key, []),
                     alignment_result={**s_align, "enu_poses": enu_poses_by_source.get(s_key, [])},
                     out_dir=gnss_dir / f"enu_reconstruction_{s_key}",
+                    config=config,
+                    expected_odom_topic=topic_by_src.get(s_key),
                 )
                 s_enu_geom = estimate_field_geometry(
                     s_enu_fd, config=config, observations_jsonl=s_enu_obs, odom_poses=s_enu_poses
@@ -1051,7 +1074,12 @@ def _run_field_survey_stages(
                 base_pts = odom_series.get("base_streams", {}).get(src_key, [])
                 aligned_pts = odom_series.get("aligned_streams", {}).get(src_key, [])
                 if base_pts:
-                    sub_poses = _poses_in_observation_frame(base_pts, sub_fd)
+                    sub_poses = _poses_in_observation_frame(
+                        base_pts,
+                        sub_fd,
+                        expected_odom_topic=sub_topic,
+                        expected_odom_source="odom_topic",
+                    )
                 elif aligned_pts and primary_ref is not None:
                     x0 = float(primary_ref["x_m"])
                     y0 = float(primary_ref["y_m"])

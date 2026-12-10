@@ -109,26 +109,75 @@ def _se2_relative_to_start(
     return relative
 
 
-def _summarize_stream(raw_poses: list[dict[str, Any]], aligned_poses: list[dict[str, Any]],
-                      frame_ids: Counter, child_frame_ids: Counter,
-                      extrinsic_note: str) -> dict[str, Any]:
+def _quat_valid_and_normalized(q: Any) -> tuple[float, float, float, float] | None:
+    try:
+        vals = (float(q.x), float(q.y), float(q.z), float(q.w))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    norm = math.sqrt(sum(v * v for v in vals))
+    if not (0.5 <= norm <= 1.5):
+        return None
+    return (vals[0] / norm, vals[1] / norm, vals[2] / norm, vals[3] / norm)
+
+
+def _summarize_stream(
+    raw_poses: list[dict[str, Any]],
+    aligned_poses: list[dict[str, Any]],
+    frame_ids: Counter,
+    child_frame_ids: Counter,
+    extrinsic_note: str,
+    *,
+    base_conversion_valid: bool = True,
+    base_conversion_reason: str | None = None,
+    nonfinite_dropped_count: int = 0,
+    frame_pairs: Counter | None = None,
+) -> dict[str, Any]:
     if not raw_poses:
-        return {"available": False, "count": 0}
+        return {
+            "available": False,
+            "count": 0,
+            "base_conversion_valid": False,
+            "base_conversion_reason": base_conversion_reason or "stream_unavailable",
+            "nonfinite_dropped_count": int(nonfinite_dropped_count),
+        }
     stamps = [p["timestamp_ns"] for p in raw_poses]
     dt_ms = [(b - a) / 1e6 for a, b in zip(stamps, stamps[1:])]
     monotonic = all(b > a for a, b in zip(stamps, stamps[1:]))
-    xs = [p["x_m"] for p in aligned_poses]
-    ys = [p["y_m"] for p in aligned_poses]
-    yaws = np.unwrap([p["yaw_rad"] for p in aligned_poses])
-    path_length = sum(
-        math.hypot(b["x_m"] - a["x_m"], b["y_m"] - a["y_m"])
-        for a, b in zip(aligned_poses, aligned_poses[1:])
-    )
     duration_s = (stamps[-1] - stamps[0]) / 1e9 if len(stamps) >= 2 else 0.0
     rate_hz = (len(stamps) - 1) / duration_s if duration_s > 0 else None
+    if aligned_poses:
+        xs = [p["x_m"] for p in aligned_poses]
+        ys = [p["y_m"] for p in aligned_poses]
+        yaws = np.unwrap([p["yaw_rad"] for p in aligned_poses])
+        path_length = sum(
+            math.hypot(b["x_m"] - a["x_m"], b["y_m"] - a["y_m"])
+            for a, b in zip(aligned_poses, aligned_poses[1:])
+        )
+        rel_summary: dict[str, Any] = {
+            "path_length_m": path_length,
+            "net_displacement_m": math.hypot(xs[-1] - xs[0], ys[-1] - ys[0]),
+            "final_yaw_deg": math.degrees(float(yaws[-1] - yaws[0])),
+            "total_yaw_excursion_deg": math.degrees(float(np.max(yaws) - np.min(yaws))),
+            "bbox_xy_m": [min(xs), max(xs), min(ys), max(ys)],
+            "max_linear_speed_mps": max(abs(p["vx_mps"]) for p in aligned_poses),
+            "max_angular_speed_radps": max(abs(p["wz_radps"]) for p in aligned_poses),
+        }
+    else:
+        rel_summary = {
+            "path_length_m": 0.0,
+            "net_displacement_m": 0.0,
+            "final_yaw_deg": 0.0,
+            "total_yaw_excursion_deg": 0.0,
+            "bbox_xy_m": [],
+            "max_linear_speed_mps": 0.0,
+            "max_angular_speed_radps": 0.0,
+        }
     return {
         "available": True,
         "count": len(raw_poses),
+        "nonfinite_dropped_count": int(nonfinite_dropped_count),
         "duration_s": duration_s,
         "rate_hz": rate_hz,
         "strictly_monotonic_stamps": monotonic,
@@ -139,7 +188,10 @@ def _summarize_stream(raw_poses: list[dict[str, Any]], aligned_poses: list[dict[
         },
         "frame_ids": dict(frame_ids),
         "child_frame_ids": dict(child_frame_ids),
+        "frame_pairs": [{"frame_id": f, "child_frame_id": c, "count": n} for (f, c), n in sorted((frame_pairs or {}).items())],
         "base_conversion": extrinsic_note,
+        "base_conversion_valid": bool(base_conversion_valid),
+        "base_conversion_reason": base_conversion_reason,
         "raw_start_pose": {
             "x_m": raw_poses[0]["x_m"],
             "y_m": raw_poses[0]["y_m"],
@@ -152,15 +204,7 @@ def _summarize_stream(raw_poses: list[dict[str, Any]], aligned_poses: list[dict[
             "z_m": raw_poses[-1]["z_m"],
             "yaw_rad": raw_poses[-1]["yaw_rad"],
         },
-        "relative_summary": {
-            "path_length_m": path_length,
-            "net_displacement_m": math.hypot(xs[-1] - xs[0], ys[-1] - ys[0]),
-            "final_yaw_deg": math.degrees(float(yaws[-1] - yaws[0])),
-            "total_yaw_excursion_deg": math.degrees(float(np.max(yaws) - np.min(yaws))),
-            "bbox_xy_m": [min(xs), max(xs), min(ys), max(ys)],
-            "max_linear_speed_mps": max(abs(p["vx_mps"]) for p in aligned_poses),
-            "max_angular_speed_radps": max(abs(p["wz_radps"]) for p in aligned_poses),
-        },
+        "relative_summary": rel_summary,
     }
 
 
@@ -270,6 +314,7 @@ def compare_odometry_streams(
     zed_topic: str = "/wildboar2/zed/odom",
     tf_topic: str = "/tf",
     tf_static_topic: str = "/tf_static",
+    base_frame: str = "base_link",
     sync_tolerance_ns: int = 100_000_000,
     time_window_ns: tuple[int, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -300,6 +345,8 @@ def compare_odometry_streams(
     raw_streams: dict[str, list[dict[str, Any]]] = defaultdict(list)
     frame_ids: dict[str, Counter] = defaultdict(Counter)
     child_frame_ids: dict[str, Counter] = defaultdict(Counter)
+    frame_pairs: dict[str, Counter] = defaultdict(Counter)
+    nonfinite_dropped: Counter = Counter()
     tf_poses: dict[tuple[str, str, int], tuple[float, float, float, float, float, float, float]] = {}
     tf_edges: Counter = Counter()
     static_tf_deferred: list[Any] = []
@@ -349,20 +396,33 @@ def compare_odometry_streams(
                 continue
             p = msg.pose.pose.position
             q = msg.pose.pose.orientation
-            frame_ids[topic][str(msg.header.frame_id)] += 1
-            child_frame_ids[topic][str(msg.child_frame_id)] += 1
+            px, py, pz = float(p.x), float(p.y), float(p.z)
+            q_normed = _quat_valid_and_normalized(q)
+            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)) or q_normed is None:
+                nonfinite_dropped[topic] += 1
+                continue
+            f_str = str(msg.header.frame_id)
+            c_str = str(msg.child_frame_id)
+            frame_ids[topic][f_str] += 1
+            child_frame_ids[topic][c_str] += 1
+            frame_pairs[topic][(f_str, c_str)] += 1
+            qx, qy, qz, qw = q_normed
+            yaw_val = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            vx = float(msg.twist.twist.linear.x)
+            vy = float(msg.twist.twist.linear.y)
+            wz = float(msg.twist.twist.angular.z)
             raw_streams[topic].append({
                 "timestamp_ns": stamp,
-                "frame_id": str(msg.header.frame_id),
-                "child_frame_id": str(msg.child_frame_id),
-                "x_m": float(p.x),
-                "y_m": float(p.y),
-                "z_m": float(p.z),
-                "q_xyzw": (float(q.x), float(q.y), float(q.z), float(q.w)),
-                "yaw_rad": _quat_to_yaw(q),
-                "vx_mps": float(msg.twist.twist.linear.x),
-                "vy_mps": float(msg.twist.twist.linear.y),
-                "wz_radps": float(msg.twist.twist.angular.z),
+                "frame_id": f_str,
+                "child_frame_id": c_str,
+                "x_m": px,
+                "y_m": py,
+                "z_m": pz,
+                "q_xyzw": q_normed,
+                "yaw_rad": yaw_val,
+                "vx_mps": vx if math.isfinite(vx) else 0.0,
+                "vy_mps": vy if math.isfinite(vy) else 0.0,
+                "wz_radps": wz if math.isfinite(wz) else 0.0,
             })
 
     for tr in static_tf_deferred:
@@ -374,11 +434,11 @@ def compare_odometry_streams(
     # Discover static extrinsics relative to base_link / base_footprint
     extrinsics: dict[str, Any] = {}
     for parent, child in (
-        ("base_footprint", "base_link"),
-        ("base_link", "zed_camera_link"),
-        ("base_link", "zed_left_camera_frame_optical"),
-        ("base_link", "imu_link"),
-        ("base_link", "zed_imu_link"),
+        ("base_footprint", base_frame),
+        (base_frame, "zed_camera_link"),
+        (base_frame, "zed_left_camera_frame_optical"),
+        (base_frame, "imu_link"),
+        (base_frame, "zed_imu_link"),
     ):
         try:
             tr = tf_buffer.lookup_transform(parent, child, Time(seconds=0))
@@ -403,21 +463,60 @@ def compare_odometry_streams(
     raw_by_label: dict[str, list[dict[str, Any]]] = {}
     base_converted: dict[str, list[dict[str, Any]]] = {}
     extrinsic_notes: dict[str, str] = {}
+    base_conversion_valid: dict[str, bool] = {}
+    base_conversion_reasons: dict[str, str | None] = {}
     aligned_streams: dict[str, list[dict[str, float]]] = {}
     stream_summaries: dict[str, Any] = {}
+    stream_provenance: dict[str, Any] = {}
 
     for label, topic in stream_topics:
         raw_list = sorted(raw_streams.get(topic, []), key=lambda item: item["timestamp_ns"])
         raw_by_label[label] = raw_list
         if not raw_list:
             base_converted[label] = []
+            base_conversion_valid[label] = False
+            base_conversion_reasons[label] = "stream_unavailable"
+            extrinsic_notes[label] = "stream unavailable"
+            stream_provenance[label] = {
+                "topic": topic,
+                "available": False,
+                "base_conversion_valid": False,
+                "base_conversion_reason": "stream_unavailable",
+                "frame_pair": None,
+                "nonfinite_dropped_count": int(nonfinite_dropped[topic]),
+            }
             continue
-        dominant_child = child_frame_ids[topic].most_common(1)[0][0]
+        unique_pairs = sorted(frame_pairs[topic].keys())
+        if len(unique_pairs) > 1:
+            reason = f"heterogeneous_odom_frame_pairs:{unique_pairs}"
+            base_converted[label] = []
+            base_conversion_valid[label] = False
+            base_conversion_reasons[label] = reason
+            extrinsic_notes[label] = f"rejected {topic}: {reason}"
+            stream_provenance[label] = {
+                "topic": topic,
+                "available": True,
+                "base_conversion_valid": False,
+                "base_conversion_reason": reason,
+                "frame_pairs": unique_pairs,
+                "nonfinite_dropped_count": int(nonfinite_dropped[topic]),
+            }
+            continue
+        single_parent, single_child = unique_pairs[0]
         converted: list[dict[str, Any]] = []
-        extrinsic_note = f"native {dominant_child} (planar XY identical to base_link)"
-        if dominant_child not in ("base_link", "base_footprint", ""):
+        conv_valid = False
+        conv_reason: str | None = None
+        if single_child in (base_frame, "base_link", "base_footprint"):
+            converted = list(raw_list)
+            conv_valid = True
+            extrinsic_note = f"native {single_child} (planar XY identical to {base_frame})"
+        elif not single_child:
+            conv_valid = False
+            conv_reason = "empty_child_frame_id"
+            extrinsic_note = f"rejected {topic}: empty child_frame_id cannot be mapped to {base_frame}"
+        else:
             try:
-                tr_base_to_child = tf_buffer.lookup_transform("base_link", dominant_child, Time(seconds=0))
+                tr_base_to_child = tf_buffer.lookup_transform(base_frame, single_child, Time(seconds=0))
                 mat_base_to_child = _transform_to_matrix(tr_base_to_child)
                 mat_child_to_base = np.linalg.inv(mat_base_to_child)
                 for item in raw_list:
@@ -431,17 +530,29 @@ def compare_odometry_streams(
                         "z_m": bz,
                         "yaw_rad": byaw,
                     })
+                conv_valid = True
                 extrinsic_note = (
-                    f"converted from {dominant_child} to base_link using static TF "
-                    f"inv(T_base_link->{dominant_child})"
+                    f"converted from {single_child} to {base_frame} using static TF "
+                    f"inv(T_{base_frame}->{single_child})"
                 )
             except Exception as exc:
-                converted = list(raw_list)
-                extrinsic_note = f"raw {dominant_child} (static TF to base_link unavailable: {exc})"
-        else:
-            converted = list(raw_list)
-        base_converted[label] = converted
+                conv_valid = False
+                conv_reason = f"missing_static_extrinsic_{base_frame}_to_{single_child}"
+                extrinsic_note = (
+                    f"rejected {single_child} (static TF {base_frame}->{single_child} unavailable: {exc})"
+                )
+        base_converted[label] = converted if conv_valid else []
+        base_conversion_valid[label] = conv_valid
+        base_conversion_reasons[label] = conv_reason
         extrinsic_notes[label] = extrinsic_note
+        stream_provenance[label] = {
+            "topic": topic,
+            "available": True,
+            "base_conversion_valid": conv_valid,
+            "base_conversion_reason": conv_reason,
+            "frame_pair": [single_parent, single_child],
+            "nonfinite_dropped_count": int(nonfinite_dropped[topic]),
+        }
 
     active = {label: poses for label, poses in base_converted.items() if poses}
     common_t0_ns: int | None = None
@@ -457,13 +568,30 @@ def compare_odometry_streams(
         raw_list = raw_by_label[label]
         if not raw_list:
             aligned_streams[label] = []
-            stream_summaries[label] = {"topic": topic, "available": False, "count": 0}
+            stream_summaries[label] = {
+                "topic": topic,
+                "available": False,
+                "count": 0,
+                "base_conversion_valid": False,
+                "base_conversion_reason": base_conversion_reasons[label],
+                "nonfinite_dropped_count": int(nonfinite_dropped[topic]),
+            }
             continue
-        aligned = _se2_relative_to_start(base_converted[label], t0_ns=common_t0_ns)
+        aligned = _se2_relative_to_start(base_converted[label], t0_ns=common_t0_ns) if base_converted[label] else []
         aligned_streams[label] = aligned
         stream_summaries[label] = {
             "topic": topic,
-            **_summarize_stream(raw_list, aligned, frame_ids[topic], child_frame_ids[topic], extrinsic_notes[label]),
+            **_summarize_stream(
+                raw_list,
+                aligned,
+                frame_ids[topic],
+                child_frame_ids[topic],
+                extrinsic_notes[label],
+                base_conversion_valid=base_conversion_valid[label],
+                base_conversion_reason=base_conversion_reasons[label],
+                nonfinite_dropped_count=int(nonfinite_dropped[topic]),
+                frame_pairs=frame_pairs[topic],
+            ),
         }
 
     # Check primary odom vs TF internal consistency against the primary stream's dominant edge
@@ -516,7 +644,7 @@ def compare_odometry_streams(
         if ref_aligned and query_aligned:
             comparisons[comp_key] = _interpolate_against_reference(ref_aligned, query_aligned, sync_tolerance_ns)
         else:
-            comparisons[comp_key] = {"matched_samples": 0, "reason": "stream_unavailable"}
+            comparisons[comp_key] = {"matched_samples": 0, "reason": "stream_unavailable_or_unconverted"}
 
     # Strip trace arrays from JSON report (kept in series for plotting)
     comparisons_json = {}
@@ -533,6 +661,7 @@ def compare_odometry_streams(
         "primary_topic": primary_topic,
         "wheel_topic": wheel_topic,
         "zed_topic": zed_topic,
+        "base_frame": base_frame,
         "time_window_ns": [win_lo, win_hi] if win_lo is not None and win_hi is not None else None,
         "alignment": {
             "common_t0_ns": common_t0_ns,
@@ -556,6 +685,7 @@ def compare_odometry_streams(
     series = {
         "aligned_streams": aligned_streams,
         "base_streams": base_converted,
+        "stream_provenance": stream_provenance,
         "raw_streams": {k: sorted(v, key=lambda item: item["timestamp_ns"]) for k, v in raw_streams.items()},
         "traces": traces,
     }
@@ -645,6 +775,9 @@ def render_odometry_comparison_plot(report: dict[str, Any], series: dict[str, An
     for key in ("primary_odom", "wheel_odom", "zed_odom"):
         s = report["streams"].get(key, {})
         if s.get("available"):
+            if not s.get("base_conversion_valid", True):
+                summary_lines.append(f"{key}: n={s['count']} (base conversion rejected: {s.get('base_conversion_reason')})")
+                continue
             rel = s["relative_summary"]
             hz = f"{s['rate_hz']:.1f} Hz" if s.get("rate_hz") else "n/a"
             summary_lines.append(f"{key}: n={s['count']} ({hz}), L={rel['path_length_m']:.4f} m, dYaw={rel['final_yaw_deg']:.2f}°")

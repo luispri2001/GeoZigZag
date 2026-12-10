@@ -39,6 +39,8 @@ DEFAULT_GNSS_ALIGNMENT_CONFIG: dict[str, Any] = {
     "drift_max_rate_mps": 0.6,
     "outage_drift_rate_m_per_m": 0.03,
     "outage_yaw_drift_deg_per_m": 0.4,
+    "max_unbridged_outage_coast_m": 1.0,
+    "max_observation_pos_uncertainty_m": 0.75,
     "ransac_seed": 20261210,
 }
 
@@ -896,7 +898,8 @@ def align_odom_stream_to_gnss_enu(
         }
 
     # Build ENU poses across validly aligned segments with outage distance uncertainty propagation
-    accepted_stamps = [int(ep["timestamp_ns"]) for ep in accepted_epochs]
+    accepted_stamps = sorted(int(ep["timestamp_ns"]) for ep in accepted_epochs)
+    max_gap_ns = int(cfg["max_odom_interp_gap_ns"])
     drift_pos_rate = float(cfg["outage_drift_rate_m_per_m"])
     drift_yaw_rate = float(cfg["outage_yaw_drift_deg_per_m"])
     outage_gap_ns = int(round(float(((config or {}).get("gnss") or {}).get("quality", {}).get("outage_gap_s", 2.0)) * 1e9))
@@ -904,21 +907,52 @@ def align_odom_stream_to_gnss_enu(
     enu_poses: list[dict[str, Any]] = []
     peak_outage_pos_unc_m = 0.0
     peak_outage_yaw_unc_deg = 0.0
+    max_unbridged_coast_m = 0.0
+    total_unbridged_outage_s = 0.0
 
     for seg_poses, seg_align in valid_segments:
         base_pos_unc = float(seg_align.get("final_rmse_m") or seg_align["translation_uncertainty_m"])
         base_yaw_unc = float(seg_align["yaw_uncertainty_deg"])
-        cum_dist_m = 0.0
+        seg_stamps = [int(p["timestamp_ns"]) for p in seg_poses]
+        cum_dists: list[float] = [0.0]
+        for idx_p in range(1, len(seg_poses)):
+            cum_dists.append(
+                cum_dists[-1]
+                + math.hypot(
+                    float(seg_poses[idx_p]["x_m"]) - float(seg_poses[idx_p - 1]["x_m"]),
+                    float(seg_poses[idx_p]["y_m"]) - float(seg_poses[idx_p - 1]["y_m"]),
+                )
+            )
+        seg_gnss_stamps = [
+            t for t in accepted_stamps
+            if (seg_stamps[0] - max_gap_ns) <= t <= (seg_stamps[-1] + max_gap_ns)
+        ]
+        first_seg_gnss_ns = seg_gnss_stamps[0] if seg_gnss_stamps else None
+        last_seg_gnss_ns = seg_gnss_stamps[-1] if seg_gnss_stamps else None
+        cum_first_gnss = (
+            float(np.interp(first_seg_gnss_ns, seg_stamps, cum_dists))
+            if first_seg_gnss_ns is not None
+            else 0.0
+        )
+        cum_last_gnss = (
+            float(np.interp(last_seg_gnss_ns, seg_stamps, cum_dists))
+            if last_seg_gnss_ns is not None
+            else cum_dists[-1]
+        )
+        seg_unbridged_coast_m = 0.0
+        if first_seg_gnss_ns is not None and last_seg_gnss_ns is not None:
+            total_unbridged_outage_s += max(0.0, (first_seg_gnss_ns - seg_stamps[0]) / 1e9)
+            total_unbridged_outage_s += max(0.0, (seg_stamps[-1] - last_seg_gnss_ns) / 1e9)
+        else:
+            total_unbridged_outage_s += max(0.0, (seg_stamps[-1] - seg_stamps[0]) / 1e9)
+
         dist_at_last_gnss_m = 0.0
-        prev_xy: tuple[float, float] | None = None
         last_gnss_seen = False
 
-        for p in seg_poses:
+        for idx_p, p in enumerate(seg_poses):
             ts_ns = int(p["timestamp_ns"])
             bx, by, byaw = float(p["x_m"]), float(p["y_m"]), float(p["yaw_rad"])
-            if prev_xy is not None:
-                cum_dist_m += math.hypot(bx - prev_xy[0], by - prev_xy[1])
-            prev_xy = (bx, by)
+            cum_dist_m = cum_dists[idx_p]
 
             pos_idx = bisect.bisect_left(accepted_stamps, ts_ns)
             nearest_dt = min(
@@ -928,7 +962,26 @@ def align_odom_stream_to_gnss_enu(
             if nearest_dt <= outage_gap_ns:
                 dist_at_last_gnss_m = cum_dist_m
                 last_gnss_seen = True
-            dist_since_gnss = max(0.0, cum_dist_m - dist_at_last_gnss_m) if last_gnss_seen else cum_dist_m
+            unbridged = bool(
+                first_seg_gnss_ns is None
+                or ts_ns < first_seg_gnss_ns
+                or ts_ns > last_seg_gnss_ns
+            )
+            if first_seg_gnss_ns is None:
+                unbridged_coast_m = cum_dist_m
+            elif ts_ns > last_seg_gnss_ns:
+                unbridged_coast_m = max(0.0, cum_dist_m - cum_last_gnss)
+            elif ts_ns < first_seg_gnss_ns:
+                unbridged_coast_m = max(0.0, cum_first_gnss - cum_dist_m)
+            else:
+                unbridged_coast_m = 0.0
+            seg_unbridged_coast_m = max(seg_unbridged_coast_m, unbridged_coast_m)
+            max_unbridged_coast_m = max(max_unbridged_coast_m, unbridged_coast_m)
+
+            dist_since_gnss = max(
+                max(0.0, cum_dist_m - dist_at_last_gnss_m) if last_gnss_seen else cum_dist_m,
+                unbridged_coast_m,
+            )
             sigma_pos = math.hypot(base_pos_unc, dist_since_gnss * drift_pos_rate)
             sigma_yaw = math.hypot(base_yaw_unc, dist_since_gnss * drift_yaw_rate)
             peak_outage_pos_unc_m = max(peak_outage_pos_unc_m, sigma_pos)
@@ -952,18 +1005,23 @@ def align_odom_stream_to_gnss_enu(
                 "sigma_pos_m": float(sigma_pos),
                 "sigma_yaw_deg": float(sigma_yaw),
                 "in_gnss_outage": nearest_dt > outage_gap_ns,
+                "unbridged_outage": unbridged,
+                "unbridged_coast_m": float(unbridged_coast_m),
+                "dt_to_nearest_gnss_s": float(nearest_dt / 1e9),
             })
+        seg_align["unbridged_outage_coast_m"] = float(seg_unbridged_coast_m)
 
     # Choose dominant segment (longest valid span / most inliers) for summary metrics
     primary_seg = max(valid_segments, key=lambda item: (item[1]["inlier_count"], item[1]["duration_s"]))[1]
-    total_pairs = sum(int(r.get("inlier_count", 0)) for _, r in valid_segments)
+    total_pairs = sum(int(r.get("pair_count", 0)) for _, r in valid_segments)
+    total_inliers = sum(int(r.get("inlier_count", 0)) for _, r in valid_segments)
     weighted_rmse = math.sqrt(
         sum((float(r["final_rmse_m"]) ** 2) * max(1, int(r["inlier_count"])) for _, r in valid_segments)
-        / max(1, total_pairs)
+        / max(1, total_inliers)
     )
     weighted_rigid_rmse = math.sqrt(
         sum((float(r["rigid_rmse_m"]) ** 2) * max(1, int(r["inlier_count"])) for _, r in valid_segments)
-        / max(1, total_pairs)
+        / max(1, total_inliers)
     )
     return {
         "source_key": source_name,
@@ -973,6 +1031,10 @@ def align_odom_stream_to_gnss_enu(
         "aligned_segments": len(valid_segments),
         "multi_segment_gnss_relinked": len(valid_segments) > 1,
         "primary_segment_id": primary_seg["segment_id"],
+        "matched_gnss_epoch_count": int(total_pairs),
+        "inlier_gnss_epoch_count": int(total_inliers),
+        "gnss_epoch_coverage_fraction": float(total_pairs / max(1, len(accepted_epochs))),
+        "gnss_inlier_coverage_fraction": float(total_inliers / max(1, len(accepted_epochs))),
         "yaw_offset_rad": primary_seg["yaw_offset_rad"],
         "yaw_offset_deg": primary_seg["yaw_offset_deg"],
         "translation_enu_m": primary_seg["translation_enu_m"],
@@ -983,18 +1045,25 @@ def align_odom_stream_to_gnss_enu(
         "diagnostic_scale_ratio": primary_seg["diagnostic_scale_ratio"],
         "peak_outage_position_uncertainty_m": float(peak_outage_pos_unc_m),
         "peak_outage_yaw_uncertainty_deg": float(peak_outage_yaw_unc_deg),
+        "unbridged_outage_coast_m": float(max_unbridged_coast_m),
+        "unbridged_outage_duration_s": float(total_unbridged_outage_s),
         "segments": [{k: v for k, v in res.items()} for res in seg_results],
         "enu_poses": enu_poses,
     }
 
 
-def _find_segment_for_timestamp(valid_seg_entries: list[dict[str, Any]], ts_ns: int) -> dict[str, Any] | None:
-    """Match timestamp to its enclosing validly aligned odometry segment (with small 250ms boundary tol)."""
+def _find_segment_for_timestamp(
+    valid_seg_entries: list[dict[str, Any]],
+    ts_ns: int,
+    *,
+    boundary_tol_ns: int = 250_000_000,
+) -> dict[str, Any] | None:
+    """Match timestamp to its enclosing validly aligned odometry segment (bounded boundary tol)."""
     for seg in valid_seg_entries:
         if int(seg["start_ns"]) <= ts_ns <= int(seg["end_ns"]):
             return seg
     best: dict[str, Any] | None = None
-    best_dist = 250_000_000 + 1
+    best_dist = int(boundary_tol_ns) + 1
     for seg in valid_seg_entries:
         dist = min(abs(ts_ns - int(seg["start_ns"])), abs(ts_ns - int(seg["end_ns"])))
         if dist < best_dist:
@@ -1003,52 +1072,218 @@ def _find_segment_for_timestamp(valid_seg_entries: list[dict[str, Any]], ts_ns: 
     return best
 
 
+def _finite_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid {label}: expected numeric scalar, got {type(val).__name__}.")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"Invalid {label}: non-finite value {val!r}.")
+    return out
+
+
+def _finite_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Invalid {label}: expected int, got {type(val).__name__}.")
+    return int(val)
+
+
+def _se2_close(a: tuple[float, float, float], b: tuple[float, float, float], *, yaw_tol: float = 1e-3, trans_tol: float = 1e-3) -> bool:
+    return (
+        abs(_wrap_rad(a[0] - b[0])) <= yaw_tol
+        and math.hypot(a[1] - b[1], a[2] - b[2]) <= trans_tol
+    )
+
+
 def extract_native_to_observation_se2(
     frame_data: dict[str, Any],
+    *,
+    expected_odom_topic: str | None = None,
+    expected_odom_source: str | None = None,
+    expected_child_frame_id: str | None = None,
 ) -> tuple[float, float, float] | None:
     """Return planar SE(2) `(dpsi_rad, tx_m, ty_m)` for `T_{obs<-native}` or fail closed on invalid provenance."""
-    prov = frame_data.get("observation_frame_provenance") or {}
+    if not isinstance(frame_data, dict):
+        raise ValueError("frame_data must be a JSON object.")
+
+    raw_prov = frame_data.get("observation_frame_provenance")
+    if raw_prov is not None and not isinstance(raw_prov, dict):
+        raise ValueError("observation_frame_provenance must be a dict or null.")
+    prov = raw_prov or {}
+
+    applied_count = 0
+    if "transform_applied_count" in prov and prov["transform_applied_count"] is not None:
+        applied_count = _finite_int(prov["transform_applied_count"], "observation_frame_provenance.transform_applied_count")
+        if applied_count < 0:
+            raise ValueError("observation_frame_provenance.transform_applied_count must be >= 0.")
+
     if (
         frame_data.get("odom_frame") == "local_enu"
         or prov.get("frame_kind") == "local_enu"
-        or int(prov.get("transform_applied_count", 0)) >= 1
+        or applied_count >= 1
     ):
         raise ValueError("frame_data is already in local_enu; refusing to apply GNSS ENU transformation twice.")
-    if not bool(frame_data.get("odom_origin_aligned_to_tf")):
-        return None
+
+    frame_kind = prov.get("frame_kind")
+    if frame_kind is not None and frame_kind not in {"native_odom", "tf_local_odom", "tf_aligned_local_odom", "local_enu"}:
+        raise ValueError(f"Unsupported observation_frame_provenance.frame_kind: {frame_kind!r}.")
+
+    frame_pairs = frame_data.get("odom_frame_pairs")
+    if isinstance(frame_pairs, list) and len(frame_pairs) > 1:
+        raise ValueError(f"Ambiguous heterogeneous odom_frame_pairs in frame_processing: {frame_pairs!r}.")
+
+    for field in ("odom_topic", "odom_source", "odom_child_frame_id"):
+        top_val = frame_data.get(field)
+        prov_val = prov.get(field)
+        if top_val is not None and prov_val is not None and top_val != prov_val:
+            raise ValueError(
+                f"Contradictory {field} provenance: frame_data={top_val!r} vs provenance={prov_val!r}."
+            )
+
+    for exp_name, field, exp_val in (
+        ("expected_odom_topic", "odom_topic", expected_odom_topic),
+        ("expected_odom_source", "odom_source", expected_odom_source),
+        ("expected_child_frame_id", "odom_child_frame_id", expected_child_frame_id),
+    ):
+        if exp_val is None:
+            continue
+        actual_val = frame_data.get(field) if frame_data.get(field) is not None else prov.get(field)
+        if actual_val is not None and actual_val != exp_val:
+            raise ValueError(
+                f"Provenance {field} mismatch ({exp_name}={exp_val!r}, got {actual_val!r})."
+            )
+
+    raw_aligned = frame_data.get("odom_origin_aligned_to_tf")
+    if raw_aligned is not None and not isinstance(raw_aligned, bool):
+        raise ValueError("odom_origin_aligned_to_tf must be a boolean.")
+    aligned = bool(raw_aligned)
+
+    prov_aligned = prov.get("aligned_to_tf_at_first_pose")
+    if prov_aligned is not None:
+        if not isinstance(prov_aligned, bool):
+            raise ValueError("observation_frame_provenance.aligned_to_tf_at_first_pose must be a boolean.")
+        if prov_aligned != aligned:
+            raise ValueError(
+                f"Contradictory alignment flags: odom_origin_aligned_to_tf={aligned!r} vs aligned_to_tf_at_first_pose={prov_aligned!r}."
+            )
+
+    if not aligned and frame_kind == "tf_aligned_local_odom":
+        raise ValueError("Contradictory provenance: odom_origin_aligned_to_tf=False with frame_kind='tf_aligned_local_odom'.")
+    if aligned and frame_kind in ("native_odom", "tf_local_odom"):
+        raise ValueError(f"Contradictory provenance: odom_origin_aligned_to_tf=True with frame_kind={frame_kind!r}.")
+
+    align_mode = prov.get("align_mode")
+    if not aligned and align_mode not in (None, "identity"):
+        raise ValueError(f"Contradictory provenance: odom_origin_aligned_to_tf=False with align_mode={align_mode!r}.")
+    if aligned and align_mode not in (None, "planar_se2_z"):
+        raise ValueError(f"Contradictory provenance: odom_origin_aligned_to_tf=True with align_mode={align_mode!r}.")
+
+    # Validate EVERY alignment representation present so a valid record cannot mask a corrupt one.
+    parsed_se2: list[tuple[str, tuple[float, float, float]]] = []
+    tz_values: list[tuple[str, float]] = []
 
     se2_entry = frame_data.get("native_to_observation_se2")
-    if isinstance(se2_entry, dict) and {"dpsi_rad", "tx_m", "ty_m"}.issubset(se2_entry.keys()):
-        dpsi = float(se2_entry["dpsi_rad"])
-        tx = float(se2_entry["tx_m"])
-        ty = float(se2_entry["ty_m"])
-        if math.isfinite(dpsi) and math.isfinite(tx) and math.isfinite(ty):
-            return _wrap_rad(dpsi), tx, ty
+    if se2_entry is not None:
+        if not isinstance(se2_entry, dict) or not {"dpsi_rad", "tx_m", "ty_m"}.issubset(se2_entry.keys()):
+            raise ValueError("Invalid native_to_observation_se2 structure.")
+        dpsi_e = _wrap_rad(_finite_float(se2_entry["dpsi_rad"], "native_to_observation_se2.dpsi_rad"))
+        tx_e = _finite_float(se2_entry["tx_m"], "native_to_observation_se2.tx_m")
+        ty_e = _finite_float(se2_entry["ty_m"], "native_to_observation_se2.ty_m")
+        if "tz_m" in se2_entry and se2_entry["tz_m"] is not None:
+            tz_values.append(("native_to_observation_se2.tz_m", _finite_float(se2_entry["tz_m"], "native_to_observation_se2.tz_m")))
+        parsed_se2.append(("native_to_observation_se2", (dpsi_e, tx_e, ty_e)))
 
-    yaw_rad = frame_data.get("odom_align_yaw_rad")
-    tr = frame_data.get("odom_align_translation_m")
-    if yaw_rad is not None and isinstance(tr, (list, tuple)) and len(tr) >= 2:
-        dpsi = float(yaw_rad)
-        tx = float(tr[0])
-        ty = float(tr[1])
-        if math.isfinite(dpsi) and math.isfinite(tx) and math.isfinite(ty):
-            return _wrap_rad(dpsi), tx, ty
+    yaw_rad_raw = frame_data.get("odom_align_yaw_rad")
+    tr_raw = frame_data.get("odom_align_translation_m")
+    if yaw_rad_raw is not None:
+        yaw_rad_val = _wrap_rad(_finite_float(yaw_rad_raw, "odom_align_yaw_rad"))
+        if tr_raw is None:
+            raise ValueError("odom_align_yaw_rad present without odom_align_translation_m.")
+    else:
+        yaw_rad_val = None
+
+    tr_vals: tuple[float, float, float | None] | None = None
+    if tr_raw is not None:
+        if not isinstance(tr_raw, (list, tuple)) or len(tr_raw) < 2 or len(tr_raw) > 3:
+            raise ValueError("odom_align_translation_m must be a 2- or 3-element numeric vector.")
+        tx_v = _finite_float(tr_raw[0], "odom_align_translation_m[0]")
+        ty_v = _finite_float(tr_raw[1], "odom_align_translation_m[1]")
+        tz_v = _finite_float(tr_raw[2], "odom_align_translation_m[2]") if len(tr_raw) == 3 else None
+        tr_vals = (tx_v, ty_v, tz_v)
+        if tz_v is not None:
+            tz_values.append(("odom_align_translation_m[2]", tz_v))
+    if yaw_rad_val is not None and tr_vals is not None:
+        parsed_se2.append(("odom_align_yaw_translation", (yaw_rad_val, tr_vals[0], tr_vals[1])))
+
+    yaw_deg_raw = frame_data.get("odom_align_yaw_deg")
+    yaw_deg_val = _finite_float(yaw_deg_raw, "odom_align_yaw_deg") if yaw_deg_raw is not None else None
 
     mat = frame_data.get("odom_align_matrix_4x4")
-    if isinstance(mat, (list, tuple)) and len(mat) == 4 and all(isinstance(r, (list, tuple)) and len(r) >= 4 for r in mat):
-        vals = [float(mat[i][j]) for i in range(4) for j in range(4)]
-        if all(math.isfinite(v) for v in vals):
-            tilt_leak = max(abs(float(mat[0][2])), abs(float(mat[1][2])), abs(float(mat[2][0])), abs(float(mat[2][1])))
-            if tilt_leak > 1e-3:
-                raise ValueError(
-                    f"frame_data has non-planar 3D odom_align_matrix_4x4 (max_tilt={tilt_leak:.4g}); planar SE(2)+Z alignment is required."
-                )
-            dpsi = math.atan2(float(mat[1][0]), float(mat[0][0]))
-            return _wrap_rad(dpsi), float(mat[0][3]), float(mat[1][3])
+    if mat is not None:
+        if not isinstance(mat, (list, tuple)) or len(mat) != 4 or any(not isinstance(r, (list, tuple)) or len(r) != 4 for r in mat):
+            raise ValueError("odom_align_matrix_4x4 must be a 4x4 matrix.")
+        mat_arr = np.array(
+            [[_finite_float(mat[i][j], f"odom_align_matrix_4x4[{i}][{j}]") for j in range(4)] for i in range(4)],
+            dtype=np.float64,
+        )
+        if float(np.max(np.abs(mat_arr[3, :] - np.array([0.0, 0.0, 0.0, 1.0])))) > 1e-6:
+            raise ValueError("odom_align_matrix_4x4 bottom row must equal [0, 0, 0, 1].")
+        rot = mat_arr[:3, :3]
+        tilt_leak = float(
+            max(
+                abs(rot[0, 2]),
+                abs(rot[1, 2]),
+                abs(rot[2, 0]),
+                abs(rot[2, 1]),
+                abs(rot[2, 2] - 1.0),
+            )
+        )
+        if tilt_leak > 1e-3:
+            raise ValueError(
+                f"frame_data has non-planar 3D odom_align_matrix_4x4 (max_tilt={tilt_leak:.4g}); planar SE(2)+Z alignment is required."
+            )
+        ortho_err = float(np.max(np.abs(rot.T @ rot - np.eye(3))))
+        det_err = abs(float(np.linalg.det(rot)) - 1.0)
+        if ortho_err > 1e-3 or det_err > 1e-3:
+            raise ValueError(
+                f"frame_data has invalid/singular odom_align_matrix_4x4 rotation (ortho_err={ortho_err:.4g}, det_err={det_err:.4g})."
+            )
+        dpsi_m = _wrap_rad(math.atan2(float(rot[1, 0]), float(rot[0, 0])))
+        parsed_se2.append(("odom_align_matrix_4x4", (dpsi_m, float(mat_arr[0, 3]), float(mat_arr[1, 3]))))
+        tz_values.append(("odom_align_matrix_4x4[2][3]", float(mat_arr[2, 3])))
 
-    raise ValueError(
-        "frame_data has odom_origin_aligned_to_tf=True without SE(2) alignment provenance; regenerate frame_processing.json."
-    )
+    if not aligned:
+        for name, se2 in parsed_se2:
+            if not _se2_close(se2, (0.0, 0.0, 0.0), yaw_tol=1e-6, trans_tol=1e-6):
+                raise ValueError(f"Contradictory provenance: odom_origin_aligned_to_tf=False with non-identity {name}={se2}.")
+        if tr_vals is not None and math.hypot(tr_vals[0], tr_vals[1]) > 1e-6:
+            raise ValueError("Contradictory provenance: odom_origin_aligned_to_tf=False with non-zero odom_align_translation_m.")
+        if yaw_deg_val is not None and abs(_wrap_rad(math.radians(yaw_deg_val))) > 1e-5:
+            raise ValueError("Contradictory provenance: odom_origin_aligned_to_tf=False with non-zero odom_align_yaw_deg.")
+        return None
+
+    if not parsed_se2:
+        raise ValueError(
+            "frame_data has odom_origin_aligned_to_tf=True without SE(2) alignment provenance; regenerate frame_processing.json."
+        )
+
+    canonical_name, canonical_se2 = parsed_se2[0]
+    for other_name, other_se2 in parsed_se2[1:]:
+        if not _se2_close(canonical_se2, other_se2, yaw_tol=1e-3, trans_tol=1e-3):
+            raise ValueError(
+                f"Contradictory alignment metadata between {canonical_name}={canonical_se2} and {other_name}={other_se2}."
+            )
+    if len(tz_values) >= 2:
+        tz0_name, tz0 = tz_values[0]
+        for other_tz_name, other_tz in tz_values[1:]:
+            if abs(tz0 - other_tz) > 1e-3:
+                raise ValueError(
+                    f"Contradictory Z alignment translation between {tz0_name}={tz0:.6f} and {other_tz_name}={other_tz:.6f}."
+                )
+    if yaw_deg_val is not None and abs(_wrap_rad(math.radians(yaw_deg_val) - canonical_se2[0])) > math.radians(0.1):
+        raise ValueError(
+            f"Contradictory odom_align_yaw_deg={yaw_deg_val} vs SE(2) yaw {math.degrees(canonical_se2[0]):.4f} deg."
+        )
+    return canonical_se2
 
 
 def compose_observation_to_enu_se2(
@@ -1078,40 +1313,96 @@ def transform_frame_data_and_observations_to_enu(
     odom_poses: list[dict[str, Any]],
     alignment_result: dict[str, Any],
     out_dir: Path,
+    config: dict[str, Any] | None = None,
+    expected_odom_topic: str | None = None,
+    expected_odom_source: str | None = None,
+    expected_child_frame_id: str | None = None,
 ) -> tuple[dict[str, Any], Path, list[dict[str, Any]], dict[str, int]]:
     """Transform local `odom` frame_processing + observations.jsonl into validated `local_enu` frame."""
     if not alignment_result.get("valid"):
         raise ValueError("Cannot transform observations to local_enu without a valid GNSS alignment.")
-    native_to_obs_se2 = extract_native_to_observation_se2(frame_data)
+    native_to_obs_se2 = extract_native_to_observation_se2(
+        frame_data,
+        expected_odom_topic=expected_odom_topic,
+        expected_odom_source=expected_odom_source,
+        expected_child_frame_id=expected_child_frame_id,
+    )
+
+    cfg = {**DEFAULT_GNSS_ALIGNMENT_CONFIG, **((config or {}).get("gnss") or {})}
+    max_gap_ns = int(cfg["max_odom_interp_gap_ns"])
+    boundary_tol_ns = min(250_000_000, max_gap_ns)
+    max_unbridged_coast_m = float(cfg.get("max_unbridged_outage_coast_m", 1.0))
+    max_obs_pos_unc_m = float(cfg.get("max_observation_pos_uncertainty_m", 0.75))
 
     valid_segs = [seg for seg in alignment_result.get("segments", []) if seg.get("valid")]
     ordered_odom = sorted(odom_poses, key=lambda p: int(p["timestamp_ns"]))
     odom_stamps = [int(p["timestamp_ns"]) for p in ordered_odom]
     odom_yaw_unwrapped = np.unwrap([float(p["yaw_rad"]) for p in ordered_odom]) if ordered_odom else np.array([])
 
+    enu_pose_list = sorted(alignment_result.get("enu_poses") or [], key=lambda p: int(p["timestamp_ns"]))
+    enu_pose_stamps = [int(p["timestamp_ns"]) for p in enu_pose_list]
+    enu_support_max_dt_ns = max(500_000_000, max_gap_ns)
+
     def _base_xy_at(ts_ns: int) -> tuple[float, float] | None:
         if not ordered_odom:
+            return None
+        if ts_ns < odom_stamps[0] - boundary_tol_ns or ts_ns > odom_stamps[-1] + boundary_tol_ns:
             return None
         if ts_ns <= odom_stamps[0]:
             return float(ordered_odom[0]["x_m"]), float(ordered_odom[0]["y_m"])
         if ts_ns >= odom_stamps[-1]:
             return float(ordered_odom[-1]["x_m"]), float(ordered_odom[-1]["y_m"])
-        interp = _interp_odom_pose(odom_stamps, ordered_odom, odom_yaw_unwrapped, ts_ns, 5_000_000_000)
+        interp = _interp_odom_pose(odom_stamps, ordered_odom, odom_yaw_unwrapped, ts_ns, max_gap_ns)
         return (interp[0], interp[1]) if interp is not None else None
 
-    def _obs_to_enu_se2_at(ts_ns: int) -> tuple[float, float, float] | None:
-        seg = _find_segment_for_timestamp(valid_segs, ts_ns)
-        if seg is None:
+    def _enu_support_at(ts_ns: int, seg_id: int) -> dict[str, Any] | None:
+        if not enu_pose_list:
             return None
-        return compose_observation_to_enu_se2(
-            _evaluate_se2_at_time(ts_ns, seg, _base_xy_at(ts_ns)),
+        pos = bisect.bisect_left(enu_pose_stamps, ts_ns)
+        best_pose: dict[str, Any] | None = None
+        best_dt = enu_support_max_dt_ns + 1
+        for k in (pos - 1, pos, pos + 1):
+            if 0 <= k < len(enu_pose_list):
+                cand = enu_pose_list[k]
+                if cand.get("segment_id") != seg_id:
+                    continue
+                dt = abs(int(cand["timestamp_ns"]) - ts_ns)
+                if dt < best_dt:
+                    best_dt = dt
+                    best_pose = cand
+        return best_pose
+
+    def _resolve_enu_transform(ts_ns: int) -> tuple[tuple[float, float, float] | None, str | None, int | None, dict[str, Any] | None]:
+        seg = _find_segment_for_timestamp(valid_segs, ts_ns, boundary_tol_ns=boundary_tol_ns)
+        if seg is None:
+            return None, "dropped_unaligned_segment", None, None
+        seg_id = int(seg["segment_id"])
+        support = _enu_support_at(ts_ns, seg_id)
+        if support is not None:
+            if support.get("unbridged_outage") and float(support.get("unbridged_coast_m", 0.0)) > max_unbridged_coast_m:
+                return None, "dropped_unsupported_gnss_outage", seg_id, support
+            if float(support.get("sigma_pos_m", 0.0)) > max_obs_pos_unc_m:
+                return None, "dropped_high_localization_uncertainty", seg_id, support
+        base_xy: tuple[float, float] | None = None
+        if seg.get("drift_model") is not None:
+            base_xy = _base_xy_at(ts_ns)
+            if base_xy is None:
+                return None, "dropped_unanchored_drift_odom_gap", seg_id, support
+        obs_to_enu = compose_observation_to_enu_se2(
+            _evaluate_se2_at_time(ts_ns, seg, base_xy),
             native_to_obs_se2,
         )
+        return obs_to_enu, None, seg_id, support
 
     out_dir.mkdir(parents=True, exist_ok=True)
     obs_points_by_id: dict[str, list[list[float]]] = {}
     kept_obs_rows: list[str] = []
-    dropped_obs_unaligned = 0
+    drop_counts = {
+        "dropped_unaligned_segment": 0,
+        "dropped_unsupported_gnss_outage": 0,
+        "dropped_high_localization_uncertainty": 0,
+        "dropped_unanchored_drift_odom_gap": 0,
+    }
 
     if observations_jsonl is not None and observations_jsonl.is_file():
         for raw_line in observations_jsonl.read_text(encoding="utf-8").splitlines():
@@ -1119,9 +1410,9 @@ def transform_frame_data_and_observations_to_enu(
                 continue
             row = json.loads(raw_line)
             ts_ns = int(row["timestamp_ns"])
-            obs_to_enu = _obs_to_enu_se2_at(ts_ns)
+            obs_to_enu, drop_reason, _seg_id, _sup = _resolve_enu_transform(ts_ns)
             if obs_to_enu is None:
-                dropped_obs_unaligned += 1
+                drop_counts[drop_reason or "dropped_unaligned_segment"] += 1
                 continue
             dpsi, tx, ty = obs_to_enu
             c, s = math.cos(dpsi), math.sin(dpsi)
@@ -1149,6 +1440,8 @@ def transform_frame_data_and_observations_to_enu(
             row_copy = {
                 **row,
                 "coordinate_frame": "local_enu",
+                "xy_frame": "local_enu",
+                "z_datum": "local_observation_height",
                 "points_odom_xyz_m": new_pts,
                 "endpoint_candidates_odom_xy_m": new_ec,
                 "endpoint_evidence": new_ev,
@@ -1159,20 +1452,22 @@ def transform_frame_data_and_observations_to_enu(
     enu_obs_path = out_dir / "observations.jsonl"
     enu_obs_path.write_text("\n".join(kept_obs_rows) + ("\n" if kept_obs_rows else ""), encoding="utf-8")
 
-    # Transform observation_records and frame_records
+    # Transform observation_records and enforce strict coordinate ownership on frame_records
     new_obs_records: list[dict[str, Any]] = []
-    dropped_records_unaligned = 0
+    rec_drop_counts = {k: 0 for k in drop_counts}
     for rec in frame_data.get("observation_records", []):
         ts_ns = int(rec["timestamp_ns"])
-        obs_to_enu = _obs_to_enu_se2_at(ts_ns)
+        obs_to_enu, drop_reason, _seg_id, _sup = _resolve_enu_transform(ts_ns)
         if obs_to_enu is None:
-            dropped_records_unaligned += 1
+            rec_drop_counts[drop_reason or "dropped_unaligned_segment"] += 1
             continue
         dpsi, tx, ty = obs_to_enu
         c, s = math.cos(dpsi), math.sin(dpsi)
 
         rec_copy = dict(rec)
         rec_copy["coordinate_frame"] = "local_enu"
+        rec_copy["xy_frame"] = "local_enu"
+        rec_copy["z_datum"] = "local_observation_height"
         # Signed bearing rule: CCW SE(2) rotation dpsi subtracts from CW-from-North direction_deg
         new_dir = (float(rec["direction_deg_local_odom"]) - math.degrees(dpsi)) % 180.0
         rec_copy["direction_deg_local_odom"] = new_dir
@@ -1200,35 +1495,73 @@ def transform_frame_data_and_observations_to_enu(
         new_obs_records.append(rec_copy)
 
     new_frame_records: list[dict[str, Any]] = []
+    aligned_frames_count = 0
+    unaligned_frames_count = 0
     for f_rec in frame_data.get("frame_records", []):
         fc = dict(f_rec)
         tr = fc.get("transform_translation_odom")
         if isinstance(tr, (list, tuple)) and len(tr) >= 2 and "stamp_ns" in fc:
             ts_ns = int(fc["stamp_ns"])
-            obs_to_enu = _obs_to_enu_se2_at(ts_ns)
+            obs_to_enu, drop_reason, seg_id, sup = _resolve_enu_transform(ts_ns)
             if obs_to_enu is not None:
                 dpsi, tx, ty = obs_to_enu
                 c, s = math.cos(dpsi), math.sin(dpsi)
                 px, py = float(tr[0]), float(tr[1])
                 pz = float(tr[2]) if len(tr) > 2 else 0.0
                 fc["transform_translation_odom"] = [c * px - s * py + tx, s * px + c * py + ty, pz]
+                fc["coordinate_frame"] = "local_enu"
+                fc["xy_frame"] = "local_enu"
+                fc["z_datum"] = "local_observation_height"
+                fc["alignment_valid"] = True
+                fc["segment_id"] = seg_id
+                if sup is not None:
+                    fc["in_gnss_outage"] = bool(sup.get("in_gnss_outage", False))
+                    fc["unbridged_outage"] = bool(sup.get("unbridged_outage", False))
+                    fc["unbridged_coast_m"] = float(sup.get("unbridged_coast_m", 0.0))
+                    fc["outage_sigma_pos_m"] = float(sup.get("sigma_pos_m", 0.0))
+                aligned_frames_count += 1
+            else:
+                fc["unaligned_transform_translation_local_odom"] = [float(v) for v in tr]
+                fc["transform_translation_odom"] = None
+                fc["coordinate_frame"] = "unaligned"
+                fc["alignment_valid"] = False
+                fc["segment_id"] = seg_id
+                fc["alignment_drop_reason"] = drop_reason
+                unaligned_frames_count += 1
         new_frame_records.append(fc)
 
     source_prov = dict(frame_data.get("observation_frame_provenance") or {})
     prior_count = int(source_prov.get("transform_applied_count", 0))
+    effective_drops = {
+        k: (drop_counts[k] if observations_jsonl is not None and observations_jsonl.is_file() else rec_drop_counts[k])
+        for k in drop_counts
+    }
+    total_dropped = sum(effective_drops.values())
     new_counts = dict(frame_data.get("counts", {}))
     new_counts["observations"] = len(new_obs_records)
-    new_counts["dropped_unaligned_segment_observations"] = dropped_obs_unaligned
+    new_counts["enu_aligned_frames"] = aligned_frames_count
+    new_counts["enu_unaligned_or_outage_dropped_frames"] = unaligned_frames_count
+    new_counts["dropped_unaligned_segment_observations"] = effective_drops["dropped_unaligned_segment"]
+    new_counts["dropped_unsupported_gnss_outage_observations"] = effective_drops["dropped_unsupported_gnss_outage"]
+    new_counts["dropped_high_localization_uncertainty_observations"] = effective_drops["dropped_high_localization_uncertainty"]
+    new_counts["dropped_unanchored_drift_odom_gap_observations"] = effective_drops["dropped_unanchored_drift_odom_gap"]
     enu_frame_data = {
         **frame_data,
         "odom_frame": "local_enu",
+        "xy_frame": "local_enu",
+        "z_datum": "local_observation_height",
         "source_local_odom_frame": frame_data.get("odom_frame", "odom"),
         "observation_frame_provenance": {
             "frame_kind": "local_enu",
+            "xy_frame": "local_enu",
+            "z_datum": "local_observation_height",
             "source_frame_kind": source_prov.get(
                 "frame_kind",
                 "tf_aligned_local_odom" if frame_data.get("odom_origin_aligned_to_tf") else "native_odom",
             ),
+            "odom_source": frame_data.get("odom_source") or source_prov.get("odom_source"),
+            "odom_topic": frame_data.get("odom_topic") or source_prov.get("odom_topic"),
+            "odom_child_frame_id": frame_data.get("odom_child_frame_id") or source_prov.get("odom_child_frame_id"),
             "source_odom_source": frame_data.get("odom_source"),
             "source_aligned_to_tf": bool(frame_data.get("odom_origin_aligned_to_tf")),
             "undid_native_to_observation_se2": (
@@ -1242,6 +1575,11 @@ def transform_frame_data_and_observations_to_enu(
             ),
             "transform_applied_count": prior_count + 1,
             "gnss_selected_odom_source": alignment_result.get("source_key"),
+            "outage_gating": {
+                "max_unbridged_outage_coast_m": max_unbridged_coast_m,
+                "max_observation_pos_uncertainty_m": max_obs_pos_unc_m,
+                "max_odom_interp_gap_ns": max_gap_ns,
+            },
         },
         "counts": new_counts,
         "frame_records": new_frame_records,
@@ -1251,7 +1589,10 @@ def transform_frame_data_and_observations_to_enu(
     enu_fp_path.write_text(json.dumps(enu_frame_data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return enu_frame_data, enu_obs_path, list(alignment_result["enu_poses"]), {
         "kept_observations": len(new_obs_records),
-        "dropped_unaligned_segment_observations": dropped_obs_unaligned,
+        "dropped_unaligned_segment_observations": total_dropped,
+        **effective_drops,
+        "aligned_frames": aligned_frames_count,
+        "unaligned_or_outage_dropped_frames": unaligned_frames_count,
     }
 
 
