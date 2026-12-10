@@ -79,6 +79,31 @@ def generate_field_evaluation_report(
         gnss_png_rel = _rel_asset("gnss_trajectory_png", "")
         if gnss_png_rel:
             lines.extend(["", f"![Alineación GNSS/RTK en ENU]({gnss_png_rel})"])
+        arb = gl.get("source_arbitration") or {}
+        arb_cands = arb.get("candidates") or {}
+        if arb_cands:
+            lines.extend([
+                "",
+                f"### 0.1 Arbitraje de fuentes de localización (`{arb.get('policy', 'evidence_based')}` -> `{arb.get('status')}`)",
+                "",
+                f"- **Motivo de selección/abstención:** {arb.get('selection_reason')}",
+                "",
+                "| Fuente | Creíble | Score | RMSE (m) | Cob. odom | Cob. GNSS | Tilt fail | Outage coast (m) | Geometría | Rechazos |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---|---|",
+            ])
+            for c_key in arb.get("ranking", list(arb_cands.keys())):
+                c = arb_cands.get(c_key, {})
+                m = c.get("metrics", {})
+                rmse_txt = f"{m['final_rmse_m']:.4f}" if isinstance(m.get("final_rmse_m"), (int, float)) else "-"
+                oa_txt = f"{m['odom_availability_fraction']:.2f}" if isinstance(m.get("odom_availability_fraction"), (int, float)) else "-"
+                gc_txt = f"{m['gnss_epoch_coverage_fraction']:.2f}" if isinstance(m.get("gnss_epoch_coverage_fraction"), (int, float)) else "-"
+                tf_txt = f"{m['attitude_failure_fraction']:.2f}" if isinstance(m.get("attitude_failure_fraction"), (int, float)) else "-"
+                uc_txt = f"{m['unbridged_outage_coast_m']:.2f}" if isinstance(m.get("unbridged_outage_coast_m"), (int, float)) else "-"
+                rej = ", ".join(c.get("rejection_reasons") or []) or "-"
+                lines.append(
+                    f"| `{c_key}` | {c.get('credible')} | {c.get('total_score', 0.0):.3f} | "
+                    f"{rmse_txt} | {oa_txt} | {gc_txt} | {tf_txt} | {uc_txt} | `{c.get('geometry_status')}` | `{rej}` |"
+                )
         lines.append("")
 
     lines.extend([

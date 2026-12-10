@@ -24,7 +24,7 @@ DEFAULT_GNSS_ALIGNMENT_CONFIG: dict[str, Any] = {
     "base_frame": "base_link",
     "antenna_frame": "ublox_rtk_link",
     "fallback_antenna_frames": ["ublox_rtk_link", "ublox_rtk_base_link", "gps", "gnss_link"],
-    "source_selection": "primary_preferred",  # primary_preferred | best_gnss_rmse
+    "source_selection": "evidence_based",  # evidence_based | primary_preferred | best_gnss_rmse
     "max_odom_interp_gap_ns": 250_000_000,
     "min_alignment_pairs": 5,
     "min_alignment_baseline_m": 1.5,
@@ -1602,6 +1602,37 @@ def _strip_poses(res: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def build_geographic_reference(
+    *,
+    selected_odom_source: str,
+    alignment_info: dict[str, Any],
+    origin_wgs84: list[float] | tuple[float, float],
+    gnss_quality_report: dict[str, Any],
+    lever_arm: dict[str, Any],
+) -> dict[str, Any]:
+    """Construct canonical `geographic_reference` dict for a selected aligned odometry source."""
+    lever_xyz = lever_arm.get("translation_xyz_m", [0.0, 0.0, 0.0])
+    return {
+        "valid": True,
+        "datum": "WGS84",
+        "local_frame": "local_enu",
+        "origin_wgs84": [float(origin_wgs84[0]), float(origin_wgs84[1])],
+        "selected_odom_source": selected_odom_source,
+        "localization_strategy": str(alignment_info["mode"]),
+        "dominant_gnss_tier": gnss_quality_report.get("dominant_usable_tier"),
+        "yaw_offset_deg": float(alignment_info["yaw_offset_deg"]),
+        "yaw_uncertainty_deg": float(alignment_info["yaw_uncertainty_deg"]),
+        "translation_uncertainty_m": float(alignment_info["translation_uncertainty_m"]),
+        "alignment_rmse_m": float(alignment_info["final_rmse_m"]),
+        "peak_outage_position_uncertainty_m": float(alignment_info["peak_outage_position_uncertainty_m"]),
+        "peak_outage_yaw_uncertainty_deg": float(alignment_info["peak_outage_yaw_uncertainty_deg"]),
+        "unbridged_outage_coast_m": float(alignment_info.get("unbridged_outage_coast_m", 0.0)),
+        "gnss_epoch_coverage_fraction": float(alignment_info.get("gnss_epoch_coverage_fraction", 1.0)),
+        "lever_arm_applied_xyz_m": [float(v) for v in lever_xyz],
+        "lever_arm_source": lever_arm.get("source"),
+    }
+
+
 def evaluate_gnss_assisted_localization(
     *,
     gnss_quality_report: dict[str, Any],
@@ -1612,11 +1643,13 @@ def evaluate_gnss_assisted_localization(
     config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Evaluate GNSS/RTK alignment across available odometries and pick active localization strategy."""
+    from .phase2_source_selection import select_localization_source_by_evidence
+
     gnss_cfg = dict((config or {}).get("gnss") or {})
     mode_req = str(gnss_cfg.get("mode", "auto")).strip().lower()
     if mode_req not in ("auto", "require", "disable"):
         raise ValueError(f"Unsupported gnss.mode: {mode_req!r} (expected auto | require | disable).")
-    selection_policy = str(gnss_cfg.get("source_selection", "primary_preferred")).strip().lower()
+    selection_policy = str(gnss_cfg.get("source_selection", "evidence_based")).strip().lower()
 
     if mode_req == "disable":
         return {
@@ -1683,36 +1716,48 @@ def evaluate_gnss_assisted_localization(
             "per_source_alignments": per_source_full,
         }, {}
 
-    if selection_policy == "best_gnss_rmse":
-        selected_src = min(valid_sources, key=lambda k: (float(per_source_full[k]["final_rmse_m"]), 0 if k == "primary_odom" else 1))
-    else:
-        selected_src = "primary_odom" if "primary_odom" in valid_sources else min(
-            valid_sources, key=lambda k: float(per_source_full[k]["final_rmse_m"])
-        )
+    prelim_report = {
+        "requested_mode": mode_req,
+        "source_selection_policy": selection_policy,
+        "origin_wgs84": [float(origin_wgs84[0]), float(origin_wgs84[1])],
+        "per_source_alignments": per_source_full,
+    }
+    prelim_arb = select_localization_source_by_evidence(
+        gnss_localization=prelim_report,
+        gnss_quality_report=gnss_quality_report,
+        config=config,
+    )
+    selected_src = prelim_arb["selected_odom_source"]
+    if selected_src is None:
+        return {
+            "requested_mode": mode_req,
+            "source_selection_policy": selection_policy,
+            "origin_wgs84": [float(origin_wgs84[0]), float(origin_wgs84[1])],
+            "gnss_used": False,
+            "selected_strategy": "abstained_no_credible_source",
+            "selected_odom_source": None,
+            "fallback_reason": prelim_arb["selection_reason"],
+            "lever_arm": lever_arm,
+            "map_odom_audit": map_odom_audit,
+            "geographic_reference": {"valid": False, "datum": "WGS84", "reason": prelim_arb["selection_reason"]},
+            "per_source_alignments": per_source_full,
+            "source_arbitration": prelim_arb,
+        }, enu_poses_by_source
 
     sel_info = per_source_full[selected_src]
     strategy = str(sel_info["mode"])
-    geo_ref = {
-        "valid": True,
-        "datum": "WGS84",
-        "local_frame": "local_enu",
-        "origin_wgs84": [float(origin_wgs84[0]), float(origin_wgs84[1])],
-        "selected_odom_source": selected_src,
-        "localization_strategy": strategy,
-        "dominant_gnss_tier": gnss_quality_report.get("dominant_usable_tier"),
-        "yaw_offset_deg": float(sel_info["yaw_offset_deg"]),
-        "yaw_uncertainty_deg": float(sel_info["yaw_uncertainty_deg"]),
-        "translation_uncertainty_m": float(sel_info["translation_uncertainty_m"]),
-        "alignment_rmse_m": float(sel_info["final_rmse_m"]),
-        "peak_outage_position_uncertainty_m": float(sel_info["peak_outage_position_uncertainty_m"]),
-        "peak_outage_yaw_uncertainty_deg": float(sel_info["peak_outage_yaw_uncertainty_deg"]),
-        "lever_arm_applied_xyz_m": [float(v) for v in lever_xyz],
-        "lever_arm_source": lever_arm.get("source"),
-    }
+    geo_ref = build_geographic_reference(
+        selected_odom_source=selected_src,
+        alignment_info=sel_info,
+        origin_wgs84=origin_wgs84,
+        gnss_quality_report=gnss_quality_report,
+        lever_arm=lever_arm,
+    )
 
     report = {
         "requested_mode": mode_req,
         "source_selection_policy": selection_policy,
+        "origin_wgs84": [float(origin_wgs84[0]), float(origin_wgs84[1])],
         "gnss_used": True,
         "selected_strategy": strategy,
         "selected_odom_source": selected_src,
@@ -1721,6 +1766,7 @@ def evaluate_gnss_assisted_localization(
         "map_odom_audit": map_odom_audit,
         "geographic_reference": geo_ref,
         "per_source_alignments": per_source_full,
+        "source_arbitration": prelim_arb,
     }
     return report, enu_poses_by_source
 

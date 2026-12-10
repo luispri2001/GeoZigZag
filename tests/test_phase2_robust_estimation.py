@@ -19,6 +19,8 @@ from geozigzag.phase2_gnss_trajectory import (
     transform_frame_data_and_observations_to_enu,
 )
 from geozigzag.phase2_odom_compare import compare_odometry_streams
+from geozigzag.phase2_pipeline import main as pipeline_main
+from geozigzag.phase2_source_selection import select_localization_source_by_evidence
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,12 +31,15 @@ try:
     from nav_msgs.msg import Odometry
     from rclpy.serialization import serialize_message
     from scipy.spatial.transform import Rotation
-    from sensor_msgs.msg import CameraInfo, Image, Imu
+    from sensor_msgs.msg import CameraInfo, Image, Imu, NavSatFix, NavSatStatus
     from tf2_msgs.msg import TFMessage
+    from ublox_msgs.msg import NavPVT, NavRELPOSNED9, NavSTATUS, RxmRTCM
 
     HAS_ROS2 = True
+    HAS_ROS2_UBLOX = True
 except ImportError:
     HAS_ROS2 = False
+    HAS_ROS2_UBLOX = False
 
 
 def _planar_mat(dpsi_rad: float, tx: float, ty: float, tz: float = 0.0) -> list[list[float]]:
@@ -508,6 +513,308 @@ class EnuTemporalAndOutageGatingTests(unittest.TestCase):
             )
             self.assertEqual(stats["kept_observations"], 0)
             self.assertEqual(stats["dropped_unanchored_drift_odom_gap"], 1)
+
+
+class SourceArbitrationTests(unittest.TestCase):
+    def _align_entry(
+        self,
+        key: str,
+        *,
+        valid: bool = True,
+        rmse: float = 0.08,
+        yaw_unc: float = 0.2,
+        gnss_cov: float = 1.0,
+        coast_m: float = 0.0,
+        mode: str = "gnss_rigid_se2_enu",
+    ) -> dict:
+        if not valid:
+            return {"source_key": key, "valid": False, "reason": "test_invalid"}
+        return {
+            "source_key": key,
+            "valid": True,
+            "mode": mode,
+            "localization_reset_segments_detected": 1,
+            "aligned_segments": 1,
+            "matched_gnss_epoch_count": int(round(100 * gnss_cov)),
+            "inlier_gnss_epoch_count": int(round(98 * gnss_cov)),
+            "gnss_epoch_coverage_fraction": gnss_cov,
+            "final_rmse_m": rmse,
+            "rigid_rmse_m": rmse,
+            "yaw_uncertainty_deg": yaw_unc,
+            "peak_outage_position_uncertainty_m": max(rmse, coast_m * 0.03),
+            "unbridged_outage_coast_m": coast_m,
+            "segments": [{"segment_id": 0, "valid": True, "dominant_tier": "rtk_fixed", "pair_count": int(round(100 * gnss_cov)), "inlier_count": int(round(98 * gnss_cov))}],
+        }
+
+    def _counts_entry(self, *, paired: int = 100, tf_ok: int = 100, tilt_drops: int = 0) -> dict:
+        return {
+            "counts": {
+                "paired_frames": paired,
+                "tf_resolved_frames": tf_ok,
+                "dropped_extreme_attitude_tilt": tilt_drops,
+                "observations": tf_ok * 2,
+            }
+        }
+
+    def _geom_ready(self, *, walls: int = 3, span_m: float = 6.0, spacing_rms: float = 0.01, line_rmse: float = 0.05) -> dict:
+        spacings = [1.05] * max(1, walls - 1)
+        return {
+            "status": "GEOMETRY_READY",
+            "geometry_model": {
+                "wall_count": walls,
+                "spacings_m": spacings,
+                "spacing_corroborated_multi_gap": walls >= 3,
+                "spacing_residual_rms_m": spacing_rms,
+                "longest_contiguous_observed_span_m": span_m,
+                "common_longitudinal_extent_m": [0.0, span_m],
+                "walls": [{"line_rmse_m": line_rmse} for _ in range(walls)],
+            },
+        }
+
+    def test_rejects_lowest_rmse_dropout_and_ekf_outage_coast(self) -> None:
+        loc = {
+            "per_source_alignments": {
+                "primary_odom": self._align_entry("primary_odom", rmse=0.14, coast_m=2.8, mode="gnss_drift_corrected_se2_enu"),
+                "wheel_odom": self._align_entry("wheel_odom", rmse=0.02, gnss_cov=0.65),
+                "zed_odom": self._align_entry("zed_odom", rmse=0.05, gnss_cov=0.99, coast_m=0.15),
+            }
+        }
+        gq_rep = {"counts": {"accepted_epochs": 100}}
+        odom_rep = {"streams": {k: {"available": True, "base_conversion_valid": True} for k in ("primary_odom", "wheel_odom", "zed_odom")}}
+        enu_fd = {
+            "primary_odom": self._counts_entry(paired=100, tf_ok=99),
+            "wheel_odom": self._counts_entry(paired=100, tf_ok=64),
+            "zed_odom": self._counts_entry(paired=100, tf_ok=99),
+        }
+        enu_geom = {
+            "primary_odom": {"status": "ABSTAINED_INSUFFICIENT_COMMON_SUPPORT"},
+            "wheel_odom": self._geom_ready(walls=3, span_m=3.5),
+            "zed_odom": self._geom_ready(walls=3, span_m=6.5),
+        }
+        arb = select_localization_source_by_evidence(
+            gnss_localization=loc,
+            gnss_quality_report=gq_rep,
+            odom_report=odom_rep,
+            enu_frame_data_by_source=enu_fd,
+            enu_geom_by_source=enu_geom,
+        )
+        self.assertEqual(arb["status"], "SELECTED")
+        self.assertEqual(arb["selected_odom_source"], "zed_odom")
+        self.assertFalse(arb["candidates"]["wheel_odom"]["credible"])
+        self.assertTrue(any("low_odom_frame_availability" in r for r in arb["rejected_sources"]["wheel_odom"]))
+        self.assertTrue(any("low_gnss_epoch_coverage" in r for r in arb["rejected_sources"]["wheel_odom"]))
+        self.assertFalse(arb["candidates"]["primary_odom"]["credible"])
+        self.assertTrue(any("excessive_unbridged_outage_coast" in r for r in arb["rejected_sources"]["primary_odom"]))
+
+        # Legacy explicit policies still work when requested
+        arb_best_rmse = select_localization_source_by_evidence(
+            gnss_localization=loc, gnss_quality_report=gq_rep, odom_report=odom_rep,
+            enu_frame_data_by_source=enu_fd, enu_geom_by_source=enu_geom,
+            config={"gnss": {"source_selection": "best_gnss_rmse"}},
+        )
+        self.assertEqual(arb_best_rmse["selected_odom_source"], "wheel_odom")
+
+    def test_primary_tie_breaker_and_total_abstention(self) -> None:
+        loc_tie = {
+            "per_source_alignments": {
+                "primary_odom": self._align_entry("primary_odom", rmse=0.07, yaw_unc=0.15),
+                "wheel_odom": self._align_entry("wheel_odom", valid=False),
+                "zed_odom": self._align_entry("zed_odom", rmse=0.05, yaw_unc=0.12),
+            }
+        }
+        gq_rep = {"counts": {"accepted_epochs": 100}}
+        odom_rep = {
+            "streams": {
+                "primary_odom": {"available": True, "base_conversion_valid": True},
+                "wheel_odom": {"available": False, "base_conversion_valid": False},
+                "zed_odom": {"available": True, "base_conversion_valid": True},
+            }
+        }
+        enu_fd = {"primary_odom": self._counts_entry(), "zed_odom": self._counts_entry()}
+        enu_geom = {"primary_odom": self._geom_ready(walls=3, span_m=6.0), "zed_odom": self._geom_ready(walls=3, span_m=6.1)}
+        arb_tie = select_localization_source_by_evidence(
+            gnss_localization=loc_tie, gnss_quality_report=gq_rep, odom_report=odom_rep,
+            enu_frame_data_by_source=enu_fd, enu_geom_by_source=enu_geom,
+        )
+        self.assertEqual(arb_tie["selected_odom_source"], "primary_odom")
+        self.assertTrue(arb_tie["primary_tie_breaker_applied"])
+
+        # Total abstention when all remaining aligned sources suffer excessive attitude tilt failures
+        enu_fd_tilt = {
+            "primary_odom": self._counts_entry(paired=100, tf_ok=60, tilt_drops=40),
+            "zed_odom": self._counts_entry(paired=100, tf_ok=62, tilt_drops=38),
+        }
+        arb_abs = select_localization_source_by_evidence(
+            gnss_localization=loc_tie, gnss_quality_report=gq_rep, odom_report=odom_rep,
+            enu_frame_data_by_source=enu_fd_tilt, enu_geom_by_source=enu_geom,
+        )
+        self.assertEqual(arb_abs["status"], "ABSTAINED_NO_CREDIBLE_LOCALIZATION_SOURCE")
+        self.assertIsNone(arb_abs["selected_odom_source"])
+        self.assertEqual(arb_abs["credible_sources"], [])
+
+    @unittest.skipUnless(HAS_ROS2_UBLOX, "ROS 2 + ublox_msgs required for end-to-end arbitration abstention test")
+    def test_end_to_end_rtk_bag_abstains_when_all_sources_fail_attitude_credibility(self) -> None:
+        from geozigzag.field_survey.geography import enu_to_wgs84, row_basis
+
+        origin = (40.4310, -3.6880)
+        along, normal = row_basis(60.0)
+        along_np = np.array(along, dtype=np.float64)
+        normal_np = np.array(normal, dtype=np.float64)
+        q_opt = tuple(float(v) for v in Rotation.from_euler("xyz", [-90.0, 0.0, -90.0], degrees=True).as_quat())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bag_dir = tmp_path / "flipped_survey_bag"
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(
+                rosbag2_py.StorageOptions(uri=str(bag_dir), storage_id="sqlite3"),
+                rosbag2_py.ConverterOptions(input_serialization_format="cdr", output_serialization_format="cdr"),
+            )
+            for name, mtype in (
+                ("/tf_static", "tf2_msgs/msg/TFMessage"),
+                ("/tf", "tf2_msgs/msg/TFMessage"),
+                ("/wildboar2/odom", "nav_msgs/msg/Odometry"),
+                ("/wildboar2/wheel/odometry", "nav_msgs/msg/Odometry"),
+                ("/wildboar2/zed/odom", "nav_msgs/msg/Odometry"),
+                ("/wildboar2/imu", "sensor_msgs/msg/Imu"),
+                ("/wildboar2/zed/rgb/color/rect/camera_info", "sensor_msgs/msg/CameraInfo"),
+                ("/wildboar2/zed/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+                ("/wildboar2/zed/rgb/color/rect/image", "sensor_msgs/msg/Image"),
+                ("/wildboar2/zed/depth/depth_registered", "sensor_msgs/msg/Image"),
+                ("/wildboar2/fix", "sensor_msgs/msg/NavSatFix"),
+                ("/wildboar2/navpvt", "ublox_msgs/msg/NavPVT"),
+                ("/wildboar2/navstatus", "ublox_msgs/msg/NavSTATUS"),
+            ):
+                writer.create_topic(rosbag2_py.TopicMetadata(name=name, type=mtype, serialization_format="cdr"))
+
+            def ros_stamp(ns: int) -> RosTime:
+                return RosTime(sec=int(ns // 1_000_000_000), nanosec=int(ns % 1_000_000_000))
+
+            def make_tf(parent: str, child: str, xyz: tuple[float, float, float], q_xyzw: tuple[float, float, float, float], ns: int) -> TransformStamped:
+                tr = TransformStamped()
+                tr.header.stamp = ros_stamp(ns)
+                tr.header.frame_id = parent
+                tr.child_frame_id = child
+                tr.transform.translation.x, tr.transform.translation.y, tr.transform.translation.z = xyz
+                tr.transform.rotation.x, tr.transform.rotation.y, tr.transform.rotation.z, tr.transform.rotation.w = q_xyzw
+                return tr
+
+            t0 = 1_700_400_000_000_000_000
+            writer.write("/tf_static", serialize_message(TFMessage(transforms=[
+                make_tf("base_footprint", "base_link", (0.0, 0.0, 0.14), (0.0, 0.0, 0.0, 1.0), t0),
+                make_tf("base_link", "imu_link", (0.0, 0.0, 0.10), (0.0, 0.0, 0.0, 1.0), t0),
+                make_tf("base_link", "zed_camera_link", (0.18, 0.0, 0.14), (0.0, 0.0, 0.0, 1.0), t0),
+                make_tf("zed_camera_link", "zed_left_camera_frame_optical", (0.0, 0.06, 0.015), q_opt, t0),
+                make_tf("base_link", "ublox_rtk_link", (0.0, 0.0, 0.25), (0.0, 0.0, 0.0, 1.0), t0),
+            ])), t0)
+
+            w, h = 64, 48
+            fx = fy = 60.0
+            cx, cy = 32.0, 24.0
+            ci = CameraInfo()
+            ci.header.frame_id = "zed_left_camera_frame_optical"
+            ci.width, ci.height = w, h
+            ci.distortion_model = "plumb_bob"
+            ci.d = [0.0] * 5
+            ci.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
+            ci.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            ci.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+            depth_arr = np.full((h, w), 1.5, dtype=np.float32)
+            bgra_arr = np.full((h, w, 4), (20, 120, 230, 255), dtype=np.uint8)
+
+            yaw_fwd = math.atan2(along[1], along[0])
+            for idx in range(20):
+                ns = t0 + idx * 200_000_000
+                xy = (0.3 * idx) * along_np + 0.0 * normal_np
+                ex, ey = float(xy[0]), float(xy[1])
+                q_z = tuple(float(v) for v in Rotation.from_euler("z", yaw_fwd).as_quat())
+                # Last 8 of 20 frames (40% > 20%!) have severe pitch-up tilt in IMU and ZED
+                pitch_deg = 58.0 if idx >= 12 else 0.0
+                q_imu = tuple(float(v) for v in Rotation.from_euler("y", pitch_deg, degrees=True).as_quat())
+
+                writer.write("/tf", serialize_message(TFMessage(transforms=[
+                    make_tf("odom", "base_footprint", (ex, ey, 0.0), q_z, ns),
+                ])), ns)
+                for topic, cid, ox, qx in (
+                    ("/wildboar2/odom", "base_footprint", 0.0, q_z),
+                    ("/wildboar2/wheel/odometry", "base_link", 0.0, q_z),
+                    ("/wildboar2/zed/odom", "zed_camera_link", 0.18, q_imu if idx >= 12 else q_z),
+                ):
+                    om = Odometry()
+                    om.header.stamp = ros_stamp(ns)
+                    om.header.frame_id = "odom"
+                    om.child_frame_id = cid
+                    om.pose.pose.position.x, om.pose.pose.position.y = ex + ox, ey
+                    om.pose.pose.orientation.x, om.pose.pose.orientation.y, om.pose.pose.orientation.z, om.pose.pose.orientation.w = qx
+                    writer.write(topic, serialize_message(om), ns)
+
+                imu = Imu()
+                imu.header.stamp = ros_stamp(ns)
+                imu.header.frame_id = "imu_link"
+                imu.orientation.x, imu.orientation.y, imu.orientation.z, imu.orientation.w = q_imu
+                writer.write("/wildboar2/imu", serialize_message(imu), ns)
+
+                lat, lon = enu_to_wgs84((ex, ey), origin)
+                fix = NavSatFix()
+                fix.header.stamp = ros_stamp(ns)
+                fix.header.frame_id = "ublox_rtk_link"
+                fix.status.status = NavSatStatus.STATUS_GBAS_FIX
+                fix.status.service = 1
+                fix.latitude, fix.longitude, fix.altitude = lat, lon, 650.0
+                fix.position_covariance = [0.0004, 0.0, 0.0, 0.0, 0.0004, 0.0, 0.0, 0.0, 0.0009]
+                fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
+                writer.write("/wildboar2/fix", serialize_message(fix), ns)
+
+                pvt = NavPVT()
+                pvt.i_tow = 10_000 + idx * 200
+                pvt.year, pvt.month, pvt.day, pvt.hour, pvt.min, pvt.sec = 2023, 11, 14, 22, 13, 20 + idx // 5
+                pvt.nano = ((idx * 2) % 10) * 100_000_000
+                pvt.valid = NavPVT.VALID_DATE | NavPVT.VALID_TIME | NavPVT.VALID_FULLY_RESOLVED
+                pvt.fix_type = NavPVT.FIX_TYPE_3D
+                pvt.flags = NavPVT.FLAGS_GNSS_FIX_OK | NavPVT.FLAGS_DIFF_SOLN | NavPVT.CARRIER_PHASE_FIXED
+                pvt.num_sv = 20
+                pvt.lat, pvt.lon = int(round(lat * 1e7)), int(round(lon * 1e7))
+                pvt.h_acc, pvt.v_acc = 15, 22
+                writer.write("/wildboar2/navpvt", serialize_message(pvt), ns)
+
+                nst = NavSTATUS()
+                nst.i_tow = pvt.i_tow
+                nst.gps_fix = NavSTATUS.GPS_3D_FIX
+                nst.flags = NavSTATUS.FLAGS_GPS_FIX_OK | NavSTATUS.FLAGS_DIFF_SOLN
+                writer.write("/wildboar2/navstatus", serialize_message(nst), ns)
+
+                ci.header.stamp = ros_stamp(ns)
+                writer.write("/wildboar2/zed/rgb/color/rect/camera_info", serialize_message(ci), ns)
+                writer.write("/wildboar2/zed/depth/camera_info", serialize_message(ci), ns)
+
+                rgb_msg = Image()
+                rgb_msg.header.stamp = ros_stamp(ns)
+                rgb_msg.header.frame_id = "zed_left_camera_frame_optical"
+                rgb_msg.height, rgb_msg.width, rgb_msg.encoding, rgb_msg.step = h, w, "bgra8", w * 4
+                rgb_msg.data = bgra_arr.tobytes()
+                writer.write("/wildboar2/zed/rgb/color/rect/image", serialize_message(rgb_msg), ns)
+
+                depth_msg = Image()
+                depth_msg.header.stamp = ros_stamp(ns)
+                depth_msg.header.frame_id = "zed_left_camera_frame_optical"
+                depth_msg.height, depth_msg.width, depth_msg.encoding, depth_msg.step = h, w, "32FC1", w * 4
+                depth_msg.data = depth_arr.tobytes()
+                writer.write("/wildboar2/zed/depth/depth_registered", serialize_message(depth_msg), ns)
+            del writer
+
+            cfg = json.loads((PROJECT_ROOT / "configs/phase2_wildboar2_survey.json").read_text(encoding="utf-8"))
+            cfg_p = tmp_path / "cfg.json"
+            cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+            out_dir = tmp_path / "run_flipped"
+            rc = pipeline_main(["--config", str(cfg_p), "--bag", str(bag_dir), "--out", str(out_dir)])
+            self.assertEqual(rc, 0)
+            man = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["status"], "ABSTAINED_INSUFFICIENT_LOCALIZATION_CONFIDENCE")
+            self.assertEqual(man["source_arbitration_status"], "ABSTAINED_NO_CREDIBLE_LOCALIZATION_SOURCE")
+            self.assertFalse(man["gnss_used"])
+            self.assertIsNone(man["selected_odom_source"])
+            gl = json.loads((out_dir / "gnss/gnss_localization.json").read_text(encoding="utf-8"))
+            self.assertEqual(gl["source_arbitration"]["credible_sources"], [])
 
 
 if __name__ == "__main__":
