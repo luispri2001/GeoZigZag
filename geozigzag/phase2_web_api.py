@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .phase2_field_planner import plan_mission_from_geometry
+from .phase2_georef import plan_geographic_mission_from_geometry
 
 DEFAULT_PHASE2_RUNS_DIR = Path.home() / ".local/share/geozigzag/phase2/artifacts"
 
@@ -19,6 +20,7 @@ ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "experimental_topdown_png": ("visualizations/topdown_experimental_mission.png", "image/png"),
     "experimental_topdown_svg": ("visualizations/topdown_experimental_mission.svg", "image/svg+xml"),
     "odometry_png": ("odometry/odometry_comparison.png", "image/png"),
+    "gnss_trajectory_png": ("gnss/gnss_trajectory_comparison.png", "image/png"),
     "sample_rgbd_png": ("visualizations/sample_rgbd_panels.png", "image/png"),
     "report_md": ("FIELD_EVALUATION_REPORT.md", "text/markdown; charset=utf-8"),
 }
@@ -139,6 +141,7 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             mtime_ns = (run_dir / "manifest.json").stat().st_mtime_ns
         except OSError:
             mtime_ns = 0
+        geo_ref = manifest.get("geographic_reference") or {}
         summary = {
             "run_id": run_id,
             "task_id": manifest.get("task_id"),
@@ -146,6 +149,9 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             "status": manifest.get("status"),
             "source_rosbag": (manifest.get("source") or {}).get("rosbag"),
             "gnss_used": bool(manifest.get("gnss_used", False)),
+            "localization_strategy": manifest.get("localization_strategy", "local_odom_only"),
+            "geographic_aligned": bool(geo_ref.get("valid", False)),
+            "has_gnss_quality": (run_dir / "gnss" / "gnss_quality.json").is_file(),
             "physical_robot_accessed": bool(manifest.get("physical_robot_accessed", False)),
             "has_geometry": geom_path.is_file(),
             "has_mission": mission_path.is_file(),
@@ -184,22 +190,56 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         run_dir / "odometry" / "experimental_mission_comparison.json"
     )
     odometry_validity = _read_json_optional(run_dir / "odometry" / "odometry_validity.json")
+    gnss_quality = _read_json_optional(run_dir / "gnss" / "gnss_quality.json")
+    gnss_localization = _read_json_optional(run_dir / "gnss" / "gnss_localization.json")
+    trajectory_enu_file = _read_json_optional(run_dir / "gnss" / "enu_trajectory.json")
+    geographic_planner_request = _read_json_optional(run_dir / "planning" / "geographic_planner_request.json")
+    geographic_planner_response = _read_json_optional(run_dir / "planning" / "geographic_planner_response.json")
 
-    observation_points_xy = _load_observation_xy(run_dir / "reconstruction" / "observations.jsonl")
+    obs_jsonl_path = (
+        run_dir / "gnss" / "enu_reconstruction" / "observations.jsonl"
+        if bool(manifest.get("gnss_used", False))
+        and (run_dir / "gnss" / "enu_reconstruction" / "observations.jsonl").is_file()
+        else run_dir / "reconstruction" / "observations.jsonl"
+    )
+    fp_for_summary = (
+        _read_json_optional(run_dir / "gnss" / "enu_reconstruction" / "frame_processing.json")
+        if bool(manifest.get("gnss_used", False))
+        else None
+    ) or frame_processing
+
+    observation_points_xy = _load_observation_xy(obs_jsonl_path)
     trajectory_xy: list[list[float]] = []
     frame_summary: dict[str, Any] = {}
-    if frame_processing:
+    if fp_for_summary:
         frame_summary = {
-            "odom_frame": frame_processing.get("odom_frame"),
-            "segmentation_mode": frame_processing.get("segmentation_mode"),
-            "counts": frame_processing.get("counts"),
-            "endpoint_class_counts": frame_processing.get("endpoint_class_counts"),
+            "odom_frame": fp_for_summary.get("odom_frame"),
+            "segmentation_mode": fp_for_summary.get("segmentation_mode"),
+            "counts": fp_for_summary.get("counts"),
+            "endpoint_class_counts": fp_for_summary.get("endpoint_class_counts"),
         }
-        for rec in frame_processing.get("frame_records", []):
+        for rec in fp_for_summary.get("frame_records", []):
             tr = rec.get("transform_translation_odom")
             if isinstance(tr, (list, tuple)) and len(tr) >= 2:
                 trajectory_xy.append([float(tr[0]), float(tr[1])])
         trajectory_xy = _downsample_xy(trajectory_xy, 1000)
+
+    trajectory_wgs84: list[list[float]] = []
+    if trajectory_enu_file and isinstance(trajectory_enu_file.get("poses"), list):
+        raw_wgs = [
+            [float(p["lat_deg"]), float(p["lon_deg"])]
+            for p in trajectory_enu_file["poses"]
+            if "lat_deg" in p and "lon_deg" in p
+        ]
+        trajectory_wgs84 = _downsample_xy(raw_wgs, 1000)
+
+    geographic_reference = (
+        manifest.get("geographic_reference")
+        or (gnss_localization or {}).get("geographic_reference")
+        or (geometry_model or {}).get("geographic_reference")
+        or {"valid": False, "reason": "no_usable_gnss"}
+    )
+    gnss_used_flag = bool(manifest.get("gnss_used", False))
 
     parameters_by_status = (
         (mission_candidate or {}).get("parameters_by_status")
@@ -215,7 +255,8 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
 
     return {
         "run_id": run_id,
-        "gnss_used": False,
+        "gnss_used": gnss_used_flag,
+        "localization_strategy": manifest.get("localization_strategy", "local_odom_only"),
         "physical_robot_accessed": False,
         "execution_authorized": False,
         "manifest": manifest,
@@ -228,6 +269,12 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         "frame_summary": frame_summary,
         "observation_points_xy": observation_points_xy,
         "trajectory_xy": trajectory_xy,
+        "trajectory_wgs84": trajectory_wgs84,
+        "gnss_quality": gnss_quality,
+        "gnss_localization": gnss_localization,
+        "geographic_reference": geographic_reference,
+        "geographic_planner_request": geographic_planner_request,
+        "geographic_planner_response": geographic_planner_response,
         "parameters_by_status": parameters_by_status,
         "parameter_summary": parameter_summary,
         "experimental_mission_candidate": experimental_mission_candidate,
@@ -289,8 +336,19 @@ def replan_phase2_request(
     overrides = payload.get("overrides")
 
     result = plan_mission_from_geometry(geometry_model, config=config, overrides=overrides)
+    geo_ref = geometry_model.get("geographic_reference") or geometry_model.get("geographic_alignment")
+    gnss_used = False
+    if result.get("status") == "PLANNED" and isinstance(geo_ref, dict) and geo_ref.get("valid"):
+        geo_plan = plan_geographic_mission_from_geometry(geometry_model, result, geo_ref)
+        if geo_plan.get("status") == "GEOGRAPHIC_PLANNED":
+            gnss_used = True
+            result["mission_candidate"].update(geo_plan["mission_geographic_fields"])
+            result["geographic_planner_request"] = geo_plan["geographic_planner_request"]
+            result["geographic_planner_response"] = geo_plan["geographic_planner_response"]
+        else:
+            result["geographic_planning_status"] = geo_plan
     return {
-        "gnss_used": False,
+        "gnss_used": gnss_used,
         "physical_robot_accessed": False,
         "execution_authorized": False,
         **result,

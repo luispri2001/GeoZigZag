@@ -555,6 +555,7 @@ def compare_odometry_streams(
     }
     series = {
         "aligned_streams": aligned_streams,
+        "base_streams": base_converted,
         "raw_streams": {k: sorted(v, key=lambda item: item["timestamp_ns"]) for k, v in raw_streams.items()},
         "traces": traces,
     }

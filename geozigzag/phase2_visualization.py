@@ -228,9 +228,15 @@ def render_topdown_reconstruction(
             ax.scatter(wx, wy, color="#15803d", s=22, zorder=8)
             ax.scatter([wx[0]], [wy[0]], color="#22c55e", edgecolor="#052e16", s=70, zorder=9, label="Mission start")
 
-    ax.set_title("GeoZigZag Phase 2 — Top-Down (Cenital) Metric Reconstruction & Route", fontsize=12, fontweight="bold")
-    ax.set_xlabel(f"Local {frame_processing.get('odom_frame', 'odom')} X (m)")
-    ax.set_ylabel(f"Local {frame_processing.get('odom_frame', 'odom')} Y (m)")
+    coord_frame = str(frame_processing.get("odom_frame", "odom"))
+    if coord_frame == "local_enu":
+        ax.set_title("GeoZigZag Phase 2 — Top-Down (Cenital) Georeferenced ENU Reconstruction & Route", fontsize=12, fontweight="bold")
+        ax.set_xlabel("Local ENU East (m)")
+        ax.set_ylabel("Local ENU North (m)")
+    else:
+        ax.set_title("GeoZigZag Phase 2 — Top-Down (Cenital) Metric Reconstruction & Route", fontsize=12, fontweight="bold")
+        ax.set_xlabel(f"Local {coord_frame} X (m)")
+        ax.set_ylabel(f"Local {coord_frame} Y (m)")
     ax.axis("equal")
     ax.grid(True, alpha=0.3)
     handles, labels = ax.get_legend_handles_labels()

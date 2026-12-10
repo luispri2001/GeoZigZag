@@ -9,6 +9,12 @@
     "pipeline_mode": "field_survey",
     "task_id": "GZP2-P2-WILDBOAR2-SURVEY-001"
   },
+  "gnss": {
+    "antenna_frame": "ublox_rtk_link",
+    "base_frame": "base_link",
+    "mode": "auto",
+    "source_selection": "primary_preferred"
+  },
   "odometry_comparison": {
     "odom_interp_max_gap_ns": 100000000,
     "reconstruct_all_sources": true
@@ -63,6 +69,19 @@
     "cmd_vel": "/wildboar2/cmd_vel",
     "depth": "/wildboar2/zed/depth/depth_registered",
     "depth_info": "/wildboar2/zed/depth/camera_info",
+    "gnss_aidalm": "/wildboar2/aidalm",
+    "gnss_aideph": "/wildboar2/aideph",
+    "gnss_fix": "/wildboar2/fix",
+    "gnss_fix_velocity": "/wildboar2/fix_velocity",
+    "gnss_monhw": "/wildboar2/monhw",
+    "gnss_navclock": "/wildboar2/navclock",
+    "gnss_navheading": "/wildboar2/navheading",
+    "gnss_navpvt": "/wildboar2/navpvt",
+    "gnss_navrelposned": "/wildboar2/navrelposned",
+    "gnss_navsat": "/wildboar2/navstate",
+    "gnss_navstatus": "/wildboar2/navstatus",
+    "gnss_navsvin": "/wildboar2/navsvin",
+    "gnss_rxmrtcm": "/wildboar2/rxmrtcm",
     "imu": "/wildboar2/imu",
     "odom": "/wildboar2/odom",
     "rgb": "/wildboar2/zed/rgb/color/rect/image",
