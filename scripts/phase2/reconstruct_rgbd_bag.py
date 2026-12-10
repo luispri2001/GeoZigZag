@@ -41,7 +41,35 @@ DEPTH_INFO_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_DEPTH_INFO", "/wildboar_sim/c
 ODOM_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_ODOM", "/wildboar_sim/odom")
 ODOM_SOURCE = os.environ.get("GEOZIGZAG_ODOM_SOURCE", "tf").strip().lower()
 ODOM_INTERP_MAX_GAP_NS = int(os.environ.get("GEOZIGZAG_ODOM_INTERP_MAX_GAP_NS", "100000000"))
+ODOM_ALIGN_TO_TF = os.environ.get("GEOZIGZAG_ODOM_ALIGN_TO_TF", "1").strip().lower() not in {"0", "false", "no"}
 RUN_PRELIMINARY_ESTIMATOR = os.environ.get("GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def _compute_planar_se2_z_align(
+    mat_tf_child: np.ndarray,
+    mat_odom_child: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Compute planar SE(2)+Z transform aligning native odom to TF without introducing roll/pitch."""
+    yaw_tf = float(Rotation.from_matrix(mat_tf_child[:3, :3]).as_euler("xyz")[2])
+    yaw_odom = float(Rotation.from_matrix(mat_odom_child[:3, :3]).as_euler("xyz")[2])
+    dpsi = float(np.arctan2(np.sin(yaw_tf - yaw_odom), np.cos(yaw_tf - yaw_odom)))
+    c = float(np.cos(dpsi))
+    s = float(np.sin(dpsi))
+    ox, oy, oz = float(mat_odom_child[0, 3]), float(mat_odom_child[1, 3]), float(mat_odom_child[2, 3])
+    tx_tf, ty_tf, tz_tf = float(mat_tf_child[0, 3]), float(mat_tf_child[1, 3]), float(mat_tf_child[2, 3])
+    tx = tx_tf - (c * ox - s * oy)
+    ty = ty_tf - (s * ox + c * oy)
+    tz = tz_tf - oz
+    mat_align = np.array(
+        [
+            [c, -s, 0.0, tx],
+            [s, c, 0.0, ty],
+            [0.0, 0.0, 1.0, tz],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    return mat_align, dpsi
 TF_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_TF", "/tf")
 TF_STATIC_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_TF_STATIC", "/tf_static")
 ODOM_FRAME = os.environ.get("GEOZIGZAG_ODOM_FRAME", "odom")
@@ -962,7 +990,33 @@ def main():
         "aligned_to_tf": False,
         "stamp_ns": None,
         "translation_m": None,
+        "yaw_rad": None,
     }
+    if ODOM_SOURCE != "tf" and ODOM_ALIGN_TO_TF and odom_samples and dominant_odom_child_frame:
+        for sample_ts, sample_xyz, sample_q, sample_child in odom_samples:
+            align_child = sample_child or dominant_odom_child_frame
+            if not align_child:
+                continue
+            try:
+                tf_ref = tf_buffer.lookup_transform(
+                    ODOM_FRAME,
+                    align_child,
+                    Time(nanoseconds=int(sample_ts)),
+                    timeout=Duration(nanoseconds=0),
+                )
+            except Exception:
+                continue
+            mat_tf_child = _transform_stamped_to_matrix(tf_ref)
+            mat_odom_child = np.eye(4, dtype=np.float64)
+            mat_odom_child[:3, :3] = Rotation.from_quat(list(sample_q)).as_matrix()
+            mat_odom_child[:3, 3] = list(sample_xyz)
+            mat_align, align_yaw = _compute_planar_se2_z_align(mat_tf_child, mat_odom_child)
+            odom_align_state["matrix"] = mat_align
+            odom_align_state["aligned_to_tf"] = True
+            odom_align_state["stamp_ns"] = int(sample_ts)
+            odom_align_state["translation_m"] = [float(v) for v in mat_align[:3, 3]]
+            odom_align_state["yaw_rad"] = float(align_yaw)
+            break
 
     def _lookup_camera_transform(stamp_ns, rgb_frame_id):
         if ODOM_SOURCE == "tf":
@@ -1010,20 +1064,6 @@ def main():
         mat_odom_child = np.eye(4, dtype=np.float64)
         mat_odom_child[:3, :3] = r_interp.as_matrix()
         mat_odom_child[:3, 3] = list(xyz)
-        if odom_align_state["matrix"] is None:
-            try:
-                tf_ref = tf_buffer.lookup_transform(
-                    ODOM_FRAME, child_frame,
-                    Time(nanoseconds=stamp_ns), timeout=Duration(nanoseconds=0),
-                )
-                mat_tf_child = _transform_stamped_to_matrix(tf_ref)
-                mat_align = mat_tf_child @ np.linalg.inv(mat_odom_child)
-                odom_align_state["matrix"] = mat_align
-                odom_align_state["aligned_to_tf"] = True
-                odom_align_state["stamp_ns"] = int(stamp_ns)
-                odom_align_state["translation_m"] = [float(v) for v in mat_align[:3, 3]]
-            except Exception:
-                pass
         align_mat = odom_align_state["matrix"] if odom_align_state["matrix"] is not None else np.eye(4, dtype=np.float64)
         mat_odom_opt = align_mat @ mat_odom_child @ mat_child_opt
         q_opt = Rotation.from_matrix(mat_odom_opt[:3, :3]).as_quat()
@@ -1287,6 +1327,38 @@ def main():
         "odom_origin_aligned_to_tf": odom_align_state["aligned_to_tf"],
         "odom_align_stamp_ns": odom_align_state["stamp_ns"],
         "odom_align_translation_m": odom_align_state["translation_m"],
+        "odom_align_yaw_rad": odom_align_state["yaw_rad"],
+        "odom_align_yaw_deg": float(np.degrees(odom_align_state["yaw_rad"])) if odom_align_state["yaw_rad"] is not None else None,
+        "odom_align_matrix_4x4": (
+            [[float(v) for v in row] for row in odom_align_state["matrix"]]
+            if odom_align_state["matrix"] is not None
+            else None
+        ),
+        "native_to_observation_se2": (
+            {
+                "dpsi_rad": float(odom_align_state["yaw_rad"]),
+                "tx_m": float(odom_align_state["translation_m"][0]),
+                "ty_m": float(odom_align_state["translation_m"][1]),
+                "tz_m": float(odom_align_state["translation_m"][2]),
+            }
+            if odom_align_state["aligned_to_tf"]
+            and odom_align_state["yaw_rad"] is not None
+            and odom_align_state["translation_m"] is not None
+            else None
+        ),
+        "observation_frame_provenance": {
+            "frame_kind": (
+                "tf_aligned_local_odom"
+                if odom_align_state["aligned_to_tf"]
+                else ("tf_local_odom" if ODOM_SOURCE == "tf" else "native_odom")
+            ),
+            "odom_source": ODOM_SOURCE,
+            "odom_topic": ODOM_TOPIC,
+            "odom_child_frame_id": dominant_odom_child_frame or None,
+            "aligned_to_tf_at_first_pose": bool(odom_align_state["aligned_to_tf"]),
+            "align_mode": "planar_se2_z" if odom_align_state["aligned_to_tf"] else "identity",
+            "transform_applied_count": 0,
+        },
         "segmentation_mode": SEGMENTATION_MODE,
         "rgb_encodings": dict(rgb_encodings),
         "depth_encodings": dict(depth_encodings),

@@ -440,6 +440,29 @@ def _summarize_source_reconstruction(
     return summary
 
 
+def _poses_in_observation_frame(
+    native_poses: list[dict[str, Any]],
+    frame_data: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Map native `odom_source` base_link poses into `frame_data`'s observation coordinate frame."""
+    from .phase2_gnss_trajectory import extract_native_to_observation_se2
+
+    native_to_obs = extract_native_to_observation_se2(frame_data)
+    if native_to_obs is None:
+        return [dict(pose) for pose in native_poses]
+    alpha, ax, ay = native_to_obs
+    ca, sa = math.cos(alpha), math.sin(alpha)
+    return [
+        {
+            **pose,
+            "x_m": ca * float(pose["x_m"]) - sa * float(pose["y_m"]) + ax,
+            "y_m": sa * float(pose["x_m"]) + ca * float(pose["y_m"]) + ay,
+            "yaw_rad": _wrap_angle(float(pose.get("yaw_rad", 0.0)) + alpha),
+        }
+        for pose in native_poses
+    ]
+
+
 def _run_odom_reconstruction_comparison(
     *,
     root: Path,
@@ -502,14 +525,16 @@ def _run_odom_reconstruction_comparison(
                 timeout_s=3600.0,
             )
             sub_frame_data = json.loads((sub_out / "frame_processing.json").read_text(encoding="utf-8"))
+            native_poses = (
+                odom_series.get("base_streams", {}).get(src_key)
+                or odom_series["raw_streams"].get(topic, [])
+            )
+            sub_poses = _poses_in_observation_frame(native_poses, sub_frame_data)
             sub_geom = estimate_field_geometry(
                 sub_frame_data,
                 config=config,
                 observations_jsonl=sub_out / "observations.jsonl",
-                odom_poses=(
-                    odom_series.get("aligned_streams", {}).get(src_key)
-                    or odom_series["raw_streams"].get(topic, [])
-                ),
+                odom_poses=sub_poses,
             )
             sources_out[src_key] = _summarize_source_reconstruction(
                 src_key,
@@ -1023,8 +1048,11 @@ def _run_field_survey_stages(
                 sub_fd = json.loads(fp_file.read_text(encoding="utf-8"))
                 sub_obs = src_dir / "observations.jsonl"
                 sub_topic = str(topics.get(topic_key, default_topic))
+                base_pts = odom_series.get("base_streams", {}).get(src_key, [])
                 aligned_pts = odom_series.get("aligned_streams", {}).get(src_key, [])
-                if aligned_pts and primary_ref is not None:
+                if base_pts:
+                    sub_poses = _poses_in_observation_frame(base_pts, sub_fd)
+                elif aligned_pts and primary_ref is not None:
                     x0 = float(primary_ref["x_m"])
                     y0 = float(primary_ref["y_m"])
                     yaw0 = float(primary_ref["yaw_rad"])

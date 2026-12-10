@@ -1003,6 +1003,74 @@ def _find_segment_for_timestamp(valid_seg_entries: list[dict[str, Any]], ts_ns: 
     return best
 
 
+def extract_native_to_observation_se2(
+    frame_data: dict[str, Any],
+) -> tuple[float, float, float] | None:
+    """Return planar SE(2) `(dpsi_rad, tx_m, ty_m)` for `T_{obs<-native}` or fail closed on invalid provenance."""
+    prov = frame_data.get("observation_frame_provenance") or {}
+    if (
+        frame_data.get("odom_frame") == "local_enu"
+        or prov.get("frame_kind") == "local_enu"
+        or int(prov.get("transform_applied_count", 0)) >= 1
+    ):
+        raise ValueError("frame_data is already in local_enu; refusing to apply GNSS ENU transformation twice.")
+    if not bool(frame_data.get("odom_origin_aligned_to_tf")):
+        return None
+
+    se2_entry = frame_data.get("native_to_observation_se2")
+    if isinstance(se2_entry, dict) and {"dpsi_rad", "tx_m", "ty_m"}.issubset(se2_entry.keys()):
+        dpsi = float(se2_entry["dpsi_rad"])
+        tx = float(se2_entry["tx_m"])
+        ty = float(se2_entry["ty_m"])
+        if math.isfinite(dpsi) and math.isfinite(tx) and math.isfinite(ty):
+            return _wrap_rad(dpsi), tx, ty
+
+    yaw_rad = frame_data.get("odom_align_yaw_rad")
+    tr = frame_data.get("odom_align_translation_m")
+    if yaw_rad is not None and isinstance(tr, (list, tuple)) and len(tr) >= 2:
+        dpsi = float(yaw_rad)
+        tx = float(tr[0])
+        ty = float(tr[1])
+        if math.isfinite(dpsi) and math.isfinite(tx) and math.isfinite(ty):
+            return _wrap_rad(dpsi), tx, ty
+
+    mat = frame_data.get("odom_align_matrix_4x4")
+    if isinstance(mat, (list, tuple)) and len(mat) == 4 and all(isinstance(r, (list, tuple)) and len(r) >= 4 for r in mat):
+        vals = [float(mat[i][j]) for i in range(4) for j in range(4)]
+        if all(math.isfinite(v) for v in vals):
+            tilt_leak = max(abs(float(mat[0][2])), abs(float(mat[1][2])), abs(float(mat[2][0])), abs(float(mat[2][1])))
+            if tilt_leak > 1e-3:
+                raise ValueError(
+                    f"frame_data has non-planar 3D odom_align_matrix_4x4 (max_tilt={tilt_leak:.4g}); planar SE(2)+Z alignment is required."
+                )
+            dpsi = math.atan2(float(mat[1][0]), float(mat[0][0]))
+            return _wrap_rad(dpsi), float(mat[0][3]), float(mat[1][3])
+
+    raise ValueError(
+        "frame_data has odom_origin_aligned_to_tf=True without SE(2) alignment provenance; regenerate frame_processing.json."
+    )
+
+
+def compose_observation_to_enu_se2(
+    native_to_enu_se2: tuple[float, float, float],
+    native_to_obs_se2: tuple[float, float, float] | None,
+) -> tuple[float, float, float]:
+    """Compose `T_{ENU<-obs} = T_{ENU<-native} o inv(T_{obs<-native})` so alignment is applied once."""
+    dpsi_enu = float(native_to_enu_se2[0])
+    tx_enu = float(native_to_enu_se2[1])
+    ty_enu = float(native_to_enu_se2[2])
+    if native_to_obs_se2 is None:
+        return _wrap_rad(dpsi_enu), tx_enu, ty_enu
+    alpha = float(native_to_obs_se2[0])
+    ax = float(native_to_obs_se2[1])
+    ay = float(native_to_obs_se2[2])
+    net_dpsi = _wrap_rad(dpsi_enu - alpha)
+    ca, sa = math.cos(net_dpsi), math.sin(net_dpsi)
+    net_tx = tx_enu - (ca * ax - sa * ay)
+    net_ty = ty_enu - (sa * ax + ca * ay)
+    return net_dpsi, float(net_tx), float(net_ty)
+
+
 def transform_frame_data_and_observations_to_enu(
     frame_data: dict[str, Any],
     *,
@@ -1014,6 +1082,7 @@ def transform_frame_data_and_observations_to_enu(
     """Transform local `odom` frame_processing + observations.jsonl into validated `local_enu` frame."""
     if not alignment_result.get("valid"):
         raise ValueError("Cannot transform observations to local_enu without a valid GNSS alignment.")
+    native_to_obs_se2 = extract_native_to_observation_se2(frame_data)
 
     valid_segs = [seg for seg in alignment_result.get("segments", []) if seg.get("valid")]
     ordered_odom = sorted(odom_poses, key=lambda p: int(p["timestamp_ns"]))
@@ -1030,6 +1099,15 @@ def transform_frame_data_and_observations_to_enu(
         interp = _interp_odom_pose(odom_stamps, ordered_odom, odom_yaw_unwrapped, ts_ns, 5_000_000_000)
         return (interp[0], interp[1]) if interp is not None else None
 
+    def _obs_to_enu_se2_at(ts_ns: int) -> tuple[float, float, float] | None:
+        seg = _find_segment_for_timestamp(valid_segs, ts_ns)
+        if seg is None:
+            return None
+        return compose_observation_to_enu_se2(
+            _evaluate_se2_at_time(ts_ns, seg, _base_xy_at(ts_ns)),
+            native_to_obs_se2,
+        )
+
     out_dir.mkdir(parents=True, exist_ok=True)
     obs_points_by_id: dict[str, list[list[float]]] = {}
     kept_obs_rows: list[str] = []
@@ -1041,12 +1119,11 @@ def transform_frame_data_and_observations_to_enu(
                 continue
             row = json.loads(raw_line)
             ts_ns = int(row["timestamp_ns"])
-            seg = _find_segment_for_timestamp(valid_segs, ts_ns)
-            if seg is None:
+            obs_to_enu = _obs_to_enu_se2_at(ts_ns)
+            if obs_to_enu is None:
                 dropped_obs_unaligned += 1
                 continue
-            base_xy = _base_xy_at(ts_ns)
-            dpsi, tx, ty = _evaluate_se2_at_time(ts_ns, seg, base_xy)
+            dpsi, tx, ty = obs_to_enu
             c, s = math.cos(dpsi), math.sin(dpsi)
 
             new_pts = []
@@ -1087,12 +1164,11 @@ def transform_frame_data_and_observations_to_enu(
     dropped_records_unaligned = 0
     for rec in frame_data.get("observation_records", []):
         ts_ns = int(rec["timestamp_ns"])
-        seg = _find_segment_for_timestamp(valid_segs, ts_ns)
-        if seg is None:
+        obs_to_enu = _obs_to_enu_se2_at(ts_ns)
+        if obs_to_enu is None:
             dropped_records_unaligned += 1
             continue
-        base_xy = _base_xy_at(ts_ns)
-        dpsi, tx, ty = _evaluate_se2_at_time(ts_ns, seg, base_xy)
+        dpsi, tx, ty = obs_to_enu
         c, s = math.cos(dpsi), math.sin(dpsi)
 
         rec_copy = dict(rec)
@@ -1129,15 +1205,17 @@ def transform_frame_data_and_observations_to_enu(
         tr = fc.get("transform_translation_odom")
         if isinstance(tr, (list, tuple)) and len(tr) >= 2 and "stamp_ns" in fc:
             ts_ns = int(fc["stamp_ns"])
-            seg = _find_segment_for_timestamp(valid_segs, ts_ns)
-            if seg is not None:
-                dpsi, tx, ty = _evaluate_se2_at_time(ts_ns, seg, _base_xy_at(ts_ns))
+            obs_to_enu = _obs_to_enu_se2_at(ts_ns)
+            if obs_to_enu is not None:
+                dpsi, tx, ty = obs_to_enu
                 c, s = math.cos(dpsi), math.sin(dpsi)
                 px, py = float(tr[0]), float(tr[1])
                 pz = float(tr[2]) if len(tr) > 2 else 0.0
                 fc["transform_translation_odom"] = [c * px - s * py + tx, s * px + c * py + ty, pz]
         new_frame_records.append(fc)
 
+    source_prov = dict(frame_data.get("observation_frame_provenance") or {})
+    prior_count = int(source_prov.get("transform_applied_count", 0))
     new_counts = dict(frame_data.get("counts", {}))
     new_counts["observations"] = len(new_obs_records)
     new_counts["dropped_unaligned_segment_observations"] = dropped_obs_unaligned
@@ -1145,6 +1223,26 @@ def transform_frame_data_and_observations_to_enu(
         **frame_data,
         "odom_frame": "local_enu",
         "source_local_odom_frame": frame_data.get("odom_frame", "odom"),
+        "observation_frame_provenance": {
+            "frame_kind": "local_enu",
+            "source_frame_kind": source_prov.get(
+                "frame_kind",
+                "tf_aligned_local_odom" if frame_data.get("odom_origin_aligned_to_tf") else "native_odom",
+            ),
+            "source_odom_source": frame_data.get("odom_source"),
+            "source_aligned_to_tf": bool(frame_data.get("odom_origin_aligned_to_tf")),
+            "undid_native_to_observation_se2": (
+                {
+                    "dpsi_rad": float(native_to_obs_se2[0]),
+                    "tx_m": float(native_to_obs_se2[1]),
+                    "ty_m": float(native_to_obs_se2[2]),
+                }
+                if native_to_obs_se2 is not None
+                else None
+            ),
+            "transform_applied_count": prior_count + 1,
+            "gnss_selected_odom_source": alignment_result.get("source_key"),
+        },
         "counts": new_counts,
         "frame_records": new_frame_records,
         "observation_records": new_obs_records,
