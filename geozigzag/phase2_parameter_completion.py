@@ -258,6 +258,7 @@ def _build_parameter_summary_with_internal(
     auto_sp_unc = None
     auto_sp_src = "none"
     sp_note = None
+    inlier_majority = False
     if geom and "row_spacing_m" in geom and float(geom["row_spacing_m"]) / 2.0 > clearance_m:
         auto_sp_val = float(geom["row_spacing_m"])
         auto_sp_prov = "detected"
@@ -265,16 +266,38 @@ def _build_parameter_summary_with_internal(
         auto_sp_src = "accepted equal-spacing wall cluster offsets"
     elif navigable_corridor_gaps:
         s_med = float(statistics.median(navigable_corridor_gaps))
+        s_mad = (
+            float(statistics.median(abs(g - s_med) for g in navigable_corridor_gaps))
+            if len(navigable_corridor_gaps) >= 2
+            else None
+        )
         s_spread = (
             float(math.sqrt(sum((g - s_med) ** 2 for g in navigable_corridor_gaps) / len(navigable_corridor_gaps)))
             if len(navigable_corridor_gaps) >= 2
             else None
         )
+        inlier_gaps = [g for g in navigable_corridor_gaps if abs(g - s_med) <= equal_spacing_tol_m]
+        has_outlier_gap = (
+            len(navigable_corridor_gaps) >= 2
+            and max(abs(g - s_med) for g in navigable_corridor_gaps) > 2.0 * equal_spacing_tol_m
+        )
+        inlier_majority = (
+            len(inlier_gaps) >= 3
+            and (len(inlier_gaps) / len(navigable_corridor_gaps)) >= 0.65
+        )
         auto_sp_val = s_med
         auto_sp_prov = "inferred"
-        auto_sp_unc = s_spread
+        auto_sp_unc = s_mad if (inlier_majority and has_outlier_gap and s_mad is not None) else s_spread
         auto_sp_src = "median navigable inter-macro-wall gap (clamped <= 4.0 m)"
-        sp_note = f"raw_gaps={[round(g, 3) for g in partial.get('spacings_m', [])]}; macro_navigable={[round(g, 3) for g in navigable_gaps]}"
+        spread_note = (
+            f"; mad={s_mad:.3f}m rms={s_spread:.3f}m"
+            if (s_mad is not None and s_spread is not None)
+            else ""
+        )
+        sp_note = (
+            f"raw_gaps={[round(g, 3) for g in partial.get('spacings_m', [])]}; "
+            f"macro_navigable={[round(g, 3) for g in navigable_gaps]}{spread_note}"
+        )
     else:
         sp_note = f"raw_gaps={[round(g, 3) for g in partial.get('spacings_m', [])]}; macro_navigable={[round(g, 3) for g in navigable_gaps]}"
 
@@ -282,7 +305,10 @@ def _build_parameter_summary_with_internal(
     consistent_inferred_spacing = (
         len(navigable_corridor_gaps) >= 2
         and auto_sp_unc is not None
-        and max(abs(g - auto_sp_val) for g in navigable_corridor_gaps) <= 2.0 * equal_spacing_tol_m
+        and (
+            max(abs(g - auto_sp_val) for g in navigable_corridor_gaps) <= 2.0 * equal_spacing_tol_m
+            or inlier_majority
+        )
     )
     if overrides.get("row_spacing_m") is not None:
         final_sp_val = float(overrides["row_spacing_m"])

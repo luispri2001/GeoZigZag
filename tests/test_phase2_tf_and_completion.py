@@ -583,5 +583,179 @@ class OrientationFamilyScoringTests(unittest.TestCase):
             self.assertEqual(ambiguous["status"], "ABSTAINED_ORIENTATION_AMBIGUOUS")
 
 
+class WallAssociationAndSpacingTests(unittest.TestCase):
+    def _cfg(self) -> dict:
+        return json.loads((PROJECT_ROOT / "configs/phase2_wildboar2_survey.json").read_text(encoding="utf-8"))
+
+    def _build_synth(self, specs: list[tuple[float, int, float, int, int]], *, direction_deg: float = 90.0, seed: int = 42):
+        rng = np.random.default_rng(seed)
+        along, normal = row_basis(direction_deg)
+        records = []
+        jsonl_rows = []
+        idx = 0
+        for off, n_obs, sigma, f_start, f_mod in specs:
+            for k in range(n_obs):
+                n_val = float(off + rng.normal(0.0, sigma)) if sigma > 0.0 else float(off)
+                s0 = 0.0 + (k % 12) * 0.25
+                s1 = s0 + 2.6
+                pts = [
+                    [
+                        (s0 + (s1 - s0) * f) * along[0] + n_val * normal[0],
+                        (s0 + (s1 - s0) * f) * along[1] + n_val * normal[1],
+                        0.5,
+                    ]
+                    for f in (0.0, 0.25, 0.5, 0.75, 1.0)
+                ]
+                oid = f"synth_{idx:04d}"
+                fidx = f_start + (k % max(1, f_mod))
+                records.append({
+                    "observation_id": oid,
+                    "frame_index": fidx,
+                    "timestamp_ns": (fidx + 1) * 100_000_000,
+                    "direction_deg_local_odom": direction_deg,
+                    "normal_offset_local_odom_m": n_val,
+                    "span_m": s1 - s0,
+                    "rmse_m_preliminary": 0.01,
+                    "endpoint_extrema": [
+                        {"which": "local_start", "point_odom_xy": pts[0][:2]},
+                        {"which": "local_end", "point_odom_xy": pts[-1][:2]},
+                    ],
+                    "endpoint_classifications": [],
+                })
+                jsonl_rows.append((oid, pts))
+                idx += 1
+        return records, jsonl_rows
+
+    def _run_geom(self, tmpdir: Path, records, jsonl_rows, *, odom_poses=None):
+        obs_path = tmpdir / "observations.jsonl"
+        obs_path.write_text(
+            "\n".join(json.dumps({"observation_id": oid, "points_odom_xyz_m": pts}) for oid, pts in jsonl_rows) + "\n",
+            encoding="utf-8",
+        )
+        cfg = self._cfg()
+        fp = {"observation_records": records, "odom_frame": "odom"}
+        poses = odom_poses or [{"x_m": 0.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": 0.0}]
+        geom = estimate_field_geometry(fp, config=cfg, observations_jsonl=obs_path, odom_poses=poses)
+        return geom, fp, cfg, obs_path, poses
+
+    def test_thick_two_sided_walls_merge_without_fragmentation(self):
+        # 3 physical walls whose front/back faces are 0.26 m apart around [0.0, 1.25, 2.50]
+        records, jl = self._build_synth([
+            (-0.13, 25, 0.03, 0, 25), (0.13, 25, 0.03, 25, 25),
+            (1.12, 25, 0.03, 50, 25), (1.38, 25, 0.03, 75, 25),
+            (2.37, 25, 0.03, 100, 25), (2.63, 25, 0.03, 125, 25),
+        ])
+        with tempfile.TemporaryDirectory() as raw:
+            geom, _, _, _, _ = self._run_geom(Path(raw), records, jl)
+            self.assertEqual(geom["status"], "GEOMETRY_READY")
+            gm = geom["geometry_model"]
+            self.assertEqual(gm["wall_count"], 3)
+            self.assertEqual(gm["lane_count"], 2)
+            self.assertAlmostEqual(gm["row_spacing_m"], 1.25, delta=0.05)
+
+    def test_intra_frame_duplicate_clutter_burst_is_rejected(self):
+        # 3 clean walls at [0.0, 1.25, 2.50] + 16 clutter obs occurring inside only 2 frames at 0.62 m
+        records, jl = self._build_synth([
+            (0.0, 25, 0.03, 0, 25),
+            (1.25, 25, 0.03, 30, 25),
+            (2.50, 25, 0.03, 60, 25),
+            (0.62, 16, 0.02, 200, 2),
+        ])
+        with tempfile.TemporaryDirectory() as raw:
+            geom, _, _, _, _ = self._run_geom(Path(raw), records, jl)
+            self.assertEqual(geom["status"], "GEOMETRY_READY")
+            self.assertEqual(geom["geometry_model"]["wall_count"], 3)
+            self.assertGreaterEqual(geom["diagnostics"]["wall_association"]["rejected_low_support_peaks"], 1)
+
+    def test_diffuse_corridor_clutter_does_not_create_fake_walls(self):
+        # 3 clean walls at [0.0, 1.20, 2.40] + 40 uniform random clutter obs across [-0.2, 2.6]
+        records, jl = self._build_synth([
+            (0.0, 40, 0.04, 0, 40),
+            (1.20, 40, 0.04, 50, 40),
+            (2.40, 40, 0.04, 100, 40),
+        ])
+        rng = np.random.default_rng(7)
+        along, normal = row_basis(90.0)
+        for k in range(40):
+            n_val = float(rng.uniform(-0.2, 2.6))
+            pts = [[t * 5.0 * along[0] + n_val * normal[0], t * 5.0 * along[1] + n_val * normal[1], 0.5] for t in (0.0, 0.25, 0.5, 0.75, 1.0)]
+            oid = f"clutter_{k:03d}"
+            records.append({
+                "observation_id": oid,
+                "frame_index": 500 + k,
+                "timestamp_ns": (500 + k) * 100_000_000,
+                "direction_deg_local_odom": 90.0,
+                "normal_offset_local_odom_m": n_val,
+                "span_m": 5.0,
+                "rmse_m_preliminary": 0.02,
+                "endpoint_extrema": [
+                    {"which": "local_start", "point_odom_xy": pts[0][:2]},
+                    {"which": "local_end", "point_odom_xy": pts[-1][:2]},
+                ],
+                "endpoint_classifications": [],
+            })
+            jl.append((oid, pts))
+        with tempfile.TemporaryDirectory() as raw:
+            geom, _, _, _, _ = self._run_geom(Path(raw), records, jl)
+            self.assertEqual(geom["status"], "GEOMETRY_READY")
+            self.assertEqual(geom["geometry_model"]["wall_count"], 3)
+            self.assertGreater(geom["diagnostics"]["wall_association"]["clutter_observations_filtered"], 0)
+
+    def test_irregular_navigable_spacing_is_preserved_without_snapping(self):
+        # 4 genuinely uneven navigable lanes at [0.0, 1.0, 2.6, 3.7] -> gaps [1.0, 1.6, 1.1]
+        records, jl = self._build_synth([
+            (0.0, 30, 0.04, 0, 30),
+            (1.0, 30, 0.04, 40, 30),
+            (2.6, 30, 0.04, 80, 30),
+            (3.7, 30, 0.04, 120, 30),
+        ])
+        with tempfile.TemporaryDirectory() as raw:
+            geom, fp, cfg, obs_path, poses = self._run_geom(
+                Path(raw), records, jl,
+                odom_poses=[{"x_m": 0.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": -3.7}],
+            )
+            self.assertEqual(geom["status"], "ABSTAINED_SPACING_INCONSISTENT")
+            pe = geom["partial_estimates"]
+            self.assertEqual(pe["wall_count"], 4)
+            self.assertEqual(pe["navigable_lane_count"], 3)
+            self.assertTrue(pe["irregular_spacing_detected"])
+            for got, exp in zip(pe["spacings_m"], [1.0, 1.6, 1.1]):
+                self.assertAlmostEqual(got, exp, delta=0.08)
+
+            plan = complete_parameters_and_plan_experimental_mission(
+                geom, fp, cfg, odom_poses=poses, observations_jsonl=obs_path
+            )
+            self.assertEqual(plan["status"], "EXPERIMENTAL_PLANNED")
+            self.assertGreaterEqual(plan["mission_candidate"]["minimum_wall_clearance_m"], cfg["planner"]["clearance_m"])
+
+    def test_irregular_single_wide_gap_preserves_inlier_spacing_and_lanes(self):
+        # 6 walls: 4 regular 1.15 m gaps + 1 wide 2.10 m gap -> offsets [0.0, 1.15, 2.30, 4.40, 5.55, 6.70]
+        records, jl = self._build_synth([
+            (0.0, 25, 0.03, 0, 25),
+            (1.15, 25, 0.03, 30, 25),
+            (2.30, 25, 0.03, 60, 25),
+            (4.40, 25, 0.03, 90, 25),
+            (5.55, 25, 0.03, 120, 25),
+            (6.70, 25, 0.03, 150, 25),
+        ])
+        with tempfile.TemporaryDirectory() as raw:
+            geom, fp, cfg, obs_path, poses = self._run_geom(
+                Path(raw), records, jl,
+                odom_poses=[{"x_m": 0.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": 0.0}, {"x_m": 5.0, "y_m": -6.7}],
+            )
+            self.assertEqual(geom["status"], "ABSTAINED_SPACING_INCONSISTENT")
+            pe = geom["partial_estimates"]
+            self.assertEqual(pe["wall_count"], 6)
+            self.assertEqual(pe["navigable_lane_count"], 5)
+
+            summary = build_parameter_summary(
+                geom, fp, cfg, odom_poses=poses, observations_jsonl=obs_path, complete_missing=False
+            )
+            self.assertAlmostEqual(summary["parameters"]["row_spacing_m"]["automatic_estimate"], 1.15, delta=0.05)
+            self.assertEqual(summary["parameters"]["row_spacing_m"]["automatic_provenance"], "inferred")
+            self.assertEqual(summary["parameters"]["lane_count"]["automatic_estimate"], 5)
+            self.assertEqual(summary["parameters"]["lane_count"]["automatic_provenance"], "inferred")
+
+
 if __name__ == "__main__":
     unittest.main()

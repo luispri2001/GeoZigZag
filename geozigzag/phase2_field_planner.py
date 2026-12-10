@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -361,6 +361,7 @@ def _partial_estimates_payload(
     common_lo: float | None = None,
     common_hi: float | None = None,
     clearance_m: float = 0.30,
+    irregular_spacing: bool = False,
 ) -> dict[str, Any]:
     """Package partial data-derived estimates preserved on geometric abstention."""
     top_fam = (orientation_families or [None])[0]
@@ -385,7 +386,17 @@ def _partial_estimates_payload(
         if spacings_list and spacing_mean is not None
         else None
     )
-    walls_list = list(walls or [])
+    spacing_mad = (
+        statistics.median(abs(s - spacing_median) for s in spacings_list)
+        if len(spacings_list) >= 2 and spacing_median is not None
+        else (0.0 if spacings_list else None)
+    )
+    walls_list = sorted(list(walls or []), key=lambda w: float(w["offset_m"]))
+    navigable_lane_offsets = [
+        0.5 * (float(a["offset_m"]) + float(b["offset_m"]))
+        for a, b in zip(walls_list, walls_list[1:])
+        if float(b["offset_m"]) - float(a["offset_m"]) > min_navigable
+    ]
     union_ext = (
         [min(float(w["s_interval_m"][0]) for w in walls_list), max(float(w["s_interval_m"][1]) for w in walls_list)]
         if walls_list
@@ -407,14 +418,175 @@ def _partial_estimates_payload(
         "wall_candidates": walls_list,
         "wall_count": len(walls_list),
         "lane_count_from_walls": max(0, len(walls_list) - 1),
+        "navigable_lane_count": len(navigable_spacings),
+        "navigable_lane_offsets_m": navigable_lane_offsets,
+        "subnavigable_gap_count": len(spacings_list) - len(navigable_spacings),
         "spacings_m": spacings_list,
         "navigable_spacings_m": navigable_spacings,
+        "irregular_spacing_detected": bool(irregular_spacing),
         "spacing_mean_m": float(spacing_mean) if spacing_mean is not None else None,
         "spacing_median_m": float(spacing_median) if spacing_median is not None else None,
         "spacing_rms_m": float(spacing_rms) if spacing_rms is not None else None,
+        "spacing_mad_m": float(spacing_mad) if spacing_mad is not None else None,
         "longitudinal_union_extent_m": union_ext,
         "common_longitudinal_extent_m": common_ext,
     }
+
+
+def _associate_physical_walls(
+    enriched: list[dict[str, Any]],
+    *,
+    offset_gap: float,
+    min_obs_wall: int,
+    rel_prom_min: float = 0.50,
+) -> tuple[list[tuple[dict[str, float], list[dict[str, Any]], list[float]]], dict[str, Any]]:
+    """Associate RGB-D line observations to physical walls via frame-deduplicated 1D KDE mode seeking."""
+    bandwidth_m = max(0.05, 0.40 * offset_gap)
+    min_unique_frames = max(1, min(min_obs_wall, max(2, min_obs_wall // 2)))
+    base_diag: dict[str, Any] = {
+        "method": "frame_deduplicated_1d_kde_peak_valley",
+        "bandwidth_m": float(bandwidth_m),
+        "relative_prominence_threshold": float(rel_prom_min),
+        "min_unique_frames_per_wall": int(min_unique_frames),
+        "raw_peak_count": 0,
+        "prominent_peak_count": 0,
+        "rejected_weak_peaks": 0,
+        "rejected_low_support_peaks": 0,
+        "duplicate_downweighted_observations": 0,
+        "clutter_observations_filtered": 0,
+        "kept_candidate_groups": 0,
+    }
+    if len(enriched) < min_obs_wall:
+        return [], base_diag
+
+    # 1. Down-weight multiple observations from the same frame falling in the same wall band.
+    frame_keys = [
+        int(it["record"]["frame_index"]) if "frame_index" in it["record"] else i
+        for i, it in enumerate(enriched)
+    ]
+    by_frame: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    for idx, (it, fkey) in enumerate(zip(enriched, frame_keys)):
+        by_frame[fkey].append((idx, float(it["offset_m"])))
+
+    weights = [1.0] * len(enriched)
+    for items in by_frame.values():
+        if len(items) <= 1:
+            continue
+        for idx_i, off_i in items:
+            neighbors = sum(1 for _, off_j in items if abs(off_j - off_i) <= offset_gap)
+            weights[idx_i] = 1.0 / max(1, neighbors)
+    dup_downweighted = sum(1 for w in weights if w < 0.999)
+
+    # 2. Evaluate O(N) Gaussian KDE over a bounded +/-4*h stencil.
+    offs = [float(it["offset_m"]) for it in enriched]
+    step = min(0.02, bandwidth_m / 5.0)
+    lo = math.floor(min(offs) / step) * step - 3.0 * bandwidth_m
+    hi = math.ceil(max(offs) / step) * step + 3.0 * bandwidth_m
+    n_grid = max(3, int(round((hi - lo) / step)) + 1)
+    grid = [lo + i * step for i in range(n_grid)]
+    kde = [0.0] * n_grid
+    inv_norm = 1.0 / (bandwidth_m * math.sqrt(2.0 * math.pi))
+    half_win = int(math.ceil(4.0 * bandwidth_m / step))
+    for off, w in zip(offs, weights):
+        center = int(round((off - lo) / step))
+        i0 = max(0, center - half_win)
+        i1 = min(n_grid - 1, center + half_win)
+        for i in range(i0, i1 + 1):
+            z = (grid[i] - off) / bandwidth_m
+            kde[i] += w * math.exp(-0.5 * z * z)
+    for i in range(n_grid):
+        kde[i] *= inv_norm
+
+    # 3. Extract plateau local maxima and filter by topological prominence (deterministic index tie-break).
+    raw_peaks: list[tuple[int, int]] = []
+    i = 1
+    while i < n_grid - 1:
+        if kde[i] > kde[i - 1]:
+            r = i
+            while r + 1 < n_grid and kde[r + 1] == kde[i]:
+                r += 1
+            if r < n_grid - 1 and kde[r] > kde[r + 1]:
+                raw_peaks.append((i, r))
+            i = r + 1
+        else:
+            i += 1
+
+    peak_info: list[dict[str, float]] = []
+    for left_i, right_i in raw_peaks:
+        mid_idx = (left_i + right_i) // 2
+        val = kde[left_i]
+        l_min = val
+        for j in range(left_i - 1, -1, -1):
+            if kde[j] < l_min:
+                l_min = kde[j]
+            if (kde[j], j) > (val, mid_idx):
+                break
+        r_min = val
+        for j in range(right_i + 1, n_grid):
+            if kde[j] < r_min:
+                r_min = kde[j]
+            if (kde[j], j) > (val, mid_idx):
+                break
+        ref_col = max(l_min, r_min)
+        prom = val - ref_col
+        rel_prom = prom / max(val, 1e-12)
+        peak_info.append({
+            "idx": float(mid_idx),
+            "n": float(0.5 * (grid[left_i] + grid[right_i])),
+            "kde": float(val),
+            "prom": float(prom),
+            "rel_prom": float(rel_prom),
+        })
+
+    kept_peaks = [p for p in peak_info if p["rel_prom"] >= rel_prom_min]
+    kept_peaks.sort(key=lambda p: p["n"])
+    if not kept_peaks:
+        base_diag.update({
+            "raw_peak_count": len(raw_peaks),
+            "rejected_weak_peaks": len(raw_peaks),
+            "duplicate_downweighted_observations": dup_downweighted,
+            "clutter_observations_filtered": len(enriched),
+        })
+        return [], base_diag
+
+    # 4. Compute exact density valleys between adjacent kept peaks and assign bounded basins.
+    valleys = []
+    for a, b in zip(kept_peaks, kept_peaks[1:]):
+        v_idx = min(range(int(a["idx"]), int(b["idx"]) + 1), key=lambda k: kde[k])
+        valleys.append(float(grid[v_idx]))
+
+    basins: list[list[tuple[dict[str, Any], float, int]]] = [[] for _ in kept_peaks]
+    clutter_filtered = 0
+    for it, w, fkey in zip(enriched, weights, frame_keys):
+        x = float(it["offset_m"])
+        b_idx = 0
+        while b_idx < len(valleys) and x > valleys[b_idx]:
+            b_idx += 1
+        if abs(x - kept_peaks[b_idx]["n"]) <= offset_gap:
+            basins[b_idx].append((it, w, fkey))
+        else:
+            clutter_filtered += 1
+
+    # 5. Filter by multi-observation and multi-frame support.
+    kept_groups: list[tuple[dict[str, float], list[dict[str, Any]], list[float]]] = []
+    rejected_low_support = 0
+    for pk, grp_items in zip(kept_peaks, basins):
+        u_frames = len({fkey for _, _, fkey in grp_items})
+        if len(grp_items) < min_obs_wall or u_frames < min_unique_frames:
+            rejected_low_support += 1
+            continue
+        kept_groups.append((pk, [it for it, _, _ in grp_items], [w for _, w, _ in grp_items]))
+
+    base_diag.update({
+        "raw_peak_count": len(raw_peaks),
+        "prominent_peak_count": len(kept_peaks),
+        "rejected_weak_peaks": len(raw_peaks) - len(kept_peaks),
+        "rejected_low_support_peaks": rejected_low_support,
+        "duplicate_downweighted_observations": dup_downweighted,
+        "clutter_observations_filtered": clutter_filtered,
+        "kept_candidate_groups": len(kept_groups),
+    })
+    return kept_groups, base_diag
 
 
 def _configured_planner_parameters(planner_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -598,19 +770,14 @@ def estimate_field_geometry(
             "s_max": max(alongs),
         })
 
-    # Bounded-width offset clustering (no single-linkage chaining)
-    enriched.sort(key=lambda item: item["offset_m"])
-    clusters: list[list[dict[str, Any]]] = []
-    for item in enriched:
-        if not clusters or item["offset_m"] - clusters[-1][0]["offset_m"] > offset_gap:
-            clusters.append([item])
-        else:
-            clusters[-1].append(item)
+    associated_groups, assoc_diag = _associate_physical_walls(
+        enriched,
+        offset_gap=offset_gap,
+        min_obs_wall=min_obs_wall,
+    )
 
     walls: list[dict[str, Any]] = []
-    for grp in clusters:
-        if len(grp) < min_obs_wall:
-            continue
+    for pk, grp, grp_weights in associated_groups:
         all_pts = [p for item in grp for p in item["points"]]
         all_s = [_point_projection(p, along) for p in all_pts]
         all_n = [_point_projection(p, normal) for p in all_pts]
@@ -669,10 +836,17 @@ def estimate_field_geometry(
         end_xy = list(point_from_row_coordinates(end_s, offset_med, row_direction_deg))
         residuals = [abs(_point_projection(p, normal) - offset_med) for p in all_pts]
         rmse = math.sqrt(sum(v * v for v in residuals) / len(residuals))
+        u_frames = len({
+            int(item["record"]["frame_index"]) if "frame_index" in item["record"] else i
+            for i, item in enumerate(grp)
+        })
         walls.append({
             "wall_index": len(walls),
             "offset_m": float(offset_med),
             "offset_mad_m": float(offset_mad),
+            "peak_offset_m": float(pk["n"]),
+            "peak_relative_prominence": float(pk["rel_prom"]),
+            "effective_frame_weight": float(sum(grp_weights)),
             "s_interval_m": [start_s, end_s],
             "robust_s_interval_m": [float(s_lo), float(s_hi)],
             "length_m": float(length_m),
@@ -680,12 +854,17 @@ def estimate_field_geometry(
             "endpoint_status": [start_status, end_status],
             "endpoint_uncertainty_1sigma_m": [start_sigma, end_sigma],
             "observation_count": len(grp),
-            "unique_frame_count": len({int(item["record"]["frame_index"]) for item in grp}),
+            "unique_frame_count": u_frames,
             "line_rmse_m": float(rmse),
             "observed_coverage_intervals_m": [[float(lo), float(hi)] for lo, hi in coverage],
             "observed_coverage_fraction": float(covered_fraction),
             "terminal_class_counts": terminal_counts,
         })
+
+    base_diagnostics["wall_association"] = {
+        **assoc_diag,
+        "kept_wall_count": len(walls),
+    }
 
     if len(walls) < 2:
         det_partial = {}
@@ -718,17 +897,49 @@ def estimate_field_geometry(
         w["wall_index"] = idx
 
     spacings = [float(b["offset_m"] - a["offset_m"]) for a, b in zip(walls, walls[1:])]
-    row_spacing_m = statistics.mean(spacings)
-    spacing_rms = math.sqrt(sum((s - row_spacing_m) ** 2 for s in spacings) / len(spacings))
+    min_navigable = 2.0 * float(clearance_m) + 0.10
+    navigable_spacings = [s for s in spacings if s > min_navigable]
+    spacing_mean_m = statistics.mean(spacings)
+    spacing_median_m = statistics.median(spacings)
+    spacing_rms = math.sqrt(sum((s - spacing_mean_m) ** 2 for s in spacings) / len(spacings))
+    spacing_mad = (
+        statistics.median(abs(s - spacing_median_m) for s in spacings)
+        if len(spacings) >= 2
+        else 0.0
+    )
+    irregular_spacing = (
+        len(spacings) >= 2
+        and max(abs(s - spacing_mean_m) for s in spacings) > equal_spacing_tol_m
+    )
 
-    detected_base: dict[str, Any] = {
-        "row_spacing_m": parameter_record(
+    if irregular_spacing:
+        rep_spacings = navigable_spacings if navigable_spacings else spacings
+        rep_median = statistics.median(rep_spacings)
+        rep_mad = (
+            statistics.median(abs(s - rep_median) for s in rep_spacings)
+            if len(rep_spacings) >= 2
+            else 0.0
+        )
+        row_spacing_m = float(rep_median)
+        row_spacing_record = parameter_record(
+            float(rep_median),
+            "detected",
+            "RGB-D wall cluster normal offsets in local odom",
+            method="frame-deduplicated KDE wall association + robust median navigable spacing",
+            uncertainty=float(rep_mad),
+        )
+    else:
+        row_spacing_m = float(spacing_mean_m)
+        row_spacing_record = parameter_record(
             float(row_spacing_m),
             "detected",
             "RGB-D wall cluster normal offsets in local odom",
-            method="bounded-width clustering + adjacent differences",
+            method="frame-deduplicated KDE wall association + adjacent differences",
             uncertainty=float(spacing_rms),
-        ),
+        )
+
+    detected_base: dict[str, Any] = {
+        "row_spacing_m": row_spacing_record,
         "spacings_m": parameter_record(
             spacings,
             "detected",
@@ -738,7 +949,7 @@ def estimate_field_geometry(
             [float(w["offset_m"]) for w in walls],
             "detected",
             "RGB-D wall cluster medians in local odom",
-            method="bounded-width offset clustering",
+            method="frame-deduplicated 1D KDE mode-seeking association",
             uncertainty=float(max(w["offset_mad_m"] for w in walls)),
         ),
         "wall_count": parameter_record(
@@ -761,7 +972,7 @@ def estimate_field_geometry(
             uncertainty=float(direction_spread_deg or 0.0),
         )
 
-    if len(spacings) >= 2 and max(abs(s - row_spacing_m) for s in spacings) > equal_spacing_tol_m:
+    if irregular_spacing:
         return {
             "status": "ABSTAINED_SPACING_INCONSISTENT",
             "reason": (
@@ -781,6 +992,7 @@ def estimate_field_geometry(
                 common_lo=max(w["s_interval_m"][0] for w in walls),
                 common_hi=min(w["s_interval_m"][1] for w in walls),
                 clearance_m=clearance_m,
+                irregular_spacing=True,
             ),
         }
 
@@ -928,10 +1140,14 @@ def estimate_field_geometry(
         ),
         "row_direction_status": direction_status,
         "row_spacing_m": float(row_spacing_m),
+        "spacing_median_m": float(spacing_median_m),
         "spacings_m": spacings,
         "spacing_residual_rms_m": float(spacing_rms),
+        "spacing_mad_m": float(spacing_mad),
+        "irregular_spacing_detected": False,
         "wall_count": len(walls),
         "lane_count": int(lane_count),
+        "navigable_lane_count": len(navigable_spacings),
         "lane_offsets_m": [float(v) for v in lane_offsets],
         "common_longitudinal_extent_m": [float(common_lo), float(common_hi)],
         "common_observed_coverage_intervals_m": [[float(a), float(b)] for a, b in common_intervals],
