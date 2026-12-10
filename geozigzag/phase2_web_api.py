@@ -142,6 +142,17 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
         except OSError:
             mtime_ns = 0
         geo_ref = manifest.get("geographic_reference") or {}
+        param_sum_light = _read_json_optional(run_dir / "planning" / "parameter_summary.json")
+        exp_comp_light = _read_json_optional(run_dir / "planning" / "experimental_parameter_completion.json")
+        mc_light = _read_json_optional(mission_path) if mission_path.is_file() else None
+        if isinstance(param_sum_light, dict) and "requires_operator_confirmation" in param_sum_light:
+            req_confirm = bool(param_sum_light["requires_operator_confirmation"])
+        elif isinstance(mc_light, dict) and "requires_operator_confirmation" in mc_light:
+            req_confirm = bool(mc_light["requires_operator_confirmation"])
+        elif isinstance(exp_comp_light, dict) and "requires_operator_confirmation" in exp_comp_light:
+            req_confirm = bool(exp_comp_light["requires_operator_confirmation"])
+        else:
+            req_confirm = manifest.get("status") != "PLAN_READY_EXECUTION_DISABLED"
         summary = {
             "run_id": run_id,
             "task_id": manifest.get("task_id"),
@@ -150,9 +161,12 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             "source_rosbag": (manifest.get("source") or {}).get("rosbag"),
             "gnss_used": bool(manifest.get("gnss_used", False)),
             "localization_strategy": manifest.get("localization_strategy", "local_odom_only"),
+            "selected_odom_source": manifest.get("selected_odom_source"),
+            "source_arbitration_status": manifest.get("source_arbitration_status"),
             "geographic_aligned": bool(geo_ref.get("valid", False)),
             "has_gnss_quality": (run_dir / "gnss" / "gnss_quality.json").is_file(),
             "physical_robot_accessed": bool(manifest.get("physical_robot_accessed", False)),
+            "requires_operator_confirmation": req_confirm,
             "has_geometry": geom_path.is_file(),
             "has_mission": mission_path.is_file(),
             "has_experimental_mission": (run_dir / "planning" / "experimental_mission_candidate.json").is_file(),
@@ -219,6 +233,8 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
             "endpoint_class_counts": fp_for_summary.get("endpoint_class_counts"),
         }
         for rec in fp_for_summary.get("frame_records", []):
+            if rec.get("alignment_valid") is False:
+                continue
             tr = rec.get("transform_translation_odom")
             if isinstance(tr, (list, tuple)) and len(tr) >= 2:
                 trajectory_xy.append([float(tr[0]), float(tr[1])])
@@ -253,10 +269,34 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         if (run_dir / rel_path).is_file()
     }
 
+    manual_confirmation_required = (
+        (parameter_summary or {}).get("manual_confirmation_required")
+        or (mission_candidate or {}).get("manual_confirmation_required")
+        or (experimental_parameter_completion or {}).get("manual_confirmation_required")
+        or (experimental_mission_candidate or {}).get("manual_confirmation_required")
+        or []
+    )
+    requires_operator_confirmation = bool(
+        (parameter_summary or {}).get(
+            "requires_operator_confirmation",
+            (mission_candidate or {}).get(
+                "requires_operator_confirmation",
+                bool(manual_confirmation_required) or manifest.get("status") != "PLAN_READY_EXECUTION_DISABLED",
+            ),
+        )
+    )
+    excluded_obstacle_structures = (
+        (geometry_model or {}).get("excluded_obstacle_structures")
+        or (parameter_summary or {}).get("excluded_obstacle_structures")
+        or []
+    )
+
     return {
         "run_id": run_id,
         "gnss_used": gnss_used_flag,
         "localization_strategy": manifest.get("localization_strategy", "local_odom_only"),
+        "selected_odom_source": manifest.get("selected_odom_source"),
+        "source_arbitration_status": manifest.get("source_arbitration_status"),
         "physical_robot_accessed": False,
         "execution_authorized": False,
         "manifest": manifest,
@@ -272,11 +312,15 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         "trajectory_wgs84": trajectory_wgs84,
         "gnss_quality": gnss_quality,
         "gnss_localization": gnss_localization,
+        "source_arbitration": (gnss_localization or {}).get("source_arbitration"),
         "geographic_reference": geographic_reference,
         "geographic_planner_request": geographic_planner_request,
         "geographic_planner_response": geographic_planner_response,
         "parameters_by_status": parameters_by_status,
         "parameter_summary": parameter_summary,
+        "manual_confirmation_required": manual_confirmation_required,
+        "requires_operator_confirmation": requires_operator_confirmation,
+        "excluded_obstacle_structures": excluded_obstacle_structures,
         "experimental_mission_candidate": experimental_mission_candidate,
         "experimental_parameter_completion": experimental_parameter_completion,
         "experimental_mission_comparison": experimental_mission_comparison,

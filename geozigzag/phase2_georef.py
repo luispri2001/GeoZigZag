@@ -90,6 +90,24 @@ def georeference_geometry_model(
                 "length_m": wall.get("length_m"),
             })
     out["row_endpoints_wgs84"] = row_endpoints_wgs84
+
+    excluded_obstacles_wgs84: list[dict[str, Any]] = []
+    for obs in out.get("excluded_obstacle_structures") or []:
+        ends_xy = obs.get("endpoints_xy_odom_m") or []
+        if len(ends_xy) == 2:
+            lat0, lon0 = enu_to_wgs84((float(ends_xy[0][0]), float(ends_xy[0][1])), origin)
+            lat1, lon1 = enu_to_wgs84((float(ends_xy[1][0]), float(ends_xy[1][1])), origin)
+            obs["endpoints_wgs84"] = [[float(lat0), float(lon0)], [float(lat1), float(lon1)]]
+            excluded_obstacles_wgs84.append({
+                "wall_index": obs.get("wall_index"),
+                "offset_m": obs.get("offset_m"),
+                "length_m": obs.get("length_m"),
+                "exclusion_reason": obs.get("exclusion_reason"),
+                "obstacle_type": obs.get("obstacle_type", "excluded_parallel_structure"),
+                "endpoints_wgs84": obs["endpoints_wgs84"],
+            })
+    out["excluded_obstacle_structures_wgs84"] = excluded_obstacles_wgs84
+
     out["headland_observability"] = {
         "observable_from_perception": False,
         "status": "missing_not_measured",
@@ -165,6 +183,7 @@ def plan_geographic_mission_from_geometry(
         for idx, w in enumerate(geo_response.get("waypoints", []))
     ]
     row_endpoints_wgs84 = geometry_model.get("row_endpoints_wgs84", [])
+    excluded_obstacles_wgs84 = geometry_model.get("excluded_obstacle_structures_wgs84", [])
     return {
         "status": "GEOGRAPHIC_PLANNED",
         "geographic_planner_request": geo_request,
@@ -177,6 +196,7 @@ def plan_geographic_mission_from_geometry(
             "row_direction_geographic_deg": float(geo_response["metrics"]["row_direction_deg"]),
             "row_anchor_wgs84": geo_request.get("row_anchor"),
             "row_endpoints_wgs84": row_endpoints_wgs84,
+            "excluded_obstacle_structures_wgs84": excluded_obstacles_wgs84,
             "crop_walls_wgs84": crop_walls_wgs84,
             "polygon_wgs84": geo_response.get("polygon", []),
             "working_polygon_wgs84": geo_response.get("working_polygon", []),
@@ -251,6 +271,12 @@ def enrich_parameter_summary_with_geography(
         geo_params["row_endpoints_wgs84"] = {
             "value": geometry_model["row_endpoints_wgs84"],
             "provenance": "mixed_observed_and_inferred" if not geometry_model.get("endpoints_all_observed") else "observed",
+            "coordinate_frame": "WGS84",
+        }
+    if isinstance(geometry_model, dict) and geometry_model.get("excluded_obstacle_structures_wgs84"):
+        geo_params["excluded_obstacle_structures_wgs84"] = {
+            "value": geometry_model["excluded_obstacle_structures_wgs84"],
+            "provenance": "detected_outlier_kept_as_obstacle",
             "coordinate_frame": "WGS84",
         }
     out["geographic_parameters"] = geo_params

@@ -13,14 +13,25 @@ from pathlib import Path
 
 import numpy as np
 
+from geozigzag.field_survey.geography import enu_to_wgs84, point_from_row_coordinates
+from geozigzag.phase2_field_planner import (
+    estimate_field_geometry,
+    plan_mission_from_geometry,
+)
+from geozigzag.phase2_georef import (
+    georeference_geometry_model,
+    plan_geographic_mission_from_geometry,
+)
 from geozigzag.phase2_gnss_trajectory import (
     align_odom_stream_to_gnss_enu,
     extract_native_to_observation_se2,
     transform_frame_data_and_observations_to_enu,
 )
 from geozigzag.phase2_odom_compare import compare_odometry_streams
+from geozigzag.phase2_parameter_completion import build_parameter_summary
 from geozigzag.phase2_pipeline import main as pipeline_main
 from geozigzag.phase2_source_selection import select_localization_source_by_evidence
+from geozigzag.phase2_web_api import discover_phase2_runs, load_phase2_run, replan_phase2_request
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -815,6 +826,293 @@ class SourceArbitrationTests(unittest.TestCase):
             self.assertIsNone(man["selected_odom_source"])
             gl = json.loads((out_dir / "gnss/gnss_localization.json").read_text(encoding="utf-8"))
             self.assertEqual(gl["source_arbitration"]["credible_sources"], [])
+
+
+def _synthetic_wall_frame_data(
+    wall_specs: list[tuple[float, int, int, list[tuple[float, float]]]],
+    *,
+    direction_deg: float = 20.0,
+    odom_frame: str = "odom",
+    endpoint_class: str = "segmentation_boundary",
+) -> tuple[dict, list[dict[str, float]]]:
+    """Build synthetic observation records with controlled frame counts and longitudinal intervals.
+
+    `wall_specs` entries: `(offset_m, num_unique_frames, obs_per_frame, s_intervals)`
+    """
+    records = []
+    obs_idx = 0
+    frame_cursor = 0
+    s_all: list[float] = []
+    n_all: list[float] = []
+    for offset_m, n_frames, obs_per_frame, s_intervals in wall_specs:
+        n_all.append(offset_m)
+        samples_s: list[float] = []
+        for s_lo, s_hi in s_intervals:
+            s_all.extend([s_lo, s_hi])
+            count_seg = max(2, n_frames // len(s_intervals))
+            for k in range(count_seg):
+                samples_s.append(s_lo + (s_hi - s_lo) * (k / max(1, count_seg - 1)))
+        for s_mid in samples_s[:n_frames]:
+            f_idx = frame_cursor
+            frame_cursor += 1
+            for dup in range(obs_per_frame):
+                sa = s_mid - 0.12 + 0.01 * dup
+                sb = s_mid + 0.12 + 0.01 * dup
+                p0 = list(point_from_row_coordinates(sa, offset_m, direction_deg))
+                p1 = list(point_from_row_coordinates(sb, offset_m, direction_deg))
+                records.append({
+                    "observation_id": f"obs_{obs_idx}",
+                    "frame_index": f_idx,
+                    "direction_deg_local_odom": direction_deg,
+                    "normal_offset_local_odom_m": offset_m,
+                    "endpoint_extrema": [
+                        {"point_odom_xy": p0},
+                        {"point_odom_xy": p1},
+                    ],
+                    "endpoint_classifications": [
+                        {"endpoint_class": endpoint_class},
+                        {"endpoint_class": endpoint_class},
+                    ],
+                })
+                obs_idx += 1
+
+    s_min = min(s_all) if s_all else 0.0
+    s_max = max(s_all) if s_all else 5.0
+    n_mid = 0.5 * (min(n_all) + max(n_all)) if n_all else 0.0
+    poses = [
+        {"x_m": p[0], "y_m": p[1], "yaw_rad": 0.0, "timestamp_ns": i * 100_000_000}
+        for i, p in enumerate(
+            point_from_row_coordinates(s_min + (s_max - s_min) * t / 10.0, n_mid, direction_deg)
+            for t in range(11)
+        )
+    ]
+    return {
+        "odom_frame": odom_frame,
+        "observation_records": records,
+    }, poses
+
+
+class DominantPatternAndConfirmationContractTests(unittest.TestCase):
+    def _base_config(self) -> dict:
+        return json.loads(
+            (PROJECT_ROOT / "configs/phase2_wildboar2_survey.json").read_text(encoding="utf-8")
+        )
+
+    def test_recovers_dominant_regular_pattern_with_peripheral_outlier_and_georefs_obstacle(self) -> None:
+        cfg = self._base_config()
+        # Three strong rows at 0.0, 1.2, 2.4 m plus a peripheral outlier structure at -2.1 m.
+        fd, poses = _synthetic_wall_frame_data(
+            [
+                (-2.10, 6, 2, [(0.0, 6.0)]),
+                (0.00, 24, 1, [(0.0, 6.0)]),
+                (1.20, 24, 1, [(0.0, 6.0)]),
+                (2.40, 24, 1, [(0.0, 6.0)]),
+            ],
+            odom_frame="local_enu",
+        )
+        geom_res = estimate_field_geometry(fd, config=cfg, odom_poses=poses)
+        self.assertEqual(geom_res["status"], "GEOMETRY_READY")
+        gm = geom_res["geometry_model"]
+        self.assertEqual(gm["wall_count"], 3)
+        self.assertEqual(gm["lane_count"], 2)
+        self.assertAlmostEqual(gm["row_spacing_m"], 1.20, places=2)
+        self.assertEqual(gm["spacing_regularity_status"], "dominant_regular_with_outliers_excluded")
+        self.assertTrue(gm["dominant_pattern_extraction"]["extracted"])
+        self.assertEqual(len(gm["excluded_obstacle_structures"]), 1)
+        self.assertAlmostEqual(gm["excluded_obstacle_structures"][0]["offset_m"], -2.10, places=2)
+
+        geo_ref = {
+            "valid": True,
+            "origin_wgs84": [42.0, -5.0],
+            "localization_strategy": "gnss_rtk_rigid_alignment",
+            "selected_odom_source": "zed_odom",
+            "yaw_uncertainty_deg": 0.4,
+            "translation_uncertainty_m": 0.02,
+            "alignment_rmse_m": 0.02,
+        }
+        gm_geo = georeference_geometry_model(gm, geo_ref)
+        self.assertEqual(len(gm_geo["excluded_obstacle_structures_wgs84"]), 1)
+        self.assertEqual(len(gm_geo["excluded_obstacle_structures_wgs84"][0]["endpoints_wgs84"]), 2)
+
+        plan_res = plan_mission_from_geometry(gm_geo, config=cfg)
+        self.assertEqual(plan_res["status"], "PLANNED")
+        self.assertEqual(plan_res["mission_candidate"]["row_count"], 2)
+        self.assertEqual(len(plan_res["mission_candidate"]["excluded_obstacle_structures"]), 1)
+        self.assertTrue(plan_res["mission_candidate"]["requires_operator_confirmation"])
+        confirm_items = {c["item"] for c in plan_res["mission_candidate"]["manual_confirmation_required"]}
+        self.assertIn("excluded_obstacle_structures", confirm_items)
+        self.assertIn("headland_m", confirm_items)
+
+        geo_plan = plan_geographic_mission_from_geometry(gm_geo, plan_res, geo_ref)
+        self.assertEqual(geo_plan["status"], "GEOGRAPHIC_PLANNED")
+        self.assertEqual(len(geo_plan["mission_geographic_fields"]["excluded_obstacle_structures_wgs84"]), 1)
+
+    def test_interior_excluded_obstacle_enforces_planner_collision_abstention(self) -> None:
+        cfg = self._base_config()
+        # Interior structure at +0.60 m sits directly on the centerline of lane 0 ([0.0, 1.2]).
+        fd, poses = _synthetic_wall_frame_data([
+            (0.00, 24, 1, [(0.0, 6.0)]),
+            (0.60, 6, 2, [(1.0, 5.0)]),
+            (1.20, 24, 1, [(0.0, 6.0)]),
+            (2.40, 24, 1, [(0.0, 6.0)]),
+        ])
+        geom_res = estimate_field_geometry(fd, config=cfg, odom_poses=poses)
+        self.assertEqual(geom_res["status"], "GEOMETRY_READY")
+        gm = geom_res["geometry_model"]
+        self.assertEqual(gm["wall_count"], 3)
+        self.assertEqual(len(gm["excluded_obstacle_structures"]), 1)
+        self.assertAlmostEqual(gm["excluded_obstacle_structures"][0]["offset_m"], 0.60, places=2)
+
+        plan_res = plan_mission_from_geometry(gm, config=cfg)
+        self.assertEqual(plan_res["status"], "ABSTAINED_PLANNER_INFEASIBLE")
+
+    def test_equal_weight_irregular_multibay_still_abstains_without_pruning(self) -> None:
+        cfg = self._base_config()
+        # Equal-weight multi-bay irregular spacings [1.0, 1.6, 1.1] must NOT be pruned.
+        fd, poses = _synthetic_wall_frame_data([
+            (0.0, 20, 1, [(0.0, 6.0)]),
+            (1.0, 20, 1, [(0.0, 6.0)]),
+            (2.6, 20, 1, [(0.0, 6.0)]),
+            (3.7, 20, 1, [(0.0, 6.0)]),
+        ])
+        geom_res = estimate_field_geometry(fd, config=cfg, odom_poses=poses)
+        self.assertEqual(geom_res["status"], "ABSTAINED_SPACING_INCONSISTENT")
+
+    def test_disjoint_short_longitudinal_patches_abstain_common_support(self) -> None:
+        cfg = self._base_config()
+        # Each patch is only 0.40 m (< 0.8 m min_contiguous), though summed observed span = 0.8 m and bounding span = 10.0 m.
+        fd, poses = _synthetic_wall_frame_data([
+            (0.0, 16, 1, [(-5.0, -4.6), (4.6, 5.0)]),
+            (1.2, 16, 1, [(-5.0, -4.6), (4.6, 5.0)]),
+            (2.4, 16, 1, [(-5.0, -4.6), (4.6, 5.0)]),
+        ])
+        geom_res = estimate_field_geometry(fd, config=cfg, odom_poses=poses)
+        self.assertEqual(geom_res["status"], "ABSTAINED_INSUFFICIENT_COMMON_SUPPORT")
+        self.assertLess(geom_res["diagnostics"]["longest_contiguous_observed_span_m"], 0.8)
+
+    def test_fragmented_wall_clips_mission_to_longest_contiguous_observed_interval(self) -> None:
+        cfg = self._base_config()
+        # Short fragment [-8.5, -7.2] + long contiguous fragment [-3.0, +1.5]; missing middle bridge [-7.2, -3.0].
+        fd, poses = _synthetic_wall_frame_data(
+            [
+                (0.0, 24, 1, [(-8.5, -7.2), (-3.0, 1.5)]),
+                (1.2, 24, 1, [(-8.5, -7.2), (-3.0, 1.5)]),
+                (2.4, 24, 1, [(-8.5, -7.2), (-3.0, 1.5)]),
+            ],
+            direction_deg=0.0,
+        )
+        geom_res = estimate_field_geometry(fd, config=cfg, odom_poses=poses)
+        self.assertEqual(geom_res["status"], "GEOMETRY_READY")
+        gm = geom_res["geometry_model"]
+        self.assertTrue(gm["fragmented_longitudinal_coverage"])
+        self.assertFalse(gm["endpoints_all_observed"])
+        self.assertAlmostEqual(gm["longest_contiguous_observed_span_m"], 4.5, delta=0.3)
+        ext = gm["common_longitudinal_extent_m"]
+        self.assertGreater(ext[0], -3.5)
+        self.assertLessEqual(ext[1], 1.7)
+
+        plan_res = plan_mission_from_geometry(gm, config=cfg)
+        self.assertEqual(plan_res["status"], "PLANNED")
+        mc = plan_res["mission_candidate"]
+        self.assertTrue(mc["fragmented_longitudinal_coverage"])
+        # Row passes must remain within the clipped contiguous extent (+-0.4m planner lead-in) rather than spanning [-8.5, +1.5].
+        along_ys = [pt[1] for path in mc["row_paths_odom_m"] for pt in path]
+        self.assertGreater(min(along_ys), -4.0)
+        self.assertLessEqual(max(along_ys), 2.1)
+
+    def test_single_gap_spacing_warning_and_web_api_confirmation_exposure(self) -> None:
+        cfg = self._base_config()
+        fd, poses = _synthetic_wall_frame_data([
+            (0.0, 20, 1, [(0.0, 5.0)]),
+            (1.15, 20, 1, [(0.0, 5.0)]),
+        ])
+        geom_res = estimate_field_geometry(fd, config=cfg, odom_poses=poses)
+        self.assertEqual(geom_res["status"], "GEOMETRY_READY")
+        gm = geom_res["geometry_model"]
+        self.assertEqual(gm["wall_count"], 2)
+        self.assertFalse(gm["spacing_corroborated_multi_gap"])
+        self.assertEqual(gm["spacing_regularity_status"], "single_gap_uncorroborated")
+
+        summary = build_parameter_summary(geom_res, fd, cfg, odom_poses=poses, complete_missing=False)
+        self.assertTrue(summary["requires_operator_confirmation"])
+        confirm_items = {item["item"] for item in summary["manual_confirmation_required"]}
+        self.assertEqual(confirm_items, {"headland_m", "row_endpoints", "row_spacing_m"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_root = Path(tmp) / "artifacts"
+            run_dir = runs_root / "SYNTH-ROBUST-RUN"
+            (run_dir / "planning").mkdir(parents=True)
+            (run_dir / "reconstruction").mkdir(parents=True)
+            (run_dir / "gnss").mkdir(parents=True)
+            (run_dir / "odometry").mkdir(parents=True)
+
+            plan_res = plan_mission_from_geometry(gm, config=cfg)
+            self.assertEqual(plan_res["status"], "PLANNED")
+            (run_dir / "manifest.json").write_text(
+                json.dumps({
+                    "run_id": "SYNTH-ROBUST-RUN",
+                    "task_id": "TEST-TASK",
+                    "pipeline_mode": "offline_rosbag_analysis",
+                    "status": "PLAN_READY_EXECUTION_DISABLED",
+                    "gnss_used": True,
+                    "localization_strategy": "gnss_rtk_rigid_alignment",
+                    "selected_odom_source": "zed_odom",
+                    "source_arbitration_status": "SELECTED_BY_EVIDENCE",
+                    "physical_robot_accessed": False,
+                    "geographic_reference": {"valid": False, "reason": "synthetic"},
+                }),
+                encoding="utf-8",
+            )
+            (run_dir / "configuration.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (run_dir / "planning" / "field_geometry.json").write_text(json.dumps(gm), encoding="utf-8")
+            (run_dir / "planning" / "mission_candidate.json").write_text(
+                json.dumps(plan_res["mission_candidate"]), encoding="utf-8"
+            )
+            (run_dir / "planning" / "parameter_summary.json").write_text(
+                json.dumps(summary), encoding="utf-8"
+            )
+            (run_dir / "reconstruction" / "frame_processing.json").write_text(
+                json.dumps({
+                    "odom_frame": "local_enu",
+                    "frame_records": [
+                        {"transform_translation_odom": [1.0, 2.0], "alignment_valid": True},
+                        {"transform_translation_odom": [999.0, 999.0], "alignment_valid": False},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (run_dir / "gnss" / "gnss_localization.json").write_text(
+                json.dumps({"source_arbitration": {"status": "SELECTED_BY_EVIDENCE", "selected_source": "zed_odom"}}),
+                encoding="utf-8",
+            )
+
+            listed = discover_phase2_runs(runs_root)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["selected_odom_source"], "zed_odom")
+            self.assertEqual(listed[0]["source_arbitration_status"], "SELECTED_BY_EVIDENCE")
+            self.assertTrue(listed[0]["requires_operator_confirmation"])
+
+            loaded = load_phase2_run(runs_root, "SYNTH-ROBUST-RUN")
+            self.assertEqual(loaded["selected_odom_source"], "zed_odom")
+            self.assertEqual(loaded["source_arbitration"]["selected_source"], "zed_odom")
+            self.assertTrue(loaded["requires_operator_confirmation"])
+            self.assertEqual(loaded["trajectory_xy"], [[1.0, 2.0]])
+            self.assertEqual(
+                {i["item"] for i in loaded["manual_confirmation_required"]},
+                {"headland_m", "row_endpoints", "row_spacing_m"},
+            )
+
+            replan = replan_phase2_request(
+                {
+                    "run_id": "SYNTH-ROBUST-RUN",
+                    "overrides": {"headland_m": 0.85},
+                },
+                runs_root=runs_root,
+            )
+            self.assertEqual(replan["status"], "PLANNED")
+            replan_items = {i["item"] for i in replan["mission_candidate"]["manual_confirmation_required"]}
+            self.assertNotIn("headland_m", replan_items)
+            self.assertEqual(replan_items, {"row_endpoints", "row_spacing_m"})
 
 
 if __name__ == "__main__":
