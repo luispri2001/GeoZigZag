@@ -31,6 +31,7 @@ from .phase2_contracts import (
     sha256_file,
     write_json_new,
 )
+from .phase2_bag_integrity import assert_file_identity, sha256_file_verified, validate_sha256
 from .phase2_execution import (
     _assert_loopback_port_free,
     _execute_gazebo,
@@ -1404,6 +1405,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = run_dir / "manifest.json"
     config_sha = sha256_file(config_path)
     stages: dict[str, Any] = {}
+    source_db3_identity: dict[str, int] | None = None
+    db3_path: Path | None = None
     manifest: dict[str, Any] = {
         "task_id": config["experiment"]["task_id"],
         "pipeline_mode": pipeline_mode,
@@ -1442,8 +1445,10 @@ def main(argv: list[str] | None = None) -> int:
         }
         source_bag = Path(config["source"]["rosbag"]).expanduser().resolve(strict=True)
         db3_path = _db3_for_bag(source_bag)
-        source_db3_sha = sha256_file(db3_path)
+        source_db3_sha, source_db3_identity = sha256_file_verified(db3_path)
         expected_db3_sha = config["source"].get("expected_db3_sha256")
+        if expected_db3_sha:
+            expected_db3_sha = validate_sha256(expected_db3_sha, name="configured rosbag SHA-256")
         if expected_db3_sha and source_db3_sha != expected_db3_sha:
             raise ValueError(
                 f"Source rosbag SHA-256 mismatch: expected {expected_db3_sha}, got {source_db3_sha}."
@@ -1470,6 +1475,8 @@ def main(argv: list[str] | None = None) -> int:
 
         reconstruction_dir = run_dir / "reconstruction"
         env["GEOZIGZAG_SOURCE_BAG"] = str(source_bag)
+        env["GEOZIGZAG_VERIFIED_BAG_SHA256"] = source_db3_sha
+        env["GEOZIGZAG_VERIFIED_BAG_IDENTITY"] = json.dumps(source_db3_identity, sort_keys=True)
         env["GEOZIGZAG_RECONSTRUCTION_OUT"] = str(reconstruction_dir)
         if expected_db3_sha:
             env["GEOZIGZAG_EXPECTED_BAG_SHA256"] = str(expected_db3_sha)
@@ -1613,6 +1620,20 @@ def main(argv: list[str] | None = None) -> int:
         stages.setdefault("failure", {"status": "FAIL", "stage": "pipeline", "message": str(error)})
         print(f"[phase2] Pipeline stopped safely: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
     finally:
+        if db3_path is not None and source_db3_identity is not None:
+            try:
+                assert_file_identity(db3_path, source_db3_identity, stage="before final manifest")
+            except Exception as integrity_error:
+                manifest["status"] = "FAILED"
+                manifest["error"] = {
+                    "type": type(integrity_error).__name__,
+                    "message": str(integrity_error),
+                }
+                stages["source_integrity"] = {
+                    "status": "FAIL",
+                    "stage": "final_manifest",
+                    "message": str(integrity_error),
+                }
         manifest["stages"] = stages
         manifest["ground_truth_used_as_reconstruction_or_planner_input"] = False
         manifest["simulator_ground_truth_loaded_by_pipeline"] = False

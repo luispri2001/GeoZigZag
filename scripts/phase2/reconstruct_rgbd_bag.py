@@ -2,7 +2,6 @@
 """Offline RGB-D adapter and call into the preserved field-survey estimator."""
 
 import bisect
-import hashlib
 import json
 import math
 import os
@@ -132,6 +131,11 @@ PROTECTED_OUTPUT_DIRS = (
 )
 
 from geozigzag.field_survey import SurveyDataset, TimedRobotPose, WallSegmentObservation
+from geozigzag.phase2_bag_integrity import (
+    assert_file_identity,
+    sha256_file_verified,
+    validate_sha256,
+)
 from geozigzag.field_survey.estimator import estimate_field
 from geozigzag.field_survey.endpoints import (
     adjacent_outside_pixel,
@@ -141,6 +145,7 @@ from geozigzag.field_survey.endpoints import (
 )
 from geozigzag.field_survey.models import EstimatorConfig, InsufficientObservationsError, PlannerSettings
 from geozigzag.field_survey.payload import build_survey_output, estimate_diagnostics
+
 
 
 def _resolve_bag_and_output():
@@ -161,20 +166,38 @@ def _resolve_bag_and_output():
         if len(db3_files) != 1:
             raise SystemExit(f"Expected exactly one SQLite rosbag in {bag}, found {len(db3_files)}.")
         bag_db3 = db3_files[0]
+    bag_db3 = bag_db3.resolve(strict=True)
     bag_storage_uri = bag.parent if bag.is_file() else bag
     expected_sha = os.environ.get("GEOZIGZAG_EXPECTED_BAG_SHA256")
-    digest = hashlib.sha256()
-    with bag_db3.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    input_sha = digest.hexdigest()
+    if expected_sha:
+        try:
+            expected_sha = validate_sha256(expected_sha, name="expected rosbag SHA-256")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    inherited_sha = os.environ.get("GEOZIGZAG_VERIFIED_BAG_SHA256")
+    inherited_identity = os.environ.get("GEOZIGZAG_VERIFIED_BAG_IDENTITY")
+    if bool(inherited_sha) != bool(inherited_identity):
+        raise SystemExit("Incomplete verified rosbag identity handoff.")
+    if inherited_sha and inherited_identity:
+        try:
+            inherited_sha = validate_sha256(inherited_sha, name="inherited rosbag SHA-256")
+            input_bag_identity = json.loads(inherited_identity)
+            assert_file_identity(bag_db3, input_bag_identity, stage="before reconstruction")
+        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+            raise SystemExit(f"Invalid verified rosbag identity handoff: {exc}") from exc
+        input_sha = inherited_sha
+    else:
+        try:
+            input_sha, input_bag_identity = sha256_file_verified(bag_db3)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
     if expected_sha and input_sha != expected_sha:
-        raise SystemExit(f"Selected DB3 hash mismatch: {input_sha}")
+        raise SystemExit(f"Selected DB3 hash mismatch: expected {expected_sha}, got {input_sha}")
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"Refusing to overwrite nonempty output directory: {out}")
     out.mkdir(parents=True, exist_ok=True)
     (out / "visualizations").mkdir(parents=True, exist_ok=True)
-    return bag, bag_db3, bag_storage_uri, input_sha, out
+    return bag, bag_db3, bag_storage_uri, input_sha, out, input_bag_identity
 
 
 def make_reader(bag_storage_uri):
@@ -892,7 +915,7 @@ def _make_transform_ns(translation_xyz, quat_xyzw):
 
 
 def main():
-    bag, bag_db3, bag_storage_uri, input_bag_sha256, out_dir = _resolve_bag_and_output()
+    bag, bag_db3, bag_storage_uri, input_bag_sha256, out_dir, input_bag_identity = _resolve_bag_and_output()
 
     # First offline pass: load only recorded TF and odometry into a local buffer.
     reader = make_reader(bag_storage_uri)
@@ -1002,6 +1025,7 @@ def main():
             f"{[(f, c) for (f, c) in sorted(odom_frame_pairs)]}; refusing ambiguous stream interpolation."
         )
 
+    assert_file_identity(bag_db3, input_bag_identity, stage="after metadata pass")
     static_to_apply, tf_conflicts = resolve_tf_static_dynamic_conflicts(static_tf_deferred, dynamic_tf_edges)
     for transform in static_to_apply:
         tf_buffer.set_transform_static(transform, "offline_recorded_bag")
@@ -1436,6 +1460,8 @@ def main():
     if rgb_index != depth_index:
         counts["unexpected_rgb_message_count"] = rgb_index
         counts["unexpected_depth_message_count"] = depth_index
+
+    assert_file_identity(bag_db3, input_bag_identity, stage="after RGB-D pass")
 
     # Freeze bag-derived observations before running the estimator.
     obs_path = out_dir / "observations.jsonl"
