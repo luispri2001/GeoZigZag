@@ -241,6 +241,7 @@ test("manualPlanningStaysAvailableWithoutRecording", async () => {
   await withPage(sizes[0], async page => {
     await open(page, "coverage");
     await page.locator("#loadCoverageDemo").click();
+    await page.locator("#ackermannSettings").waitFor();
     await page.locator("#rowSpacing").fill("0.8");
     await generate(page);
     assert.equal(await page.locator("#runState.ok").isVisible(), true);
@@ -255,6 +256,7 @@ test("changingAcquisitionSourcePreservesManualMission", async () => {
   await withPage(sizes[0], async page => {
     await open(page, "coverage");
     await page.locator("#loadCoverageDemo").click();
+    await page.locator("#ackermannSettings").waitFor();
     await generate(page);
     const corner = await page.locator("#nw_lat").inputValue();
     const points = await page.locator("#statPoints").textContent();
