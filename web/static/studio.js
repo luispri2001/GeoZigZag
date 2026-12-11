@@ -25,11 +25,41 @@ const poiGeojson = {
 };
 const landcoverCost = {road:1, track:1.5, pastizal:10, arbustivo:30, matorral:80, forest:80, scrub:45, water:1000};
 
-let appMode = "coverage";
+let appMode = null;
 const planningState = window.GeoZigZagPlanningState;
 let acquisitionSource = "manual";
+let coverageSource = "manual";
 let manualRunState = { type: "idle", title: "No route generated", detail: "" };
 let manualGenerationBusy = false;
+let lastStatus = { message: "Ready.", type: "" };
+let lastTiming = { type: "", text: "Processing time: —" };
+let lastRouteDetails = { lines: [], title: "Route details" };
+const workspaceInitialized = { mission: false, coverage: false };
+function createWorkspaceSnapshot() {
+  return {
+    waypoints: [],
+    plan: null,
+    bounds: null,
+    routeDirty: true,
+    runState: { type: "idle", title: "No route generated", detail: "" },
+    statusMessage: "Ready.",
+    statusType: "",
+    timingText: "Processing time: —",
+    timingType: "",
+    routeDetailsLines: [],
+    routeDetailsTitle: "Route details",
+    routeDetailsOpen: false,
+    stats: null,
+    mapView: null,
+  };
+}
+const workspaceSnapshots = {
+  mission: createWorkspaceSnapshot(),
+  coverage: createWorkspaceSnapshot(),
+};
+function isPhase2Active() {
+  return appMode === "coverage" && acquisitionSource === "phase2";
+}
 let fieldMode = "rect";
 let startCorner = "nw";
 let currentWaypoints = [];
@@ -115,15 +145,17 @@ function safeNum(id, fallback = 0) {
   return Number.isFinite(value) ? value : fallback;
 }
 function setStatus(message, type = "") {
+  lastStatus = { message, type };
   const el = $("status");
   el.className = "status" + (type ? " " + type : "");
   el.textContent = message;
 }
 function setRouteDetails(lines = [], title = "Route details") {
+  const clean = (Array.isArray(lines) ? lines : [lines]).map(v => String(v || "").trim()).filter(Boolean);
+  lastRouteDetails = { lines: clean, title };
   const panel = $("routeDetails");
   const body = $("routeDetailsBody");
   if (!panel || !body) return;
-  const clean = (Array.isArray(lines) ? lines : [lines]).map(v => String(v || "").trim()).filter(Boolean);
   panel.classList.toggle("hidden", clean.length === 0);
   panel.open = false;
   const summary = panel.querySelector("summary");
@@ -138,7 +170,7 @@ function updateLegend() {
   const body = $("legendBody");
   if (!legend || !body) return;
   const items = [];
-  if (acquisitionSource === "phase2") {
+  if (isPhase2Active()) {
     const survey = window.GeoZigZagSurvey;
     if (survey?.hasGeographicEvidence()) {
       const { runData, geometryModel, editedBoundary, proposedBoundary } = survey.getState();
@@ -217,6 +249,7 @@ function formatProcessingTime(ms) {
   return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
 }
 function setTimingState(type, text) {
+  lastTiming = { type, text };
   const el = $("timingState");
   if (!el) return;
   el.className = "timing-state" + (type ? " " + type : "");
@@ -257,7 +290,7 @@ function renderRunState({ type, title, detail }) {
 }
 function setRunState(type, title, detail = "") {
   manualRunState = { type, title, detail };
-  if (acquisitionSource === "manual") renderRunState(manualRunState);
+  if (!isPhase2Active()) renderRunState(manualRunState);
 }
 function setDownloadsEnabled(enabled) {
   for (const id of [
@@ -276,8 +309,8 @@ function setDownloadsEnabled(enabled) {
   }
 }
 function renderGenerateControl() {
-  const manual = acquisitionSource === "manual";
   const phase2 = window.GeoZigZagPhase2Workflow.getGenerationState();
+  const manual = !isPhase2Active();
   const busy = manual ? manualGenerationBusy : phase2.busy;
   const btn = $("generateBtn");
   const cancel = $("cancelGenerateBtn");
@@ -298,8 +331,11 @@ function setGenerateBusy(isBusy) {
 }
 const surveyMapLayer = L.featureGroup();
 const surveyHighlightLayer = L.layerGroup();
+const coverageMapLayers = [fieldLayer, resultLayer, markerLayer];
+const missionMapLayers = [missionLayer, resultLayer, manualObstacleLayer, publicSemanticLayer, terrainCostLayer];
 const manualMapLayers = [fieldLayer, resultLayer, missionLayer, publicSemanticLayer, manualObstacleLayer, terrainCostLayer, markerLayer];
-let manualMapView = null;
+let surveyMapView = null;
+let surveyMapViewRunId = null;
 let fittedSurveyRun = null;
 let boundaryEditorRun = null;
 let editingSurveyBoundary = false;
@@ -307,9 +343,97 @@ let surveyBoundaryMarkers = [];
 let surveyCurrentBoundary = [];
 let surveyCurrentAnchorLatLng = null;
 
+function setMapLayersActive(layers, active) {
+  for (const layer of layers) {
+    const present = map.hasLayer(layer);
+    if (active && !present) layer.addTo(map);
+    else if (!active && present) layer.remove();
+  }
+}
+
+function saveWorkspaceSnapshot(mode) {
+  if (mode !== "mission" && mode !== "coverage") return;
+  const detailsPanel = $("routeDetails");
+  workspaceSnapshots[mode] = {
+    waypoints: currentWaypoints.slice(),
+    plan: currentPlan,
+    bounds: currentBounds,
+    routeDirty,
+    runState: { ...manualRunState },
+    statusMessage: lastStatus.message,
+    statusType: lastStatus.type,
+    timingText: lastTiming.text,
+    timingType: lastTiming.type,
+    routeDetailsLines: [...lastRouteDetails.lines],
+    routeDetailsTitle: lastRouteDetails.title,
+    routeDetailsOpen: Boolean(detailsPanel?.open),
+    stats: {
+      points: $("statPoints").textContent,
+      distanceLabel: $("statDistanceLabel").textContent,
+      distance: $("statDistance").textContent,
+      rowsLabel: $("statRowsLabel").textContent,
+      rows: $("statRows").textContent,
+    },
+    mapView: !$("mapWorkspace").classList.contains("hidden")
+      ? { center: map.getCenter(), zoom: map.getZoom() }
+      : workspaceSnapshots[mode].mapView,
+  };
+}
+
+function drawResultOverlay(mode, result, waypoints) {
+  resultLayer.clearLayers();
+  if (!result || !waypoints.length) return;
+  const latlngs = waypoints.map(w => [w.latitude, w.longitude]);
+  if (mode === "coverage") {
+    renderCoverageField(result.polygon);
+    if (result.working_polygon) L.polygon(result.working_polygon, {color:"#3a7d44", weight:1, dashArray:"5 5", fill:false}).addTo(resultLayer);
+    (result.row_paths || [latlngs]).forEach(path => L.polyline(path, {color:"#3a7d44", weight:4, opacity:.95}).addTo(resultLayer));
+    (result.headland_paths || []).forEach(path => L.polyline(path, {color:"#d97706", weight:4, opacity:.95}).addTo(resultLayer));
+  } else {
+    L.polyline(latlngs, {color: routeColor(result.strategy), weight:4, opacity:.95}).addTo(resultLayer);
+  }
+  latlngs.filter((_, i) => waypoints[i].phase !== "headland" && i % Math.max(1, Math.floor(latlngs.length / 25)) === 0).forEach((p, idx) => {
+    const color = idx === 0 ? "#b65d13" : "#111";
+    L.circleMarker(p, {radius:2.8, color:"#fff", weight:1, fillColor:color, fillOpacity:1}).addTo(resultLayer);
+  });
+}
+
+function restoreWorkspaceSnapshot(mode) {
+  const snap = workspaceSnapshots[mode];
+  currentWaypoints = snap.waypoints.slice();
+  currentPlan = snap.plan;
+  currentBounds = snap.bounds;
+  routeDirty = snap.routeDirty;
+  manualRunState = { ...snap.runState };
+  renderRunState(manualRunState);
+  setStatus(snap.statusMessage, snap.statusType);
+  setTimingState(snap.timingType, snap.timingText);
+  setRouteDetails(snap.routeDetailsLines, snap.routeDetailsTitle);
+  const detailsPanel = $("routeDetails");
+  if (detailsPanel && snap.routeDetailsLines.length) detailsPanel.open = Boolean(snap.routeDetailsOpen);
+  if (snap.stats) {
+    $("statPoints").textContent = snap.stats.points;
+    $("statDistanceLabel").textContent = snap.stats.distanceLabel;
+    $("statDistance").textContent = snap.stats.distance;
+    $("statRowsLabel").textContent = snap.stats.rowsLabel;
+    $("statRows").textContent = snap.stats.rows;
+  }
+  drawResultOverlay(mode, currentPlan, currentWaypoints);
+  updateDownloads();
+  const restoreView = snap.mapView;
+  requestAnimationFrame(() => {
+    map.invalidateSize({ animate: false });
+    if (restoreView && !$("mapWorkspace").classList.contains("hidden")) {
+      map.setView(restoreView.center, restoreView.zoom, { animate: false });
+    } else {
+      fitMap();
+    }
+  });
+}
+
 function applySurveyHighlight(detail = null) {
   surveyHighlightLayer.clearLayers();
-  if (acquisitionSource !== "phase2") return;
+  if (!isPhase2Active()) return;
   const survey = window.GeoZigZagSurvey;
   if (!survey?.hasGeographicEvidence()) return;
   const vertexIndex = detail ? detail.vertex : survey.getState().highlightedBoundaryVertex;
@@ -477,20 +601,27 @@ function drawSurveyMap(survey) {
   const bounds = surveyMapLayer.getBounds();
   if (fittedSurveyRun !== runData.run_id && bounds.isValid()) {
     fittedSurveyRun = runData.run_id;
-    requestAnimationFrame(() => { if (acquisitionSource === "phase2") fitMap(); });
+    surveyMapView = null;
+    surveyMapViewRunId = runData.run_id;
+    requestAnimationFrame(() => { if (isPhase2Active()) fitMap(); });
   }
 }
 
 function renderAcquisitionControls() {
-  const manual = acquisitionSource === "manual";
+  const phase2 = isPhase2Active();
+  const manual = !phase2;
   const survey = window.GeoZigZagSurvey;
-  const showLocal = !manual && survey.hasLocalEvidence() && !survey.hasGeographicEvidence();
+  const showLocal = phase2 && survey.hasLocalEvidence() && !survey.hasGeographicEvidence();
   const local = $("metricWorkspace");
   const visibilityChanged = local.classList.contains("hidden") === showLocal;
   local.classList.toggle("hidden", !showLocal);
   $("mapWorkspace").classList.toggle("hidden", showLocal);
-  if (!manual) drawSurveyMap(survey);
-  else $("surveyBoundaryControls").classList.add("hidden");
+  if (phase2) drawSurveyMap(survey);
+  else {
+    $("surveyBoundaryControls").classList.add("hidden");
+    $("surveyGeoStatus").classList.add("hidden");
+    setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+  }
   const geography = $("surveyGeoStatus");
   geography.classList.toggle("hidden", manual || showLocal);
   geography.textContent = survey.hasGeographicEvidence() ? "Georeferenced survey" : "Reference map · survey position pending";
@@ -498,49 +629,94 @@ function renderAcquisitionControls() {
   renderRunState(manual ? manualRunState : survey.getRouteState());
   renderGenerateControl();
 }
-function setAcquisitionSource(source) {
+function applyCoverageSourceUi(source, { saveOutgoing = true } = {}) {
+  if (source !== "manual" && source !== "phase2") return;
   const previous = acquisitionSource;
+  if (saveOutgoing) {
+    if (previous === "manual" && source === "phase2" && workspaceInitialized.coverage) {
+      saveWorkspaceSnapshot("coverage");
+    } else if (previous === "phase2" && source === "manual") {
+      if (!$("mapWorkspace").classList.contains("hidden")) {
+        surveyMapView = {
+          center: map.getCenter(),
+          zoom: map.getZoom(),
+          runId: window.GeoZigZagSurvey?.getState().runData?.run_id || null,
+        };
+      }
+      window.GeoZigZagSurvey.cancelAnchorPick();
+    }
+  }
+  coverageSource = source;
   planningState.setActiveSource(source);
   acquisitionSource = source;
   const manual = source === "manual";
   setPressed("manualSourceBtn", manual);
   setPressed("surveyTab", !manual);
-  $("geoModeTabs").classList.toggle("hidden", !manual);
-  $("drawerToggle").classList.toggle("hidden", !manual || appMode !== "mission");
-  $("coveragePanel").classList.toggle("hidden", !manual || appMode !== "coverage");
-  $("missionPanel").classList.toggle("hidden", !manual || appMode !== "mission");
-  $("mapRoutingPanel").classList.toggle("hidden", !manual || appMode !== "mission");
-  if (manual) {
-    window.GeoZigZagSurvey.cancelAnchorPick();
-    surveyMapLayer.remove();
-    surveyHighlightLayer.remove();
-    fittedSurveyRun = null;
-    manualMapLayers.forEach(layer => { if (!map.hasLayer(layer)) layer.addTo(map); });
-    if (previous !== source && manualMapView) {
-      requestAnimationFrame(() => {
-        map.invalidateSize();
-        map.setView(manualMapView.center, manualMapView.zoom, { animate: false });
-      });
-    }
-    updateLegend();
-  } else {
-    if (previous !== source) manualMapView = { center: map.getCenter(), zoom: map.getZoom() };
-    manualMapLayers.forEach(layer => layer.remove());
-    map.closePopup();
-    setDrawer(false);
-    $("legendBody").innerHTML =
-      '<div>Red · row walls and endpoints</div><div>Blue · observed extent</div><div>White · survey trajectory</div>' +
-      '<div>Orange · excluded obstacles</div><div>Green · lanes and waypoints</div>' +
-      '<div>Yellow · field limit and headland paths</div><div>Violet · working limit</div>';
-  }
+  $("drawerToggle").classList.add("hidden");
+  $("missionPanel").classList.add("hidden");
+  $("mapRoutingPanel").classList.add("hidden");
+  $("coveragePanel").classList.toggle("hidden", !manual);
   for (const id of ["manualRouteStats", "manualDownloads", "manualExportNote", "manualRouteDetails"]) {
     $(id).classList.toggle("hidden", !manual);
   }
   for (const id of ["surveyPanel", "surveyRouteStats", "surveyDownloads"]) {
     $(id).classList.toggle("hidden", manual);
   }
-  if (!manual) window.GeoZigZagSurvey.onActivate();
-  renderAcquisitionControls();
+  setMapLayersActive([missionLayer, manualObstacleLayer, publicSemanticLayer, terrainCostLayer], false);
+  if (manual) {
+    window.GeoZigZagSurvey.cancelAnchorPick();
+    setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+    setMapLayersActive(coverageMapLayers, true);
+    if (fieldMode === "rect") {
+      map.off("click", onPolyClick);
+      map.off("dblclick", onPolyDblClick);
+      updateRectFromInputs(false);
+    } else {
+      drawPolyDraft(polyVertices.length >= 3);
+      map.on("click", onPolyClick);
+      map.on("dblclick", onPolyDblClick);
+    }
+    if (!workspaceInitialized.coverage) {
+      workspaceInitialized.coverage = true;
+      currentWaypoints = [];
+      currentPlan = null;
+      updateLiveStats();
+      setInitialReadyState();
+      updateDownloads();
+      fitMap();
+    } else {
+      restoreWorkspaceSnapshot("coverage");
+    }
+    updateLegend();
+    renderAcquisitionControls();
+  } else {
+    if (isDrawingRect) cancelRectDraw(false);
+    map.off("click", onPolyClick);
+    map.off("dblclick", onPolyDblClick);
+    setMapLayersActive(manualMapLayers, false);
+    map.closePopup();
+    setDrawer(false);
+    workspaceInitialized.coverage = true;
+    window.GeoZigZagSurvey.onActivate();
+    renderAcquisitionControls();
+    updateLegend();
+    const activeRunId = window.GeoZigZagSurvey?.getState().runData?.run_id || null;
+    if (!$("mapWorkspace").classList.contains("hidden") && surveyMapView && surveyMapViewRunId === activeRunId && fittedSurveyRun === activeRunId) {
+      const savedView = surveyMapView;
+      requestAnimationFrame(() => {
+        map.invalidateSize({ animate: false });
+        if (isPhase2Active() && !$("mapWorkspace").classList.contains("hidden")) {
+          map.setView(savedView.center, savedView.zoom, { animate: false });
+        }
+      });
+    } else {
+      requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+    }
+  }
+}
+function setAcquisitionSource(source) {
+  if (appMode !== "coverage") return;
+  applyCoverageSourceUi(source, { saveOutgoing: true });
 }
 function markRoutePending(reason = "Pending changes.") {
   generationToken += 1;
@@ -3262,18 +3438,10 @@ function renderResult(result) {
     markerLayer.clearLayers();
     if (fieldMode === "rect") createRectMarkers();
     else drawPolyDraft(true);
-    renderCoverageField(result.polygon);
-    if (result.working_polygon) L.polygon(result.working_polygon, {color:"#3a7d44", weight:1, dashArray:"5 5", fill:false}).addTo(resultLayer);
-    (result.row_paths || [latlngs]).forEach(path => L.polyline(path, {color:"#3a7d44", weight:4, opacity:.95}).addTo(resultLayer));
-    (result.headland_paths || []).forEach(path => L.polyline(path, {color:"#d97706", weight:4, opacity:.95}).addTo(resultLayer));
   } else {
     renderMissionMarkers();
-    L.polyline(latlngs, {color: routeColor(result.strategy), weight:4, opacity:.95}).addTo(resultLayer);
   }
-  latlngs.filter((_,i)=>currentWaypoints[i].phase !== "headland" && i % Math.max(1, Math.floor(latlngs.length / 25)) === 0).forEach((p, idx) => {
-    const color = idx === 0 ? "#b65d13" : "#111";
-    L.circleMarker(p, {radius:2.8, color:"#fff", weight:1, fillColor:color, fillOpacity:1}).addTo(resultLayer);
-  });
+  drawResultOverlay(appMode, result, currentWaypoints);
   if (latlngs.length) {
     currentBounds = L.latLngBounds(latlngs.concat(appMode === "coverage" ? result.polygon : []));
     fitMap();
@@ -3288,6 +3456,7 @@ function renderResult(result) {
   updateDownloads();
   finishGenerationState(statusClass);
   updateLegend();
+  saveWorkspaceSnapshot(appMode);
 }
 function updateStats(points, measurement, label, rows, measurementLabel = "Distance") {
   $("statPoints").textContent = String(points);
@@ -3299,7 +3468,7 @@ function updateStats(points, measurement, label, rows, measurementLabel = "Dista
   $("statRows").textContent = String(rows);
 }
 function fitMap() {
-  if (acquisitionSource === "phase2") {
+  if (isPhase2Active()) {
     const bounds = surveyMapLayer.getBounds();
     if (map.hasLayer(surveyMapLayer) && bounds.isValid()) {
       map.invalidateSize(false);
@@ -3357,8 +3526,9 @@ function updateDownloads() {
   setDownloadsEnabled(currentWaypoints.length > 0 && !routeDirty);
 }
 async function generate() {
-  if (acquisitionSource === "phase2") return window.GeoZigZagPhase2Workflow.generateMission();
+  if (isPhase2Active()) return window.GeoZigZagPhase2Workflow.generateMission();
 
+  const startedMode = appMode;
   const revision = planningState.getState().manual.revision;
   const token = ++generationToken;
   setGenerateBusy(true);
@@ -3366,24 +3536,24 @@ async function generate() {
   lastProcessingMs = 0;
   loadingStartedAt = Date.now();
   setTimingState("busy", "Processing: 0 ms");
-  await loadingStep(appMode === "coverage" ? "Calculating furrows…" : "Calculating route…");
+  await loadingStep(startedMode === "coverage" ? "Calculating furrows…" : "Calculating route…");
   try {
-    if (token !== generationToken) return;
+    if (token !== generationToken || appMode !== startedMode) return;
     let result;
-    if (appMode === "coverage") {
+    if (startedMode === "coverage") {
       result = await generateRobotCoverage();
     } else {
       result = await generateMissionRoute();
     }
-    if (token === generationToken && planningState.getState().manual.revision === revision) {
+    if (token === generationToken && appMode === startedMode && planningState.getState().manual.revision === revision) {
       planningState.setMission("manual", result);
       lastProcessingMs = generationStartedAtMs ? performance.now() - generationStartedAtMs : 0;
       renderResult(result);
     }
   } catch (err) {
-    if (token !== generationToken) return;
+    if (token !== generationToken || appMode !== startedMode) return;
     const message = err && err.message ? err.message : String(err);
-    if (appMode === "mission") renderEmptyMission(message);
+    if (startedMode === "mission") renderEmptyMission(message);
     else failGenerationState(message);
   } finally {
     if (token === generationToken) {
@@ -3416,49 +3586,89 @@ function updateLiveStats() {
   } catch (e) {}
 }
 function setMode(mode) {
-  if (mode !== "coverage" && isDrawingRect) cancelRectDraw(false);
-  appMode = mode;
-  markRoutePending("Planning mode selected.");
-  setPressed("coverageTab", mode === "coverage");
-  setPressed("missionTab", mode === "mission");
-  $("coveragePanel").classList.toggle("hidden", mode !== "coverage");
-  $("missionPanel").classList.toggle("hidden", mode !== "mission");
-  window.setTimeout(() => map.invalidateSize({animate: false}), 20);
-  updateVisibleMissionSettings();
-  resultLayer.clearLayers();
-  missionLayer.clearLayers();
-  markerLayer.clearLayers();
-  fieldLayer.clearLayers();
-  currentWaypoints = [];
-  syncBaseView();
-  syncMissionDrawer();
-  map.off("click", onPolyClick);
-  map.off("dblclick", onPolyDblClick);
-  if (mode === "coverage") {
-    if (fieldMode === "rect") updateRectFromInputs(false);
-    else {
-      drawPolyDraft(polyVertices.length >= 3);
-      map.on("click", onPolyClick);
-      map.on("dblclick", onPolyDblClick);
-    }
-    updateLiveStats();
-    if (fieldMode === "rect" && !isDrawingRect) startRectDraw();
-  } else {
-    renderMissionMarkers();
-    renderMissionList();
-    if (missionStops.length >= 2) {
-      currentWaypoints = [];
-      currentBounds = L.latLngBounds(missionStops.map(poiById));
-      updateStats(0, 0, "Stops", missionStops.length);
-      updateDownloads();
-      fitMap();
-      setTimeout(fitMap, 160);
-      markRoutePending("Mission route ready.");
-    } else {
-      renderEmptyMission("Add at least two waypoints.");
+  if (mode !== "coverage" && mode !== "mission") return;
+  if (mode === appMode && workspaceInitialized[mode]) return;
+  if (manualGenerationBusy) {
+    generationToken += 1;
+    setGenerateBusy(false);
+    setLoadingVisible(false);
+  }
+  if (appMode && workspaceInitialized[appMode]) {
+    if (appMode === "coverage") {
+      if (isDrawingRect) cancelRectDraw(false);
+      if (acquisitionSource === "phase2") {
+        if (!$("mapWorkspace").classList.contains("hidden")) {
+          surveyMapView = {
+            center: map.getCenter(),
+            zoom: map.getZoom(),
+            runId: window.GeoZigZagSurvey?.getState().runData?.run_id || null,
+          };
+        }
+        window.GeoZigZagSurvey.cancelAnchorPick();
+        setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+      } else {
+        saveWorkspaceSnapshot("coverage");
+      }
+    } else if (appMode === "mission") {
+      if (manualObstacleDrawMode) cancelManualObstacleDraw();
+      setDrawer(false);
+      saveWorkspaceSnapshot("mission");
     }
   }
-  updateLegend();
+
+  appMode = mode;
+  setPressed("coverageTab", mode === "coverage");
+  setPressed("missionTab", mode === "mission");
+  $("acquisitionSourceSection").classList.toggle("hidden", mode !== "coverage");
+  map.closePopup();
+  map.off("click", onPolyClick);
+  map.off("dblclick", onPolyDblClick);
+  syncBaseView();
+
+  if (mode === "mission") {
+    acquisitionSource = "manual";
+    planningState.setActiveSource("manual");
+    for (const id of ["coveragePanel", "surveyPanel", "surveyBoundaryControls", "surveyRouteStats", "surveyDownloads", "surveyGeoStatus", "metricWorkspace"]) {
+      $(id).classList.add("hidden");
+    }
+    for (const id of ["mapWorkspace", "missionPanel", "manualRouteStats", "manualDownloads", "manualExportNote", "manualRouteDetails"]) {
+      $(id).classList.remove("hidden");
+    }
+    setMapLayersActive([fieldLayer, markerLayer, surveyMapLayer, surveyHighlightLayer], false);
+    setMapLayersActive(missionMapLayers, true);
+    updateVisibleMissionSettings();
+    syncMissionDrawer();
+    renderMissionMarkers();
+    renderMissionList();
+    drawManualObstacles();
+    drawPublicSemanticZones();
+    if (!workspaceInitialized.mission) {
+      workspaceInitialized.mission = true;
+      currentWaypoints = [];
+      currentPlan = null;
+      if (missionStops.length >= 2) {
+        currentBounds = L.latLngBounds(missionStops.map(poiById));
+        updateStats(0, 0, "Stops", missionStops.length);
+        updateDownloads();
+        fitMap();
+        setTimeout(fitMap, 160);
+        markRoutePending("Mission route ready.");
+      } else {
+        renderEmptyMission("Add at least two waypoints.");
+      }
+    } else {
+      restoreWorkspaceSnapshot("mission");
+    }
+    renderRunState(manualRunState);
+    renderGenerateControl();
+    updateLegend();
+    requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+  } else {
+    $("missionPanel").classList.add("hidden");
+    updateVisibleMissionSettings();
+    syncMissionDrawer();
+    applyCoverageSourceUi(coverageSource, { saveOutgoing: false });
+  }
 }
 function setFieldVisible(inputId, visible) {
   const input = $(inputId);
@@ -3640,7 +3850,7 @@ function bindEvents() {
   $("surveyTab").addEventListener("click", () => setAcquisitionSource("phase2"));
   $("manualSourceBtn").addEventListener("click", () => setAcquisitionSource("manual"));
   window.addEventListener("geozigzag:phase2state", () => {
-    if (acquisitionSource === "phase2") renderAcquisitionControls();
+    if (isPhase2Active()) renderAcquisitionControls();
   });
   window.addEventListener("geozigzag:surveyhighlight", event => {
     applySurveyHighlight(event.detail);
@@ -3880,13 +4090,14 @@ function bindEvents() {
     nextControl.focus({preventScroll: true});
   });
   map.on("click", event => {
-    if (acquisitionSource === "phase2") {
+    if (isPhase2Active()) {
       const survey = window.GeoZigZagSurvey;
       if (survey.isPickingAnchor() && survey.hasGeographicEvidence()) {
         survey.pickGeographicAnchor([event.latlng.lat, event.latlng.lng]);
       }
       return;
     }
+    if (appMode !== "mission") return;
     if (manualObstacleDrawMode) {
       onManualObstacleMapClick(event.latlng);
       return;
@@ -3919,9 +4130,12 @@ function init() {
   setInitialReadyState();
   if (params.get("mode") === "coverage" || params.get("mode") === "survey") {
     setMode("coverage");
-    if (fieldMode === "rect") startRectDraw();
-  } else setMode("mission");
-  if (params.get("source") === "phase2" || params.get("mode") === "survey") setAcquisitionSource("phase2");
+    if (params.get("mode") === "survey" || params.get("source") === "phase2") {
+      setAcquisitionSource("phase2");
+    }
+  } else {
+    setMode("mission");
+  }
   if (params.get("generate") === "1") {
     window.setTimeout(() => generate(), 350);
   }

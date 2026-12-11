@@ -34,6 +34,7 @@ test("raw Roundtrip 1 completes through the real web app, then reviews and expor
   page.on("pageerror", error => errors.push(error.message));
   try {
     await page.goto(url, {waitUntil:"domcontentloaded"});
+    await page.locator("#coverageTab").click();
     await page.locator("#surveyTab").click();
     const bag = page.locator("#phase2RecordingSelect option").filter({hasText:roundtrip});
     await bag.waitFor({state:"attached"});
@@ -48,6 +49,7 @@ test("raw Roundtrip 1 completes through the real web app, then reviews and expor
     await page.locator("#phase2JobStatus[data-state='RUNNING'],#phase2JobStatus[data-state='VALIDATING']").waitFor({timeout:20000});
     await screenshot(page,"01-roundtrip-processing");
     await page.reload({waitUntil:"domcontentloaded"});
+    await page.locator("#coverageTab").click();
     await page.locator("#surveyTab").click();
     await page.waitForFunction(() => ["COMPLETED","FAILED","UNAVAILABLE"].includes(document.querySelector("#phase2JobStatus").dataset.state), null, {timeout:360000});
     assert.equal(await status.getAttribute("data-state"),"COMPLETED",await status.textContent());
@@ -110,6 +112,7 @@ test("ROBUST reference runs preserve status, source, geometry and frame", async 
   const {browser,page} = await startBrowser();
   try {
     await page.goto(url,{waitUntil:"domcontentloaded"});
+    await page.locator("#coverageTab").click();
     await page.locator("#surveyTab").click();
     await page.locator(".previous-runs summary").click();
     const runs = await (await page.request.get(new URL("/api/phase2/runs",url).href)).json();
@@ -144,6 +147,7 @@ test("standalone geometry review exports a local plan through the actual backend
   const {browser,page} = await startBrowser();
   try {
     await page.goto(url,{waitUntil:"domcontentloaded"});
+    await page.locator("#coverageTab").click();
     await page.locator("#surveyTab").click();
     const runs = await (await page.request.get(new URL("/api/phase2/runs",url).href)).json();
     const run = runs.runs.find(item => item.run_id.endsWith(roundtrip + "__local_only"));

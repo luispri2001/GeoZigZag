@@ -6,7 +6,7 @@ const { test } = require("node:test");
 const { chromium } = require("playwright");
 
 const STUDIO_URL = process.env.STUDIO_URL || "http://127.0.0.1:8786/web/index.html?terrain=off";
-const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || "/tmp/geozigzag-phase2-rc.jMY5Je/evidence-ui-ux";
+const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || "/home/robotica/.local/share/geozigzag/phase2/release-candidate/evidence";
 
 async function snap(page, name, fullPage = false) {
   if (!SCREENSHOT_DIR) return;
@@ -24,8 +24,13 @@ async function openApp(viewport = { width: 1440, height: 900 }) {
   return { browser, page, errors };
 }
 
-async function selectRun(page, runId) {
+async function enterCoverageSurvey(page) {
+  await page.locator("#coverageTab").click();
   await page.locator("#surveyTab").click();
+}
+
+async function selectRun(page, runId) {
+  await enterCoverageSurvey(page);
   const details = page.locator(".previous-runs");
   if (!await details.evaluate(el => el.open)) {
     await details.locator("summary").click();
@@ -38,7 +43,9 @@ async function selectRun(page, runId) {
 test("Straight real run: formatted inputs, 41->65->95 lanes, structured coordinate editor, error guidance & viewports", async () => {
   const { browser, page, errors } = await openApp({ width: 1440, height: 900 });
   try {
-    await page.locator("#surveyTab").click();
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+    assert.equal(await page.locator("#surveyTab").isVisible(), false);
+    await enterCoverageSurvey(page);
     assert.equal(await page.locator("#phase2ProcessBtn").isDisabled(), true);
     assert.match(await page.locator("#phase2ProcessHint").textContent(), /validate/i);
 
@@ -332,6 +339,93 @@ test("Manual coverage & mission parity: precision rectangle corners, structured 
     await popup.waitFor({ state: "hidden" });
     await page.locator("#drawerToggle").click();
     await snap(page, "10-manual-mission-waypoint-edit");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Workspace separation, permanent navigation & cross-mode state preservation (desktop + mobile)", async () => {
+  const { browser, page, errors } = await openApp({ width: 1440, height: 900 });
+  try {
+    // 1. Default URL opens cleanly in Mission Route with zero survey controls and no redirect
+    assert.equal(await page.locator("#missionTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+    assert.equal(await page.locator("#surveyTab").isVisible(), false);
+    assert.equal(await page.locator("#surveyPanel").isVisible(), false);
+    await page.selectOption("#routeStrategy", "direct");
+    await page.locator("#generateBtn").click();
+    await page.locator("#runState.ok").waitFor();
+    const missionPoints = await page.locator("#statPoints").textContent();
+    const missionDistance = await page.locator("#statDistance").textContent();
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
+    await snap(page, "11-mission-route-clean-workspace");
+
+    // 2. Coverage manual workspace: Coverage source toggle visible, demo route generated & preserved
+    await page.locator("#coverageTab").click();
+    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), true);
+    assert.equal(await page.locator("#manualSourceBtn").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#missionPanel").isVisible(), false);
+    await page.locator("#loadCoverageDemo").click();
+    await page.locator("#ackermannSettings").waitFor();
+    await page.locator("#generateBtn").click();
+    await page.locator("#runState:is(.ok, .warn)").waitFor();
+    const coveragePoints = await page.locator("#statPoints").textContent();
+    const coverageDistance = await page.locator("#statDistance").textContent();
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
+    await snap(page, "12-coverage-manual-workspace");
+
+    // 3. Switch to Import rosbag inside Coverage -> load Straight run, confirm permanent top nav remains visible
+    await selectRun(page, "browser-imports__job_2f1ebc05faa04f87a9392d1897d4bb33");
+    assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#missionTab").isVisible(), true);
+    assert.equal(await page.locator("#surveyStatWaypoints").textContent(), "41");
+    await snap(page, "13-coverage-rosbag-permanent-nav");
+
+    // 4. Switch directly from Import rosbag -> Mission route -> verify Mission Route state intact
+    await page.locator("#missionTab").click();
+    assert.equal(await page.locator("#missionTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+    assert.equal(await page.locator("#surveyPanel").isVisible(), false);
+    assert.equal(await page.locator("#statPoints").textContent(), missionPoints);
+    assert.equal(await page.locator("#statDistance").textContent(), missionDistance);
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
+
+    // 5. Return to Coverage -> preserves Import rosbag + test local-metric SVG <-> Mission route transition
+    await page.locator("#coverageTab").click();
+    assert.equal(await page.locator("#surveyPanel").isVisible(), true);
+    assert.equal(await page.locator("#surveyStatWaypoints").textContent(), "41");
+
+    await selectRun(page, "reference__geozigzag_roundtrip_20261210_125159__local_only");
+    assert.equal(await page.locator("#metricWorkspace").isVisible(), true);
+    assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+    await page.locator("#missionTab").click();
+    assert.equal(await page.locator("#metricWorkspace").isVisible(), false);
+    assert.equal(await page.locator("#mapWorkspace").isVisible(), true);
+    assert.equal(await page.locator("#statPoints").textContent(), missionPoints);
+    await page.locator("#coverageTab").click();
+    assert.equal(await page.locator("#metricWorkspace").isVisible(), true);
+
+    // 6. Switch back to Manual configuration inside Coverage -> preserves manual Coverage route & exports
+    await page.locator("#manualSourceBtn").click();
+    assert.equal(await page.locator("#mapWorkspace").isVisible(), true);
+    assert.equal(await page.locator("#statPoints").textContent(), coveragePoints);
+    assert.equal(await page.locator("#statDistance").textContent(), coverageDistance);
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
+
+    // 7. Mobile check in Coverage -> Import rosbag with permanent top navigation
+    await page.locator("#surveyTab").click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(120);
+    const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+    assert.equal(mobileOverflow, false);
+    assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+    await snap(page, "14-workspace-switch-mobile-390");
+
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

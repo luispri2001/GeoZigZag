@@ -67,11 +67,11 @@ h1 { margin: 0; font-size: 1.35rem; line-height: 1.2; font-weight: 750; }
 
 .scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px 20px; }
 .studio-header .tabs {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .studio-header .tabs .tab {
-  font-size: clamp(0.72rem, 2.2vw, 0.86rem);
-  padding: 4px 6px;
+  font-size: clamp(0.76rem, 2.2vw, 0.88rem);
+  padding: 5px 8px;
 }
 #coveragePanel, #missionPanel, #surveyPanel { min-height: 0; display: grid; gap: 12px; }
 .panel-section { border: 1px solid var(--line); border-radius: var(--radius); background: #fff; padding: 0; overflow: clip; }
@@ -599,11 +599,15 @@ button.primary.busy::before { content: ""; width: 14px; height: 14px; border-rad
   .loading-spinner, button.primary.busy::before, .run-state.busy::before { animation: none; }
 }
 
-/* Acquisition sources share the planner settings and route controls. */
-.acquisition-source { padding: 2px 0 10px; }
+/* Coverage source toggle is secondary to the header Mission route / Coverage workspace bar. */
+.acquisition-source {
+  padding: 0 0 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
 .acquisition-source .mode-tabs { margin: 0; }
-.studio-header #geoModeTabs { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 330px; }
-.studio-header #geoModeTabs .tab { font-size: .79rem; }
+.studio-header #geoModeTabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.studio-header #geoModeTabs .tab { font-size: .82rem; }
 .survey-workflow { display: grid; gap: 10px; padding: 2px 0 16px; }
 .workflow-steps {
   display: grid;

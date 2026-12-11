@@ -79,8 +79,17 @@ test("map, route controls and accessible inputs fit across both modes", async ()
       await page.setViewportSize(viewport);
       for (const mode of ["coverage", "mission"]) {
         await open(page, mode, "cost");
-        assert.equal(await page.locator("#manualSourceBtn").getAttribute("aria-pressed"), "true");
-        assert.equal(await page.locator("#surveyTab").getAttribute("aria-pressed"), "false");
+        assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+        if (mode === "coverage") {
+          assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), true);
+          assert.equal(await page.locator("#manualSourceBtn").getAttribute("aria-pressed"), "true");
+          assert.equal(await page.locator("#surveyTab").getAttribute("aria-pressed"), "false");
+        } else {
+          assert.equal(await page.locator("#missionTab").getAttribute("aria-pressed"), "true");
+          assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+          assert.equal(await page.locator("#surveyTab").isVisible(), false);
+          assert.equal(await page.locator("#surveyPanel").isVisible(), false);
+        }
         const issues = await page.evaluate(() => {
           const bounds = selector => document.querySelector(selector).getBoundingClientRect();
           const map = bounds("#map");
@@ -264,7 +273,9 @@ test("changingAcquisitionSourcePreservesManualMission", async () => {
       await page.setViewportSize(viewport);
       await page.locator("#surveyTab").click();
       assert.equal(await page.locator("#surveyPanel").isVisible(), true);
-      assert.equal(await page.locator("#geoModeTabs").isVisible(), false);
+      assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+      assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "true");
+      assert.equal(await page.locator("#missionTab").isVisible(), true);
       assert.equal(await page.locator("#mapWorkspace").isVisible(), true);
       assert.equal(await page.locator("#coveragePanel").isVisible(), false);
       assert.equal(await page.locator("#generateBtn").isVisible(), true);
@@ -428,5 +439,60 @@ test("place search accepts coordinates offline and handles lookup failures", asy
     await page.getByText(/Place search is unavailable/).waitFor();
     await field.press("Escape");
     assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  });
+});
+
+test("missionAndCoverageWorkspacesStaySeparateAndPreserveState", async () => {
+  await withPage(sizes[0], async page => {
+    const url = new URL(studioUrl);
+    url.search = new URLSearchParams({ strategy: "direct", terrain: "off" });
+    await page.goto(url.href, { waitUntil: "domcontentloaded" });
+    await page.locator(".leaflet-zoom-animated").first().waitFor({ state: "attached" });
+
+    // Stays in Mission Route without redirecting and exposes no survey controls
+    assert.equal(await page.locator("#missionTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+    assert.equal(await page.locator("#surveyTab").isVisible(), false);
+    assert.equal(await page.locator("#surveyPanel").isVisible(), false);
+
+    await generate(page);
+    const missionPoints = await page.locator("#statPoints").textContent();
+    const missionDistance = await page.locator("#statDistance").textContent();
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
+
+    // Switch to Coverage, configure & generate manual coverage route
+    await page.locator("#coverageTab").click();
+    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), true);
+    await page.locator("#loadCoverageDemo").click();
+    await page.locator("#ackermannSettings").waitFor();
+    await generate(page);
+    const coveragePoints = await page.locator("#statPoints").textContent();
+    const coverageDistance = await page.locator("#statDistance").textContent();
+    assert.notEqual(coveragePoints, missionPoints);
+
+    // Switch to Import rosbag inside Coverage; permanent nav remains visible
+    await page.locator("#surveyTab").click();
+    assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
+    assert.equal(await page.locator("#surveyPanel").isVisible(), true);
+
+    // Switch back to Mission Route directly from Import rosbag
+    await page.locator("#missionTab").click();
+    assert.equal(await page.locator("#missionTab").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+    assert.equal(await page.locator("#surveyPanel").isVisible(), false);
+    assert.equal(await page.locator("#statPoints").textContent(), missionPoints);
+    assert.equal(await page.locator("#statDistance").textContent(), missionDistance);
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
+
+    // Switch back to Coverage -> preserves Import rosbag sub-mode, then switch to Manual -> preserves Coverage route
+    await page.locator("#coverageTab").click();
+    assert.equal(await page.locator("#surveyPanel").isVisible(), true);
+    await page.locator("#manualSourceBtn").click();
+    assert.equal(await page.locator("#statPoints").textContent(), coveragePoints);
+    assert.equal(await page.locator("#statDistance").textContent(), coverageDistance);
+    assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
   });
 });

@@ -192,6 +192,11 @@ async function screenshot(page, name) {
   await page.screenshot({ path: join(screenshotDir, name + ".png"), fullPage: true, animations: "disabled" });
 }
 
+async function openCoverageSurvey(page) {
+  await page.locator("#coverageTab").click();
+  await page.locator("#surveyTab").click();
+}
+
 test("Phase 2 imports, validates, reviews, plans and exports a local-metric mission", async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
@@ -199,7 +204,9 @@ test("Phase 2 imports, validates, reviews, plans and exports a local-metric miss
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await setup(page);
-    await page.locator("#surveyTab").click();
+    assert.equal(await page.locator("#acquisitionSourceSection").isVisible(), false);
+    assert.equal(await page.locator("#surveyTab").isVisible(), false);
+    await openCoverageSurvey(page);
     await page.locator("#phase2RecordingSelect option").nth(1).waitFor({ state: "attached" });
     await page.selectOption("#phase2RecordingSelect", "r_abcdef1234567890abcdef12");
     await page.locator("#phase2ValidateRecordingBtn").click();
@@ -221,7 +228,7 @@ test("Phase 2 imports, validates, reviews, plans and exports a local-metric miss
     assert.equal(await page.locator("#phase2CancelBtn").isVisible(), true);
     await screenshot(page, "phase2-processing-fixture");
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.locator("#surveyTab").click();
+    await openCoverageSurvey(page);
     await page.locator("#phase2JobStatus").getByText(/reconstruction/i).waitFor();
     await page.locator("#phase2CancelBtn").click();
     await page.locator("#phase2JobStatus").getByText(/cancelled/i).waitFor();
@@ -263,7 +270,7 @@ test("Phase 2 parameter inputs stay within the viewport on mobile", async () => 
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
     await setup(page);
-    await page.locator("#surveyTab").click();
+    await openCoverageSurvey(page);
     const metrics = await page.evaluate(() => ({
       overflow: document.documentElement.scrollWidth > innerWidth,
       inputsOutside: [...document.querySelectorAll("#surveyPanel input, #surveyPanel select, #surveyPanel button")]
@@ -286,7 +293,7 @@ async function withPhase2Page(run) {
 }
 
 async function openSavedRun(page, id = runId) {
-  await page.locator("#surveyTab").click();
+  await openCoverageSurvey(page);
   await page.locator(".previous-runs summary").click();
   await page.selectOption("#surveyRunSelect", id);
   await page.locator("#parameterInput-row_spacing_m").waitFor();
@@ -354,7 +361,7 @@ test("segmentBReplansAsPlanOnly", async () => {
 test("futureAcquisitionModesRemainDisabled", async () => {
   await withPhase2Page(async page => {
     await setup(page);
-    await page.locator("#surveyTab").click();
+    await openCoverageSurvey(page);
     for (const id of ["phase2QuickCapture", "phase2LiveSurvey"]) {
       assert.equal(await page.locator("#" + id).isVisible(), true);
       assert.equal(await page.locator("#" + id).isDisabled(), true);
@@ -424,7 +431,7 @@ test("late validation cannot authorize a different recording selection", async (
       await pending;
       await route.fulfill({ json: { recording_id: "r_1234567890abcdef12345678", valid: true } });
     });
-    await page.locator("#surveyTab").click();
+    await openCoverageSurvey(page);
     await page.selectOption("#phase2RecordingSelect", "r_1234567890abcdef12345678");
     const request = page.waitForRequest("**/api/phase2/recordings/validate");
     const response = page.waitForResponse("**/api/phase2/recordings/validate");
@@ -445,7 +452,7 @@ test("imported local geometry can generate an explicitly reviewed offline plan",
   await withPhase2Page(async page => {
     let payload;
     await setup(page, body => { payload = body; });
-    await page.locator("#surveyTab").click();
+    await openCoverageSurvey(page);
     await page.locator(".survey-advanced summary").first().click();
     const geometry = { ...runDetail.geometry_model,
       geographic_reference: { valid: true, origin_wgs84: [42.6, -5.57] } };

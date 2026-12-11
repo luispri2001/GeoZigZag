@@ -17,9 +17,9 @@
         <a class="mobile-jump" href="#planningSettings">Settings</a>
       </div>
       <p class="subtitle">Agricultural field planning · Local-first planning tools</p>
-      <div id="geoModeTabs" class="tabs" role="group" aria-label="Geographic planning mode">
-        <button id="coverageTab" class="tab active" type="button" aria-controls="coveragePanel" aria-pressed="true">Coverage</button>
-        <button id="missionTab" class="tab" type="button" aria-controls="missionPanel" aria-pressed="false">Mission route</button>
+      <div id="geoModeTabs" class="tabs" role="group" aria-label="Workspace">
+        <button id="missionTab" class="tab active" type="button" aria-controls="missionPanel" aria-pressed="true">Mission route</button>
+        <button id="coverageTab" class="tab" type="button" aria-controls="coveragePanel" aria-pressed="false">Coverage</button>
       </div>
     </header>
 
@@ -188,8 +188,8 @@
     <aside class="settings" id="planningSettings" aria-label="Planning settings" tabindex="-1">
       <div class="settings-jump"><a class="mobile-jump" href="#mapWorkspace">Back to map</a></div>
       <div class="scroll">
-        <section class="acquisition-source" aria-labelledby="acquisitionSourceLabel">
-          <h2 id="acquisitionSourceLabel" class="map-panel-title">Acquisition source</h2>
+        <section id="acquisitionSourceSection" class="acquisition-source hidden" aria-labelledby="acquisitionSourceLabel">
+          <h2 id="acquisitionSourceLabel" class="map-panel-title">Coverage source</h2>
           <div class="mode-tabs" role="group" aria-labelledby="acquisitionSourceLabel">
             <button id="manualSourceBtn" class="mtab active" type="button" aria-pressed="true">Manual configuration</button>
             <button id="surveyTab" class="mtab" type="button" aria-controls="surveyPanel" aria-pressed="false">Import rosbag</button>
