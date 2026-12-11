@@ -14,7 +14,7 @@ from geozigzag.phase2_bag_integrity import (
     validate_sha256,
 )
 
-from geozigzag.phase2_web_api import load_phase2_run
+from geozigzag.phase2_web_api import discover_phase2_runs, load_phase2_run, resolve_run_asset
 
 
 class BagIntegrityTests(unittest.TestCase):
@@ -82,8 +82,16 @@ class BagIntegrityTests(unittest.TestCase):
             (run / "manifest.json").write_text(json.dumps({
                 "status": "FAILED", "stages": {"source_integrity": {"status": "FAIL"}},
             }), encoding="utf-8")
+            (run / "planning").mkdir()
+            (run / "planning" / "mission_candidate.json").write_text("{}", encoding="utf-8")
+            (run / "FIELD_EVALUATION_REPORT.md").write_text("Partial report", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "source rosbag changed"):
                 load_phase2_run(runs, "survey__test-run")
+            with self.assertRaisesRegex(ValueError, "source rosbag changed"):
+                resolve_run_asset(runs, "survey__test-run", "report_md")
+            summary, = discover_phase2_runs(runs)
+            self.assertFalse(summary["has_mission"])
+            self.assertFalse(summary["assets"]["report_md"])
 
     def test_verified_hash_rejects_replaced_path(self):
         with tempfile.TemporaryDirectory() as directory:

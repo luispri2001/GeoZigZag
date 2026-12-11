@@ -399,6 +399,15 @@ def _resolve_run_dir(runs_root: Path, run_id: str) -> Path:
     return runs[validated]
 
 
+def _source_integrity_failed(manifest: dict[str, Any]) -> bool:
+    return manifest.get("stages", {}).get("source_integrity", {}).get("status") == "FAIL"
+
+
+def _require_verified_run_source(manifest: dict[str, Any]) -> None:
+    if _source_integrity_failed(manifest):
+        raise ValueError("The source rosbag changed during processing. Its planning outputs are unavailable.")
+
+
 def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
     """List valid Phase 2 artifact runs under ``runs_root``."""
     runs = _scan_run_directories(runs_root)
@@ -407,10 +416,11 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
         manifest = _read_json_optional(run_dir / "manifest.json")
         if not manifest:
             continue
+        available = not _source_integrity_failed(manifest)
         geom_path = run_dir / "planning" / "field_geometry.json"
         mission_path = run_dir / "planning" / "mission_candidate.json"
         assets = {
-            key: (run_dir / rel_path).is_file()
+            key: available and (run_dir / rel_path).is_file()
             for key, (rel_path, _) in ALLOWED_ASSETS.items()
         }
         try:
@@ -418,9 +428,9 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
         except OSError:
             mtime_ns = 0
         geo_ref = manifest.get("geographic_reference") or {}
-        param_sum_light = _read_json_optional(run_dir / "planning" / "parameter_summary.json")
-        exp_comp_light = _read_json_optional(run_dir / "planning" / "experimental_parameter_completion.json")
-        mc_light = _read_json_optional(mission_path) if mission_path.is_file() else None
+        param_sum_light = _read_json_optional(run_dir / "planning" / "parameter_summary.json") if available else None
+        exp_comp_light = _read_json_optional(run_dir / "planning" / "experimental_parameter_completion.json") if available else None
+        mc_light = _read_json_optional(mission_path) if available and mission_path.is_file() else None
         if isinstance(param_sum_light, dict) and "requires_operator_confirmation" in param_sum_light:
             req_confirm = bool(param_sum_light["requires_operator_confirmation"])
         elif isinstance(mc_light, dict) and "requires_operator_confirmation" in mc_light:
@@ -440,13 +450,13 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             "selected_odom_source": manifest.get("selected_odom_source"),
             "source_arbitration_status": manifest.get("source_arbitration_status"),
             "geographic_aligned": bool(geo_ref.get("valid", False)),
-            "has_gnss_quality": (run_dir / "gnss" / "gnss_quality.json").is_file(),
+            "has_gnss_quality": available and (run_dir / "gnss" / "gnss_quality.json").is_file(),
             "physical_robot_accessed": bool(manifest.get("physical_robot_accessed", False)),
             "requires_operator_confirmation": req_confirm,
-            "has_geometry": geom_path.is_file(),
-            "has_mission": mission_path.is_file(),
-            "has_experimental_mission": (run_dir / "planning" / "experimental_mission_candidate.json").is_file(),
-            "has_parameter_summary": (run_dir / "planning" / "parameter_summary.json").is_file(),
+            "has_geometry": available and geom_path.is_file(),
+            "has_mission": available and mission_path.is_file(),
+            "has_experimental_mission": available and (run_dir / "planning" / "experimental_mission_candidate.json").is_file(),
+            "has_parameter_summary": available and (run_dir / "planning" / "parameter_summary.json").is_file(),
             "assets": assets,
         }
         items.append((mtime_ns, run_id, summary))
@@ -487,8 +497,7 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
     manifest = _read_json_optional(run_dir / "manifest.json")
     if manifest is None:
         raise KeyError(f"Manifest unavailable for run_id: {run_id}")
-    if manifest.get("stages", {}).get("source_integrity", {}).get("status") == "FAIL":
-        raise ValueError("The source rosbag changed during processing. Its planning outputs are unavailable.")
+    _require_verified_run_source(manifest)
     configuration = _read_json_optional(run_dir / "configuration.json")
     geometry_model = _read_json_optional(run_dir / "planning" / "field_geometry.json")
     mission_candidate = _read_json_optional(run_dir / "planning" / "mission_candidate.json")
@@ -661,6 +670,7 @@ def resolve_run_asset(runs_root: Path, run_id: str, asset_key: str) -> tuple[Pat
     if asset_key not in ALLOWED_ASSETS:
         raise KeyError(f"Unsupported Phase 2 asset key: {asset_key}")
     run_dir = _resolve_run_dir(runs_root, run_id).resolve(strict=True)
+    _require_verified_run_source(_read_json_optional(run_dir / "manifest.json") or {})
     rel_path, content_type = ALLOWED_ASSETS[asset_key]
     candidate = (run_dir / rel_path).resolve()
     if not candidate.is_relative_to(run_dir):
