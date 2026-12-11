@@ -668,12 +668,13 @@ def classify_cluster_endpoints(
         terminal_index = int(np.argmin(along) if which == "local_start" else np.argmax(along))
         inside_uv = tuple(int(value) for value in pixels[terminal_index])
         interior_target_s = terminal_s + interior_sign * min(0.25, max(0.08, span * 0.25))
-        candidate_indices = [
-            index for index, value in enumerate(along)
-            if interior_sign * (float(value) - terminal_s) >= 0.04
-            and math.dist(inside_uv, tuple(int(v) for v in pixels[index])) >= 3.0
-        ]
-        if not candidate_indices:
+        pixel_delta = pixels - pixels[terminal_index]
+        pixel_distance_squared = pixel_delta[:, 0] ** 2 + pixel_delta[:, 1] ** 2
+        candidate_indices = np.flatnonzero(
+            (interior_sign * (along - terminal_s) >= 0.04)
+            & (pixel_distance_squared >= 3 ** 2)
+        )
+        if not candidate_indices.size:
             records.append({
                 "which": which,
                 "endpoint_class": "unknown",
@@ -682,10 +683,8 @@ def classify_cluster_endpoints(
                 "pixel_uv": list(inside_uv),
             })
             continue
-        reference_index = min(
-            candidate_indices,
-            key=lambda index: abs(float(along[index]) - interior_target_s),
-        )
+        distances = np.abs(along[candidate_indices] - interior_target_s)
+        reference_index = candidate_indices[np.argmin(distances)]
         reference_uv = tuple(int(value) for value in pixels[reference_index])
         inside_depth = float(depth[inside_uv[1], inside_uv[0]])
         outside_uv = adjacent_outside_pixel(inside_uv, reference_uv, width, height)
