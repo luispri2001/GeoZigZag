@@ -11,7 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .field_survey.geography import enu_to_wgs84, point_from_row_coordinates, row_basis
+from .field_survey.geography import enu_to_wgs84, point_from_row_coordinates, row_basis, wgs84_to_enu
 from .phase2_contracts import parameter_record
 from .phase2_field_planner import plan_mission_from_geometry
 from .phase2_georef import plan_geographic_mission_from_geometry
@@ -239,14 +239,16 @@ def _project_wall_extent(geometry_model: dict[str, Any], direction_deg: float) -
 def _apply_parameter_review_to_geometry(
     geometry_model: dict[str, Any],
     parameter_review: dict[str, Any],
+    *,
+    field_extent_reviewed: bool = False,
 ) -> dict[str, Any]:
     geometry = deepcopy(geometry_model)
     params = parameter_review["parameters"]
-    original_direction = float(geometry["row_direction_deg"])
+    original_direction = float(geometry.get("row_direction_deg", params["row_direction_deg"]["value"]))
     direction = float(params["row_direction_deg"]["value"])
     current_extent = geometry.get("common_longitudinal_extent_m")
     if direction != original_direction:
-        if geometry.get("fragmented_longitudinal_coverage"):
+        if geometry.get("fragmented_longitudinal_coverage") and not field_extent_reviewed:
             raise ParameterReviewError(
                 "Changing direction on fragmented observations requires a manually defined field.",
                 {"status": "BLOCKED", "blocking_parameters": ["row_direction_deg"],
@@ -255,11 +257,22 @@ def _apply_parameter_review_to_geometry(
         along, normal = row_basis(direction)
         for wall in geometry.get("walls", []):
             endpoints = wall["endpoints_xy_odom_m"]
+            if field_extent_reviewed and geometry.get("fragmented_longitudinal_coverage") and wall.get("observed_coverage_intervals_m"):
+                wall["observed_segments_xy"] = [
+                    [list(point_from_row_coordinates(s, wall["offset_m"], original_direction)) for s in interval]
+                    for interval in wall["observed_coverage_intervals_m"]
+                ]
             wall["s_interval_m"] = sorted(x * along[0] + y * along[1] for x, y in endpoints)
             wall["offset_m"] = statistics.mean(x * normal[0] + y * normal[1] for x, y in endpoints)
-    if direction != original_direction or not isinstance(current_extent, (list, tuple)) or len(current_extent) != 2:
-        current_extent = _project_wall_extent(geometry, direction)
-    extent_midpoint = (float(current_extent[0]) + float(current_extent[1])) / 2.0
+    if field_extent_reviewed:
+        along, _ = row_basis(direction)
+        x, y = params["row_anchor_xy_odom_m"]["value"]
+        extent_midpoint = x * along[0] + y * along[1]
+        geometry["endpoints_all_observed"] = False
+    else:
+        if direction != original_direction or not isinstance(current_extent, (list, tuple)) or len(current_extent) != 2:
+            current_extent = _project_wall_extent(geometry, direction)
+        extent_midpoint = (float(current_extent[0]) + float(current_extent[1])) / 2.0
     row_length = float(params["row_length_m"]["value"])
 
     geometry["row_direction_deg"] = direction
@@ -584,6 +597,20 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
     observed_extent_xy, observed_extent_wgs84 = _observed_extent(
         geometry_model or {}, geographic_reference if gnss_used_flag else {},
     )
+    saved_boundary = (geographic_planner_request or {}).get("vertices")
+    saved_boundary_xy = (
+        (abstention_report or {}).get("planner_request") or {}
+    ).get("vertices_xy") or (mission_candidate or {}).get("polygon_xy_odom_m")
+    if not saved_boundary and gnss_used_flag and geographic_reference.get("valid") is True:
+        planner_request = (abstention_report or {}).get("planner_request") or {}
+        if planner_request.get("frame_id") == "local_enu":
+            try:
+                saved_boundary = [
+                    enu_to_wgs84(point, geographic_reference.get("origin_wgs84"))
+                    for point in planner_request.get("vertices_xy", [])
+                ]
+            except ValueError:
+                saved_boundary = None
     return {
         "run_id": run_id,
         "gnss_used": gnss_used_flag,
@@ -617,6 +644,8 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         "excluded_obstacle_structures_wgs84": (geometry_model or {}).get("excluded_obstacle_structures_wgs84", []),
         "observed_extent_xy": observed_extent_xy,
         "observed_extent_wgs84": observed_extent_wgs84,
+        "field_boundary_wgs84": saved_boundary,
+        "field_boundary_xy_m": saved_boundary_xy,
         "experimental_mission_candidate": experimental_mission_candidate,
         "experimental_parameter_completion": experimental_parameter_completion,
         "experimental_mission_comparison": experimental_mission_comparison,
@@ -647,7 +676,10 @@ def replan_phase2_request(
     """Re-run local-metric GeoZigZag mission generation from a reconstructed Phase 2 model."""
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object.")
-    allowed = {"run_id", "geometry_model", "config", "overrides", "parameter_review", "local_geometry_confirmed"}
+    allowed = {
+        "run_id", "geometry_model", "config", "overrides", "parameter_review",
+        "local_geometry_confirmed", "field_extent_reviewed", "field_boundary_wgs84", "field_boundary_xy_m",
+    }
     unknown = set(payload) - allowed
     if unknown:
         raise ValueError(f"Unsupported payload key(s): {sorted(unknown)}")
@@ -656,6 +688,11 @@ def replan_phase2_request(
     config = payload.get("config")
     run_id = payload.get("run_id")
     parameter_summary = None
+    field_extent_reviewed = payload.get("field_extent_reviewed", False)
+    if not isinstance(field_extent_reviewed, bool) or (
+        field_extent_reviewed and (run_id is None or "parameter_review" not in payload)
+    ):
+        raise ValueError("Confirming a field extent requires a saved run and a parameter review.")
     local_review = payload.get("local_geometry_confirmed", False)
     if not isinstance(local_review, bool) or (local_review and (run_id is not None or "parameter_review" in payload)):
         raise ValueError("Local geometry confirmation applies only to a standalone geometry request.")
@@ -689,9 +726,28 @@ def replan_phase2_request(
             **parameter_summary,
             "manual_confirmation_required": loaded.get("manual_confirmation_required", []),
         }
+        if field_extent_reviewed:
+            frame = parameter_summary.get("coordinate_frame", "odom")
+            records = dict(parameter_summary.get("parameters") or {})
+            for name, units in _REVIEW_PARAMETER_UNITS.items():
+                records.setdefault(name, {
+                    "units": units, "coordinate_frame": frame, "mandatory": True,
+                    "final_provenance": "missing", "validation_status": "missing",
+                })
+            parameter_summary["parameters"] = records
+            if not geometry_model or not geometry_model.get("walls"):
+                geometry_model = {
+                    "walls": [], "wall_count": 0, "coordinate_frame": frame,
+                    "longest_contiguous_observed_span_m": 0.0,
+                    "excluded_obstacle_structures": loaded["excluded_obstacle_structures"],
+                }
+                if loaded["gnss_used"] and frame == "local_enu":
+                    geometry_model["geographic_reference"] = loaded["geographic_reference"]
         parameter_review = validate_parameter_review(parameter_summary, payload.get("parameter_review"))
         if isinstance(geometry_model, dict):
-            geometry_model = _apply_parameter_review_to_geometry(geometry_model, parameter_review)
+            geometry_model = _apply_parameter_review_to_geometry(
+                geometry_model, parameter_review, field_extent_reviewed=field_extent_reviewed,
+            )
         if overrides is None:
             overrides = {}
         if not isinstance(overrides, dict):
@@ -702,7 +758,7 @@ def replan_phase2_request(
         overrides.pop("row_spacing_m", None)
         overrides["headland_m"] = parameter_review["parameters"]["headland_m"]["value"]
 
-    if not isinstance(geometry_model, dict) or not geometry_model.get("walls"):
+    if not isinstance(geometry_model, dict) or (not field_extent_reviewed and not geometry_model.get("walls")):
         raise ValueError(
             "A reconstructed geometry_model with valid crop walls is required for Phase 2 planning."
         )
@@ -721,14 +777,54 @@ def replan_phase2_request(
                 **geometry_model,
                 "spacings_m": [*[gap for gap in original_gaps if _is_finite_number(gap)], reviewed_spacing["value"]],
             }
-    result = plan_mission_from_geometry(planner_geometry, config=config, overrides=overrides)
+    origin = None
+    if (
+        run_id is not None
+        and loaded["gnss_used"] is True
+        and loaded["geographic_reference"].get("valid") is True
+        and geometry_model.get("coordinate_frame") == "local_enu"
+    ):
+        origin = loaded["geographic_reference"].get("origin_wgs84")
+    field_boundary_xy = None
+    if "field_boundary_xy_m" in payload:
+        if "field_boundary_wgs84" in payload or origin is not None or not (local_review or parameter_review):
+            raise ValueError("A local boundary requires a reviewed local-metric plan and a single coordinate frame.")
+        boundary = payload["field_boundary_xy_m"]
+        if (
+            not isinstance(boundary, list) or not 3 <= len(boundary) <= 500
+            or any(
+                not isinstance(point, (list, tuple)) or len(point) != 2 or not all(map(_is_finite_number, point))
+                for point in boundary
+            )
+        ):
+            raise ValueError("Supply 3–500 finite X, Y field vertices in local metres.")
+        field_boundary_xy = [(float(point[0]), float(point[1])) for point in boundary]
+    if "field_boundary_wgs84" in payload:
+        if origin is None or parameter_review is None:
+            raise ValueError("Editing the field boundary requires a reviewed, georeferenced run.")
+        boundary = payload["field_boundary_wgs84"]
+        if not isinstance(boundary, list) or not 3 <= len(boundary) <= 500:
+            raise ValueError("Supply 3–500 WGS84 field vertices.")
+        field_boundary_xy = [wgs84_to_enu(point, origin) for point in boundary]
+    result = plan_mission_from_geometry(
+        planner_geometry, config=config, overrides=overrides, field_extent_reviewed=field_extent_reviewed,
+        field_boundary_xy=[list(point) for point in field_boundary_xy] if field_boundary_xy is not None else None,
+    )
+    if result.get("planner_request"):
+        # Return the input outline even when no route passed the planner checks.
+        result["field_boundary_xy_m"] = [list(pt) for pt in result["planner_request"]["vertices_xy"]]
+        if origin is not None:
+            result["field_boundary_wgs84"] = [list(enu_to_wgs84(point, origin)) for point in result["field_boundary_xy_m"]]
     if planner_geometry is not geometry_model and isinstance(result.get("geometry_model"), dict):
         # The edited spacing affected clearance, but it is not an observed gap.
         if "spacings_m" in geometry_model:
             result["geometry_model"]["spacings_m"] = geometry_model["spacings_m"]
         else:
             result["geometry_model"].pop("spacings_m", None)
-    geo_ref = geometry_model.get("geographic_reference") or geometry_model.get("geographic_alignment")
+    geo_ref = (
+        loaded["geographic_reference"] if "field_boundary_wgs84" in payload
+        else geometry_model.get("geographic_reference") or geometry_model.get("geographic_alignment")
+    )
     gnss_used = False
     if result.get("status") == "PLANNED" and isinstance(geo_ref, dict) and geo_ref.get("valid"):
         geo_plan = plan_geographic_mission_from_geometry(geometry_model, result, geo_ref)

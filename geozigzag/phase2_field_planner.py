@@ -1523,9 +1523,11 @@ def plan_mission_from_geometry(
     *,
     config: dict[str, Any],
     overrides: dict[str, Any] | None = None,
+    field_extent_reviewed: bool = False,
+    field_boundary_xy: list[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Generate a local-metric GeoZigZag mission candidate directly from reconstructed field geometry."""
-    if not isinstance(geometry_model, dict) or not geometry_model.get("walls"):
+    if not isinstance(geometry_model, dict) or (not field_extent_reviewed and not geometry_model.get("walls")):
         raise ValueError("A reconstructed geometry_model with at least two walls is required.")
 
     planner_cfg = config.get("planner", {})
@@ -1634,7 +1636,14 @@ def plan_mission_from_geometry(
         }
 
     along, normal = row_basis(row_direction_deg)
-    if direction_overridden:
+    lane_count = int(geometry_model["lane_count"])
+    if field_extent_reviewed:
+        common_lo, common_hi = geometry_model["common_longitudinal_extent_m"]
+        row_anchor_xy = tuple(geometry_model["row_anchor_xy_odom_m"])
+        first_lane_n = _point_projection(row_anchor_xy, normal)
+        field_n_lo_base = first_lane_n - row_spacing_m / 2.0
+        field_n_hi_base = first_lane_n + (lane_count - 0.5) * row_spacing_m
+    elif direction_overridden:
         wall_proj_s = [
             _point_projection(pt, along)
             for w in walls
@@ -1661,10 +1670,11 @@ def plan_mission_from_geometry(
         field_n_hi_base = max(float(w["offset_m"]) for w in walls)
         row_anchor_xy = tuple(float(v) for v in geometry_model["row_anchor_xy_odom_m"])
 
-    lane_count = int(geometry_model["lane_count"])
     fragmented_coverage = bool(geometry_model.get("fragmented_longitudinal_coverage", False))
     base_end_margin = headland_m + 2.0 * clearance_m + turn_clearance_margin_m
-    if fragmented_coverage and not direction_overridden:
+    if field_extent_reviewed:
+        start_margin = end_margin = clearance_m + headland_m
+    elif fragmented_coverage and not direction_overridden:
         start_margin = base_end_margin
         end_margin = base_end_margin
     else:
@@ -1680,6 +1690,9 @@ def plan_mission_from_geometry(
     if fragmented_coverage and not direction_overridden:
         crop_walls_xy = []
         for w in walls:
+            if w.get("observed_segments_xy"):
+                crop_walls_xy.extend(w["observed_segments_xy"])
+                continue
             ws_lo = float(w["s_interval_m"][0])
             ws_hi = float(w["s_interval_m"][1])
             cov_ivs = w.get("observed_coverage_intervals_m") or []
@@ -1706,7 +1719,7 @@ def plan_mission_from_geometry(
         obs_ends = obs.get("endpoints_xy_odom_m")
         if isinstance(obs_ends, (list, tuple)) and len(obs_ends) == 2:
             crop_walls_xy.append([[float(p[0]), float(p[1])] for p in obs_ends])
-    vertices_xy = [
+    vertices_xy = field_boundary_xy if field_boundary_xy is not None else [
         list(point_from_row_coordinates(field_s_lo, field_n_lo, row_direction_deg)),
         list(point_from_row_coordinates(field_s_hi, field_n_lo, row_direction_deg)),
         list(point_from_row_coordinates(field_s_hi, field_n_hi, row_direction_deg)),
@@ -1803,6 +1816,19 @@ def plan_mission_from_geometry(
             "overrides_applied": sorted(overrides.keys()),
         },
     }
+
+    if field_boundary_xy is not None:
+        mission_candidate["field_boundary_source"] = "operator"
+    if field_extent_reviewed or field_boundary_xy is not None:
+        mission_candidate["field_extent_source"] = "operator"
+    if field_extent_reviewed:
+        mission_candidate["field_dimensions_reviewed"] = {
+            "row_length_m": common_hi - common_lo,
+            "lane_count": lane_count,
+            "row_spacing_m": row_spacing_m,
+            "row_anchor_xy_odom_m": list(row_anchor_xy),
+            "headland_m": headland_m,
+        }
 
     return {
         "status": "PLANNED",

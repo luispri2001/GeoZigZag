@@ -410,6 +410,22 @@ class RobotCoverageTests(unittest.TestCase):
                 self.assertFalse(turn.intersects(wall.buffer(profile.clearance_m)))
         self.assertTrue(any(w["action"] == "rotate" for w in result["waypoints"]))
 
+    def test_differential_turn_can_drive_around_wall_end_inside_headland(self):
+        field = field_xy([(-3, 0), (5, 0), (5, 40), (-3, 40)])
+        wall_xy = [(1, 1.3), (1, 38.7)]
+        profile = RobotProfile(kind="differential", clearance_m=0.4, headland_m=2)
+        result = generate_robot_coverage(
+            field, row_spacing_m=1, row_direction_deg=0, robot=profile,
+            row_anchor=xy_to_ll(0.5, 20, 42, -5), lane_count=2,
+            crop_walls=[[xy_to_ll(*point, 42, -5) for point in wall_xy]],
+        )
+        self.assertEqual(result["rows"], 2)
+        turn, = result["headland_paths"]
+        turn_xy = LineString([ll_to_xy(*point, 42, -5) for point in turn])
+        self.assertFalse(turn_xy.intersects(LineString(wall_xy).buffer(profile.clearance_m)))
+        allowed = Polygon([ll_to_xy(*point, 42, -5) for point in field]).buffer(-profile.clearance_m)
+        self.assertTrue(allowed.buffer(1e-5).covers(turn_xy))
+
     def test_headland_connection_that_crosses_crop_wall_is_rejected(self):
         field = field_xy([(-3, 0), (5, 0), (5, 40), (-3, 40)])
         walls = [

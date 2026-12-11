@@ -66,6 +66,50 @@ def _validate_common_options(
     return robot
 
 
+def _pivot_around_wall_end(start, goal, spacing, checked_headland, crop_wall_buffers):
+    """Try a three-leg pivot turn beyond a buffered wall end."""
+    if abs(abs(normalize_angle(goal[2] - start[2])) - math.pi) > 1e-6:
+        return None
+
+    forward = (math.cos(start[2]), math.sin(start[2]))
+    lateral = (-forward[1], forward[0])
+
+    def project(point, axis):
+        return point[0] * axis[0] + point[1] * axis[1]
+
+    start_s, goal_s = [project(pose, forward) for pose in (start, goal)]
+    low, high = sorted(project(pose, lateral) for pose in (start, goal))
+    reaches = set()
+    for wall in crop_wall_buffers:
+        crosswise = [project(point, lateral) for point in wall.exterior.coords]
+        if max(crosswise) < low or min(crosswise) > high:
+            continue
+        wall_end = max(project(point, forward) for point in wall.exterior.coords)
+        if wall_end >= max(start_s, goal_s) - COVERAGE_TOLERANCE_M:
+            reaches.add(wall_end + 0.001)
+
+    for reach in sorted(reaches):
+        outward_points = [
+            (pose[0] + (reach - offset) * forward[0], pose[1] + (reach - offset) * forward[1])
+            for pose, offset in ((start, start_s), (goal, goal_s))
+        ]
+        turn_line = LineString([start[:2], *outward_points, goal[:2]])
+        if not checked_headland.covers(turn_line) or any(
+            wall.intersects(turn_line) for wall in crop_wall_buffers
+        ):
+            continue
+        first, second = outward_points
+        cross_yaw = math.atan2(second[1] - first[1], second[0] - first[0])
+        first_pose, second_pose = (*first, cross_yaw), (*second, goal[2])
+        connection = [
+            *pivot_connection(start, first_pose, spacing),
+            *pivot_connection(first_pose, second_pose, spacing),
+            *pivot_connection(second_pose, goal, spacing),
+        ]
+        return connection, turn_line.length
+    return None
+
+
 def generate_local_robot_coverage(
     vertices_xy,
     row_spacing_m=0.75,
@@ -331,6 +375,11 @@ def generate_local_robot_coverage(
                 ):
                     connection = None
                     blocked_by_crop_wall = True
+                    detour = _pivot_around_wall_end(
+                        previous, start, spacing, checked_headland, crop_wall_buffers
+                    )
+                    if detour is not None:
+                        connection, distance = detour
             if connection is None:
                 if blocked_by_crop_wall:
                     raise ValueError(

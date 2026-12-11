@@ -23,6 +23,7 @@ from geozigzag.phase2_web_api import (
     validate_parameter_review,
 )
 from geozigzag.robot_coverage import local_coverage_request
+from geozigzag.field_survey.geography import enu_to_wgs84
 
 
 def _sample_geometry_model() -> dict:
@@ -347,6 +348,65 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
             self.assertEqual(result["parameter_review"]["parameters"]["row_length_m"]["value"], 6.0)
             self.assertEqual(summary_path.read_bytes(), original_summary)
 
+    def test_manual_field_dimensions_support_a_run_without_accepted_walls(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root = Path(temporary)
+            run_id = _write_review_run(runs_root)
+            planning_dir = runs_root / "GZP2-REVIEW-001" / "run_review" / "planning"
+            (planning_dir / "field_geometry.json").rename(planning_dir / "unused_fixture_geometry.json")
+            review = _sample_review()
+            review["parameters"]["lane_count"]["value"] = 4
+            result = replan_phase2_request(
+                {"run_id": run_id, "parameter_review": review, "field_extent_reviewed": True},
+                runs_root=runs_root,
+            )
+            self.assertEqual(result["status"], "PLANNED")
+            mission = result["mission_candidate"]
+            self.assertEqual(mission["row_count"], 4)
+            self.assertEqual(mission["field_extent_source"], "operator")
+            self.assertFalse(mission["endpoints_all_observed"])
+            self.assertFalse(mission["execution_authorized"])
+            self.assertEqual(result["planner_request"]["crop_walls_xy"], [])
+
+    def test_edited_geographic_boundary_is_checked_and_available_after_abstention(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root = Path(temporary)
+            run_id = _write_review_run(runs_root)
+            run_dir = runs_root / "GZP2-REVIEW-001" / "run_review"
+            origin = (40.0, -3.0)
+            reference = {"valid": True, "origin_wgs84": origin}
+            manifest_path = run_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest.update(gnss_used=True, geographic_reference=reference)
+            manifest_path.write_text(json.dumps(manifest))
+            geometry_path = run_dir / "planning" / "field_geometry.json"
+            geometry = json.loads(geometry_path.read_text())
+            geometry["coordinate_frame"] = "local_enu"
+            geometry_path.write_text(json.dumps(geometry))
+            payload = {"run_id": run_id, "parameter_review": _sample_review()}
+
+            for south, north, status in (
+                (-2.0, 2.0, "PLANNED"),
+                (-1.5, 2.0, "ABSTAINED_PLANNER_INFEASIBLE"),
+            ):
+                with self.subTest(status=status):
+                    vertices = [(-3, south), (8, south), (8, north), (-3, north)]
+                    boundary = [list(enu_to_wgs84(point, origin)) for point in vertices]
+                    result = replan_phase2_request(
+                        {**payload, "field_boundary_wgs84": boundary}, runs_root=runs_root,
+                    )
+                    self.assertEqual(result["status"], status, result.get("reason"))
+                    self.assertEqual(len(result["field_boundary_wgs84"]), len(boundary))
+                    for actual, expected in zip(result["field_boundary_wgs84"], boundary, strict=True):
+                        self.assertAlmostEqual(actual[0], expected[0], places=9)
+                        self.assertAlmostEqual(actual[1], expected[1], places=9)
+                    if status == "PLANNED":
+                        self.assertTrue(result["gnss_used"])
+                        self.assertEqual(result["mission_candidate"]["field_boundary_source"], "operator")
+                    else:
+                        self.assertIn("Lane count extends", result["reason"])
+                        self.assertNotIn("mission_candidate", result)
+
     def test_reviewed_spacing_is_used_by_the_clearance_guard(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             runs_root = Path(temporary)
@@ -427,6 +487,88 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
         with self.assertRaises(ParameterReviewError) as context:
             validate_parameter_review(_sample_parameter_summary(), review)
         self.assertIn("row_direction_deg", context.exception.details["blocking_parameters"])
+
+    def test_edited_boundary_validation_and_frame_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root = Path(temporary)
+            run_id = _write_review_run(runs_root)
+            run_dir = runs_root / "GZP2-REVIEW-001" / "run_review"
+            origin = (40.0, -3.0)
+            reference = {"valid": True, "origin_wgs84": origin}
+
+            # Local-only run accepts local metric boundary and echoes it on infeasibility without WGS84 fabrication
+            local_infeasible = replan_phase2_request(
+                {
+                    "run_id": run_id,
+                    "parameter_review": _sample_review(),
+                    "field_boundary_xy_m": [[-3.0, -1.5], [8.0, -1.5], [8.0, 2.0], [-3.0, 2.0]],
+                },
+                runs_root=runs_root,
+            )
+            self.assertEqual(local_infeasible["status"], "ABSTAINED_PLANNER_INFEASIBLE")
+            self.assertEqual(
+                local_infeasible["field_boundary_xy_m"],
+                [[-3.0, -1.5], [8.0, -1.5], [8.0, 2.0], [-3.0, 2.0]],
+            )
+            self.assertNotIn("field_boundary_wgs84", local_infeasible)
+
+            # Local-only run rejects WGS84 boundary
+            with self.assertRaisesRegex(ValueError, "georeferenced"):
+                replan_phase2_request(
+                    {
+                        "run_id": run_id,
+                        "parameter_review": _sample_review(),
+                        "field_boundary_wgs84": [[40.0, -3.0], [40.0, -2.999], [40.001, -2.999]],
+                    },
+                    runs_root=runs_root,
+                )
+
+            # Switch run fixture to georeferenced ENU
+            manifest_path = run_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.update(gnss_used=True, geographic_reference=reference)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            geometry_path = run_dir / "planning" / "field_geometry.json"
+            geometry = json.loads(geometry_path.read_text(encoding="utf-8"))
+            geometry["coordinate_frame"] = "local_enu"
+            geometry_path.write_text(json.dumps(geometry), encoding="utf-8")
+
+            # Georeferenced run rejects local-metric boundary and mixed frames
+            with self.assertRaisesRegex(ValueError, "single coordinate frame"):
+                replan_phase2_request(
+                    {
+                        "run_id": run_id,
+                        "parameter_review": _sample_review(),
+                        "field_boundary_xy_m": [[-3.0, -2.0], [8.0, -2.0], [8.0, 2.0]],
+                    },
+                    runs_root=runs_root,
+                )
+            with self.assertRaisesRegex(ValueError, "single coordinate frame"):
+                replan_phase2_request(
+                    {
+                        "run_id": run_id,
+                        "parameter_review": _sample_review(),
+                        "field_boundary_xy_m": [[-3.0, -2.0], [8.0, -2.0], [8.0, 2.0]],
+                        "field_boundary_wgs84": [[40.0, -3.0], [40.0, -2.999], [40.001, -2.999]],
+                    },
+                    runs_root=runs_root,
+                )
+
+            # Out-of-range or malformed WGS84 vertices raise clean ValueError
+            for bad_boundary in (
+                [[91.0, -3.0], [40.0, -2.999], [40.001, -2.999]],
+                [[40.0, -3.0], ["bad", -2.999], [40.001, -2.999]],
+                [[40.0, -3.0], [40.0, -2.999]],
+            ):
+                with self.assertRaises(ValueError):
+                    replan_phase2_request(
+                        {
+                            "run_id": run_id,
+                            "parameter_review": _sample_review(),
+                            "field_boundary_wgs84": bad_boundary,
+                        },
+                        runs_root=runs_root,
+                    )
 
     def test_web_ui_declares_field_survey_mode_without_gnss(self) -> None:
         html = Path("web/index.html").read_text(encoding="utf-8")
