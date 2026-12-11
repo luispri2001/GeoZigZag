@@ -7,12 +7,12 @@
   const SAVED_JOB = "geozigzag.phase2.latestJob";
   const RUN_LOADING_STATES = new Set(["PENDING", "VALIDATING", "RUNNING", "CANCEL_REQUESTED"]);
   const FIELD_ORDER = [
-    { name: "row_direction_deg", label: "Row orientation", units: "deg", min: 0, max: 179.999, step: 0.1 },
-    { name: "row_spacing_m", label: "Lane spacing", units: "m", min: 0.1, max: 1000, step: 0.01 },
-    { name: "lane_count", label: "Navigable lanes", units: "count", min: 1, max: 1000, step: 1, integer: true },
-    { name: "row_length_m", label: "Row length", units: "m", min: 0.1, max: 10000, step: 0.1 },
-    { name: "row_anchor_xy_odom_m", label: "Lane 0 anchor", units: "m · odom [x, y]", coordinates: true },
-    { name: "headland_m", label: "Headland clearance", units: "m", min: 0, max: 1000, step: 0.05 },
+    { name: "row_direction_deg", label: "Row orientation", units: "deg", min: 0, max: 179.999, step: 0.1, decimals: 2 },
+    { name: "row_spacing_m", label: "Lane spacing", units: "m", min: 0.1, max: 1000, step: 0.01, decimals: 3 },
+    { name: "lane_count", label: "Navigable lanes", units: "count", min: 1, max: 1000, step: 1, integer: true, decimals: 0 },
+    { name: "row_length_m", label: "Row length", units: "m", min: 0.1, max: 10000, step: 0.1, decimals: 2 },
+    { name: "row_anchor_xy_odom_m", label: "First lane midpoint", units: "m", coordinates: true, decimals: 3 },
+    { name: "headland_m", label: "Headland clearance", units: "m", min: 0, max: 1000, step: 0.05, decimals: 2 },
   ];
   const state = {
     recordings: [],
@@ -25,8 +25,17 @@
     jobRequestBusy: false,
     planningBusy: false,
     lastGate: { ready: false, blockers: [] },
+    anchorWgs84Error: null,
     hasActivated: false,
   };
+
+  function formatSummaryValue(value, decimals = 3) {
+    const coords = window.GeoZigZagCoordinates;
+    if (Array.isArray(value)) {
+      return `[${value.map(v => (coords ? coords.formatNumber(v, decimals, true) : String(v))).join(", ")}]`;
+    }
+    return coords ? coords.formatNumber(value, decimals, true) : JSON.stringify(value);
+  }
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -74,6 +83,34 @@
     status.className = `inline-status ${tone}`.trim();
   }
 
+  function updateProcessHint() {
+    const hint = $("phase2ProcessHint");
+    if (!hint) return;
+    const status = state.activeJob?.status;
+    if (status && RUN_LOADING_STATES.has(status)) {
+      hint.textContent = "Processing job is running. Cancel it before starting another.";
+      hint.className = "inline-status process-hint";
+      return;
+    }
+    if (!state.selectedRecordingId) {
+      hint.textContent = "Select and validate a recording in Step 1 to enable processing (or open an existing run).";
+      hint.className = "inline-status process-hint";
+      return;
+    }
+    if (state.recordingValidation && state.recordingValidation.recording_id === state.selectedRecordingId) {
+      if (state.recordingValidation.valid) {
+        hint.textContent = "Recording validated. Click Start processing to run reconstruction.";
+        hint.className = "inline-status process-hint ok";
+      } else {
+        hint.textContent = "Selected recording failed integrity validation. Choose another recording.";
+        hint.className = "inline-status process-hint err";
+      }
+      return;
+    }
+    hint.textContent = "Validate the selected recording in Step 1 to enable processing.";
+    hint.className = "inline-status process-hint";
+  }
+
   function updateStepRail(active, completed = []) {
     document.querySelectorAll("[data-workflow-step]").forEach(item => {
       const step = item.dataset.workflowStep;
@@ -95,6 +132,7 @@
     $("phase2ValidateRecordingBtn").disabled = !recording;
     $("phase2ProcessBtn").disabled = true;
     setInlineStatus(recording ? "Validate this recording before processing." : "Choose a recording to continue.");
+    updateProcessHint();
     if (!recording) {
       box.textContent = "Choose a recording to see its size, duration and sensors.";
       return;
@@ -158,11 +196,13 @@
         setInlineStatus(`Recording is invalid: ${failures}`, "err");
         $("phase2ProcessBtn").disabled = true;
       }
+      updateProcessHint();
     } catch (error) {
       if (revision !== state.recordingSelectionRevision) return;
       state.recordingValidation = null;
       setInlineStatus(`Validation failed: ${error.message}`, "err");
       $("phase2ProcessBtn").disabled = true;
+      updateProcessHint();
     } finally {
       if (revision === state.recordingSelectionRevision) button.disabled = !state.selectedRecordingId;
     }
@@ -177,6 +217,7 @@
       box.textContent = "No processing job selected.";
       diagnostics.classList.add("hidden");
       $("phase2CancelBtn").disabled = true;
+      updateProcessHint();
       return;
     }
     state.activeJob = job;
@@ -189,8 +230,11 @@
     const lines = Array.isArray(job.log_tail) ? job.log_tail.slice(-20) : [];
     logBox.textContent = lines.join("\n");
     diagnostics.classList.toggle("hidden", !lines.length);
+    if (status === "COMPLETED") diagnostics.open = false;
+    else if (status === "FAILED" || status === "INTERRUPTED") diagnostics.open = true;
     $("phase2CancelBtn").disabled = !RUN_LOADING_STATES.has(status) || Boolean(job.cancel_requested);
     $("phase2ProcessBtn").disabled = Boolean(RUN_LOADING_STATES.has(status) || !state.recordingValidation?.valid);
+    updateProcessHint();
     if (status === "COMPLETED") {
       updateStepRail("review", ["source", "process"]);
       if (job.run_id) {
@@ -326,9 +370,16 @@
       (["detected", "inferred"].includes(provenance) && !isAutomaticAcceptance(record));
   }
 
-  function fieldFromValue(value, coordinates, axis) {
-    if (coordinates) return Array.isArray(value) && Number.isFinite(Number(value[axis === "x" ? 0 : 1])) ? Number(value[axis === "x" ? 0 : 1]) : "";
-    return value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value) : "";
+  function fieldFromValue(value, coordinates, axis, decimals = 3) {
+    const coords = window.GeoZigZagCoordinates;
+    if (coordinates) {
+      if (!Array.isArray(value)) return "";
+      const raw = value[axis === "x" ? 0 : 1];
+      if (!Number.isFinite(Number(raw))) return "";
+      return coords ? coords.formatNumber(raw, decimals, true) : Number(raw);
+    }
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return "";
+    return coords ? coords.formatNumber(value, decimals, true) : Number(value);
   }
 
   function renderProposalWarning(runState) {
@@ -359,7 +410,7 @@
         html += `<button type="button" class="use-assumption" data-view-accepted>Return to accepted planning result</button>`;
       }
       if (assumptions.length) {
-        html += `<ul>${assumptions.map(item => `<li><b>${escapeHtml(item.parameter)}</b>: ${escapeHtml(JSON.stringify(item.assumed_value))} ${escapeHtml(item.units || "")}` +
+        html += `<ul>${assumptions.map(item => `<li><b>${escapeHtml(item.parameter)}</b>: ${escapeHtml(formatSummaryValue(item.assumed_value, 3))} ${escapeHtml(item.units || "")}` +
           `${item.why_not_estimated_automatically ? `<br><span>${escapeHtml(item.why_not_estimated_automatically)}</span>` : ""}` +
           `<button type="button" class="use-assumption" data-use-assumption="${escapeHtml(item.parameter)}">Use value for review</button></li>`).join("")}</ul>`;
       }
@@ -378,19 +429,41 @@
     box.querySelectorAll("[data-use-assumption]").forEach(button => button.addEventListener("click", () => {
       const item = assumptions.find(candidate => candidate.parameter === button.dataset.useAssumption);
       if (!item) return;
+      const fieldMeta = FIELD_ORDER.find(f => f.name === item.parameter);
+      const dec = fieldMeta ? fieldMeta.decimals : 3;
       const value = item.assumed_value;
       if (Array.isArray(value)) {
         const x = $("parameterInput-row_anchor_xy_odom_m-x");
         const y = $("parameterInput-row_anchor_xy_odom_m-y");
-        if (x && y && value.length === 2) { x.value = String(value[0]); y.value = String(value[1]); }
+        if (x && y && value.length === 2) {
+          x.value = fieldFromValue(value, true, "x", dec);
+          y.value = fieldFromValue(value, true, "y", dec);
+        }
+        syncAnchorWgs84FromXy(value);
       } else {
         const input = $(`parameterInput-${item.parameter}`);
-        if (input) input.value = String(value);
+        if (input) input.value = fieldFromValue(value, false, null, dec);
       }
       const confirm = $(`parameterConfirmed-${item.parameter}`);
       if (confirm) confirm.checked = false;
-      updateReviewedParameter(item.parameter);
+      updateReviewedParameter(item.parameter, value);
     }));
+  }
+
+  function syncAnchorWgs84FromXy(xy) {
+    const latInput = $("parameterInput-row_anchor_xy_odom_m-lat");
+    const lonInput = $("parameterInput-row_anchor_xy_odom_m-lon");
+    const runState = window.GeoZigZagSurvey?.getState();
+    if (!latInput || !lonInput || !window.GeoZigZagSurvey?.hasGeographicEvidence()) return;
+    state.anchorWgs84Error = null;
+    if (!Array.isArray(xy) || xy.length !== 2 || !xy.every(Number.isFinite)) {
+      latInput.value = "";
+      lonInput.value = "";
+      return;
+    }
+    const ll = window.GeoZigZagCoordinates.unprojectWgs84(xy, runState.runData.geographic_reference.origin_wgs84);
+    latInput.value = window.GeoZigZagCoordinates.formatNumber(ll[0], 6, false);
+    lonInput.value = window.GeoZigZagCoordinates.formatNumber(ll[1], 6, false);
   }
 
   function renderParameters() {
@@ -398,7 +471,10 @@
     const runState = window.GeoZigZagSurvey?.getState();
     const { parameter_summary: summary, parameters } = planning.getState().phase2;
     if (!container) return;
+    state.anchorWgs84Error = null;
     const confirmations = $("surveyConfirmations");
+    $("surveyManualExtent").classList.toggle("hidden", !(runState?.currentRunId && summary?.parameters));
+    $("surveyConfirmFieldExtent").checked = false;
     const extra = mandatoryConfirmations().filter(item => !FIELD_ORDER.some(field => field.name === item.item));
     confirmations.classList.toggle("hidden", !extra.length);
     confirmations.replaceChildren();
@@ -432,6 +508,8 @@
       $("surveyResetOverridesBtn").disabled = true;
       return;
     }
+    const geographicAnchor = Boolean(window.GeoZigZagSurvey?.hasGeographicEvidence());
+    const origin = geographicAnchor ? runState.runData.geographic_reference.origin_wgs84 : null;
     const html = FIELD_ORDER.map(field => {
       const record = parameters[field.name] || {};
       const provenance = provenanceFor(record);
@@ -443,14 +521,30 @@
       const validation = record.validation_status || "";
       const automaticProvenance = record.automatic_provenance;
       const badge = `<span class="status-badge badge-${escapeHtml(provenance)}">${escapeHtml(provenance)}</span>`;
-      const originalLabel = saved !== null && saved !== undefined ? `Saved value: ${JSON.stringify(saved)} ${field.units}` : "No saved final value";
+      const originalLabel = saved !== null && saved !== undefined ? `Saved value: ${formatSummaryValue(saved, field.decimals)} ${field.units}` : "No saved final value";
       const estimateLabel = automatic !== null && automatic !== undefined
-        ? `Automatic estimate: ${JSON.stringify(automatic)}${uncertainty !== null && uncertainty !== undefined ? ` ± ${JSON.stringify(uncertainty)}` : ""} ${field.units}`
+        ? `Automatic estimate: ${formatSummaryValue(automatic, field.decimals)}${uncertainty !== null && uncertainty !== undefined ? ` ± ${formatSummaryValue(uncertainty, field.decimals)}` : ""} ${field.units}`
         : "No automatic estimate";
-      const valueInputs = field.coordinates
-        ? `<div class="parameter-inputs coordinates"><label for="parameterInput-${field.name}-x">X (${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} m)<input id="parameterInput-${field.name}-x" type="number" step="0.01" value="${escapeHtml(fieldFromValue(current, true, "x"))}" aria-label="Lane 0 anchor X coordinate in odom metres" data-parameter="${field.name}" data-axis="x"></label>` +
-          `<label for="parameterInput-${field.name}-y">Y (${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} m)<input id="parameterInput-${field.name}-y" type="number" step="0.01" value="${escapeHtml(fieldFromValue(current, true, "y"))}" aria-label="Lane 0 anchor Y coordinate in odom metres" data-parameter="${field.name}" data-axis="y"></label></div>`
-        : `<div class="parameter-inputs"><label for="parameterInput-${field.name}">${escapeHtml(field.label)} (${escapeHtml(field.units)})<input id="parameterInput-${field.name}" type="number" min="${field.min}" max="${field.max}" step="${field.step}" value="${escapeHtml(fieldFromValue(current, false))}" aria-label="${escapeHtml(field.label)} in ${escapeHtml(field.units)}" data-parameter="${field.name}"${field.integer ? " inputmode=\"numeric\"" : ""}></label></div>`;
+      let valueInputs;
+      if (field.coordinates) {
+        const frame = runState.geometryModel?.coordinate_frame || "odom";
+        const anchorLL = geographicAnchor && origin && Array.isArray(current) && current.length === 2 && current.every(Number.isFinite)
+          ? window.GeoZigZagCoordinates.unprojectWgs84(current, origin)
+          : null;
+        valueInputs = `<div class="parameter-inputs coordinates">` +
+          `<label for="parameterInput-${field.name}-x">X (${escapeHtml(frame)} m)<input id="parameterInput-${field.name}-x" type="number" step="any" value="${escapeHtml(fieldFromValue(current, true, "x", field.decimals))}" aria-label="First lane midpoint X in metres" data-parameter="${field.name}" data-axis="x"></label>` +
+          `<label for="parameterInput-${field.name}-y">Y (${escapeHtml(frame)} m)<input id="parameterInput-${field.name}-y" type="number" step="any" value="${escapeHtml(fieldFromValue(current, true, "y", field.decimals))}" aria-label="First lane midpoint Y in metres" data-parameter="${field.name}" data-axis="y"></label>` +
+          `</div>` +
+          (geographicAnchor
+            ? `<div class="parameter-inputs coordinates anchor-wgs84-inputs">` +
+              `<label for="parameterInput-${field.name}-lat">Latitude (WGS84 °)<input id="parameterInput-${field.name}-lat" type="text" inputmode="decimal" value="${escapeHtml(anchorLL ? window.GeoZigZagCoordinates.formatNumber(anchorLL[0], 6, false) : "")}" aria-label="First lane midpoint latitude in WGS84 degrees" data-anchor-wgs84="lat"></label>` +
+              `<label for="parameterInput-${field.name}-lon">Longitude (WGS84 °)<input id="parameterInput-${field.name}-lon" type="text" inputmode="decimal" value="${escapeHtml(anchorLL ? window.GeoZigZagCoordinates.formatNumber(anchorLL[1], 6, false) : "")}" aria-label="First lane midpoint longitude in WGS84 degrees" data-anchor-wgs84="lon"></label>` +
+              `</div>`
+            : "");
+      } else {
+        const stepAttr = field.integer ? "1" : "any";
+        valueInputs = `<div class="parameter-inputs"><label for="parameterInput-${field.name}">${escapeHtml(field.label)} (${escapeHtml(field.units)})<input id="parameterInput-${field.name}" type="number" min="${field.min}" max="${field.max}" step="${stepAttr}" value="${escapeHtml(fieldFromValue(current, false, null, field.decimals))}" aria-label="${escapeHtml(field.label)} in ${escapeHtml(field.units)}" data-parameter="${field.name}"${field.integer ? " inputmode=\"numeric\"" : ""}></label></div>`;
+      }
       const confirmationNeeded = reviewNeedsConfirmation(record, !valuesEqual(current ?? null, saved ?? null), field.name);
       const checked = record.confirmed ? " checked" : "";
       const confirmLabel = field.name === "headland_m" && confirmationNeeded
@@ -460,12 +554,53 @@
         `<div class="parameter-review-head"><strong title="${escapeHtml(notes || field.label)}">${escapeHtml(field.label)}</strong>${badge}</div>` +
         `<details class="parameter-review-meta"><summary>Estimate details</summary><span>${escapeHtml(originalLabel)}</span><br><span>${escapeHtml(estimateLabel)}${automaticProvenance ? ` · ${escapeHtml(automaticProvenance)}` : ""}</span><br>` +
         `<span class="parameter-review-source">Source: ${escapeHtml(notes || "not recorded")} · ${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} · ${escapeHtml(validation || "validation status unavailable")}</span></details>` +
-        valueInputs +
+        valueInputs + (field.coordinates ? '<button id="surveyPickAnchor" class="secondary" type="button" aria-pressed="false">Pick midpoint on map</button>' : "") +
         `<label class="parameter-confirm" for="parameterConfirmed-${field.name}"><input id="parameterConfirmed-${field.name}" type="checkbox" data-confirm="${field.name}"${checked}><span>${confirmLabel}</span></label>` +
         `<p class="parameter-issue hidden" data-issue="${field.name}"></p></article>`;
     }).join("");
     container.innerHTML = html;
-    container.querySelectorAll("input[data-parameter]").forEach(input => input.addEventListener("input", () => updateReviewedParameter(input.dataset.parameter)));
+    $("surveyPickAnchor").addEventListener("click", () => window.GeoZigZagSurvey.toggleAnchorPick());
+    container.querySelectorAll("input[data-parameter]").forEach(input => input.addEventListener("input", () => {
+      input.dataset.dirty = "1";
+      if (input.dataset.parameter === "row_anchor_xy_odom_m") {
+        const val = readParameterValue(FIELD_ORDER.find(f => f.name === "row_anchor_xy_odom_m"));
+        syncAnchorWgs84FromXy(val);
+      }
+      updateReviewedParameter(input.dataset.parameter);
+    }));
+    container.querySelectorAll("input[data-anchor-wgs84]").forEach(input => input.addEventListener("input", () => {
+      const latRaw = $("parameterInput-row_anchor_xy_odom_m-lat")?.value.trim() || "";
+      const lonRaw = $("parameterInput-row_anchor_xy_odom_m-lon")?.value.trim() || "";
+      if (!latRaw && !lonRaw) {
+        state.anchorWgs84Error = "Enter valid WGS84 coordinates.";
+        renderWorkflowState();
+        return;
+      }
+      try {
+        const pair = window.GeoZigZagCoordinates.parsePair(`${latRaw}, ${lonRaw}`, true);
+        state.anchorWgs84Error = null;
+        const xy = window.GeoZigZagCoordinates.projectWgs84(pair, origin);
+        $("parameterInput-row_anchor_xy_odom_m-x").value = window.GeoZigZagCoordinates.formatNumber(xy[0], 3, true);
+        $("parameterInput-row_anchor_xy_odom_m-y").value = window.GeoZigZagCoordinates.formatNumber(xy[1], 3, true);
+        updateReviewedParameter("row_anchor_xy_odom_m", xy);
+      } catch (err) {
+        state.anchorWgs84Error = err.message;
+        renderWorkflowState();
+      }
+    }));
+    const anchorCard = container.querySelector("article[data-parameter='row_anchor_xy_odom_m']");
+    if (anchorCard) {
+      anchorCard.addEventListener("mouseenter", () => window.GeoZigZagSurvey?.setHighlightedAnchor(true));
+      anchorCard.addEventListener("mouseleave", event => {
+        if (!anchorCard.contains(event.relatedTarget) && !anchorCard.contains(document.activeElement)) {
+          window.GeoZigZagSurvey?.setHighlightedAnchor(false);
+        }
+      });
+      anchorCard.addEventListener("focusin", () => window.GeoZigZagSurvey?.setHighlightedAnchor(true));
+      anchorCard.addEventListener("focusout", event => {
+        if (!anchorCard.contains(event.relatedTarget)) window.GeoZigZagSurvey?.setHighlightedAnchor(false);
+      });
+    }
     container.querySelectorAll("input[data-confirm]").forEach(input => input.addEventListener("change", () => {
       planning.updateParameter("phase2", input.dataset.confirm, { confirmed: input.checked });
       renderPendingMission();
@@ -474,14 +609,26 @@
   }
 
   function readParameterValue(field) {
+    const existing = planning.getState().phase2.parameters[field.name]?.value;
     if (field.coordinates) {
-      const rawX = $("parameterInput-row_anchor_xy_odom_m-x")?.value.trim() || "";
-      const rawY = $("parameterInput-row_anchor_xy_odom_m-y")?.value.trim() || "";
-      if (!rawX || !rawY) return null;
-      const x = Number(rawX); const y = Number(rawY);
-      return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+      const xEl = $("parameterInput-row_anchor_xy_odom_m-x");
+      const yEl = $("parameterInput-row_anchor_xy_odom_m-y");
+      const readAxis = (el, idx) => {
+        if (!el) return null;
+        if (el.dataset.dirty !== "1" && Array.isArray(existing) && Number.isFinite(Number(existing[idx]))) {
+          return Number(existing[idx]);
+        }
+        const raw = el.value.trim();
+        if (!raw) return null;
+        const val = Number(raw);
+        return Number.isFinite(val) ? val : null;
+      };
+      const x = readAxis(xEl, 0);
+      const y = readAxis(yEl, 1);
+      return x !== null && y !== null ? [x, y] : null;
     }
-    const raw = $(`parameterInput-${field.name}`)?.value.trim() || "";
+    const el = $(`parameterInput-${field.name}`);
+    const raw = el?.value.trim() || "";
     if (!raw) return null;
     const number = Number(raw);
     return Number.isFinite(number) ? number : null;
@@ -514,7 +661,7 @@
       const confirmationRequired = reviewNeedsConfirmation(record, changed, field.name);
       const confirmed = record.confirmed === true;
       const errors = [];
-      const valueError = validateValue(field, value);
+      const valueError = field.coordinates && state.anchorWgs84Error ? state.anchorWgs84Error : validateValue(field, value);
       if (valueError) errors.push(valueError);
       if (confirmationRequired && !confirmed) errors.push("Operator confirmation is required.");
       review.parameters[field.name] = { value, confirmed };
@@ -531,7 +678,9 @@
       if (!checkbox.checked) blockers.push({ name: checkbox.dataset.surveyConfirmation, errors: ["Review and confirm this item."] });
     }
     const hasWalls = Array.isArray(geometry?.walls) && geometry.walls.length > 0;
-    if (!hasWalls) blockers.push({ name: "field_geometry", errors: ["The run has no accepted crop-wall geometry. Its experimental proposal can be inspected, but cannot be replanned as an accepted mission."] });
+    if (!hasWalls && !$("surveyConfirmFieldExtent").checked) {
+      blockers.push({ name: "field_geometry", errors: ["Complete the missing values and confirm the field dimensions for a provisional plan."] });
+    }
     return { review, blockers };
   }
 
@@ -571,12 +720,13 @@
     renderWorkflowState();
   }
 
-  function updateReviewedParameter(name) {
+  function updateReviewedParameter(name, exactValue = null) {
     const field = FIELD_ORDER.find(item => item.name === name);
     if (!field) return;
-    const value = readParameterValue(field);
+    const value = exactValue !== null ? exactValue : readParameterValue(field);
     const checkbox = $(`parameterConfirmed-${name}`);
     checkbox.checked = false;
+    $("surveyConfirmFieldExtent").checked = false;
     checkbox.nextElementSibling.textContent = name === "headland_m" ? "Confirm free turning space for the entered depth" : "Confirm this planning value";
     planning.updateParameter("phase2", name, { value, confirmed: false });
     const record = planning.getState().phase2.parameters[name];
@@ -595,13 +745,16 @@
       updateReviewGate();
       return;
     }
+    window.GeoZigZagSurvey.cancelAnchorPick();
     state.planningBusy = true;
+    window.GeoZigZagSurvey.refreshGeometryEditor();
     updateStepRail("mission", ["source", "process", "review"]);
     let result;
     try {
-      result = await window.GeoZigZagSurvey.replanSurvey(review, localGeometryConfirmed);
+      result = await window.GeoZigZagSurvey.replanSurvey(review, localGeometryConfirmed, $("surveyConfirmFieldExtent").checked);
     } finally {
       state.planningBusy = false;
+      window.GeoZigZagSurvey.refreshGeometryEditor();
       renderWorkflowState();
     }
     if (result?.details?.blocking_parameters?.length) {
@@ -613,6 +766,11 @@
     } else if (result?.error) {
       $("phase2ReviewGate").className = "review-gate blocked";
       $("phase2ReviewGate").textContent = result.error;
+    } else if (result?.data?.status && String(result.data.status).startsWith("ABSTAINED_")) {
+      const issue = window.GeoZigZagSurvey.describePlanningIssue(result.data.status, result.data.reason);
+      const gate = $("phase2ReviewGate");
+      gate.className = "review-gate blocked";
+      gate.innerHTML = `<strong>${escapeHtml(issue.title)}.</strong> ${escapeHtml(issue.guidance)}`;
     }
     return result;
   }
@@ -638,6 +796,9 @@
       link.removeAttribute("href");
       link.setAttribute("aria-disabled", "true");
       link.setAttribute("tabindex", "-1");
+      link.title = runState.pending
+        ? "Generate an updated mission to enable CSV export."
+        : "Resolve parameter confirmations and generate a mission before exporting.";
       return;
     }
     const experimental = Boolean(runState.showExperimentalMission);
@@ -668,6 +829,7 @@
     link.download = `geozigzag_${geographic ? "wgs84" : "local"}_waypoints_${runState.currentRunId || "custom"}.csv`;
     link.setAttribute("aria-disabled", "false");
     link.removeAttribute("tabindex");
+    link.title = "Download mission waypoints CSV";
     updateStepRail("export", ["source", "process", "review", "mission"]);
   }
 
@@ -675,6 +837,7 @@
     const runState = window.GeoZigZagSurvey?.getState();
     if (!runState?.parameterSummary?.parameters) return;
     planning.resetPhase2Parameters();
+    if (runState.editedBoundary) window.GeoZigZagSurvey.setFieldBoundary(null);
     window.GeoZigZagSurvey.populateOverrideInputs();
     renderParameters();
     renderPendingMission();
@@ -695,8 +858,13 @@
       await Promise.all([loadRecordings(), loadRuns(), loadJobs()]);
     });
     $("surveyResetOverridesBtn")?.addEventListener("click", resetParameters);
+    $("surveyConfirmFieldExtent").addEventListener("change", () => {
+      planning.markEdited("phase2");
+      renderPendingMission();
+    });
     for (const id of ["surveyClearanceInput", "surveyStepInput", "surveyRobotKind", "surveyStartCorner"]) {
       $(id).addEventListener("input", () => {
+        $("surveyConfirmFieldExtent").checked = false;
         planning.markEdited("phase2");
         renderPendingMission();
       });
@@ -713,6 +881,14 @@
   window.GeoZigZagPhase2Workflow = {
     onActivate,
     generateMission,
+    setAnchor([x, y]) {
+      const field = "row_anchor_xy_odom_m";
+      const coords = window.GeoZigZagCoordinates;
+      $("parameterInput-" + field + "-x").value = coords ? coords.formatNumber(x, 3, true) : x.toFixed(3);
+      $("parameterInput-" + field + "-y").value = coords ? coords.formatNumber(y, 3, true) : y.toFixed(3);
+      syncAnchorWgs84FromXy([x, y]);
+      updateReviewedParameter(field, [x, y]);
+    },
     getGenerationState: () => ({ busy: state.planningBusy, ready: state.lastGate.ready }),
     renderParameters,
     renderWorkflowState,

@@ -5,11 +5,120 @@
   const $ = id => document.getElementById(id);
   const planning = window.GeoZigZagPlanningState;
   let loadToken = 0;
+  let boundaryEditor;
+  let editingMetricBoundary = false;
+  let pickingAnchor = false;
+
+  function setAnchorPicking(enabled) {
+    pickingAnchor = enabled;
+    const button = $("surveyPickAnchor");
+    if (button) {
+      button.setAttribute("aria-pressed", String(enabled));
+      button.textContent = enabled ? "Cancel midpoint selection" : "Pick midpoint on map";
+    }
+    $("map").classList.toggle("survey-anchor-pick", enabled);
+    $("metricSvg").classList.toggle("survey-anchor-pick", enabled);
+  }
+
+  function fieldBoundary() {
+    const points = (state.editedBoundary || state.proposedBoundary || []).slice();
+    if (points.length > 3 && points[0].every((value, axis) => value === points.at(-1)[axis])) points.pop();
+    return points;
+  }
+
+  function syncBoundaryEditor() {
+    const container = $("surveyBoundaryCoordinates");
+    const available = Boolean(state.currentRunId && state.parameterSummary?.parameters || !state.currentRunId && state.geometryModel?.walls?.length);
+    container.classList.toggle("hidden", !available);
+    if (!available) return;
+    boundaryEditor ??= window.GeoZigZagCoordinates.mount(container, points => window.GeoZigZagSurvey.setFieldBoundary(points), {
+      title: "Field boundary vertices",
+      collapsible: true,
+      onHighlight: index => window.GeoZigZagSurvey.setHighlightedBoundaryVertex(index),
+      onReset: () => window.GeoZigZagSurvey.setFieldBoundary(null),
+    });
+    boundaryEditor.sync(fieldBoundary(), {
+      frame: hasGeographicEvidence() ? "WGS84" : state.geometryModel?.coordinate_frame || state.parameterSummary?.coordinate_frame || "odom",
+      context: loadToken,
+      disabled: window.GeoZigZagPhase2Workflow?.getGenerationState().busy,
+      canReset: Boolean(state.editedBoundary),
+    });
+  }
+
+  function describePlanningIssue(status, reason = "") {
+    const text = String(reason || "").trim();
+    const wallTurnMatch = text.match(/No checked (differential|skid_steer|ackermann) turn avoids crop wall clearance before row (\d+)/i);
+    if (wallTurnMatch) {
+      const rowIndex = Number(wallTurnMatch[2]);
+      return {
+        title: `Turn before lane ${rowIndex} hits crop wall clearance`,
+        guidance: `Increase Headland clearance, extend the yellow boundary beyond row ends, or check clearance near lane ${rowIndex}.`,
+        rawReason: text,
+        highlight: { kind: "turn_wall", rowIndex },
+      };
+    }
+    const fitTurnMatch = text.match(/No checked (differential|skid_steer|ackermann) turn fits before row (\d+)/i);
+    if (fitTurnMatch) {
+      const rowIndex = Number(fitTurnMatch[2]);
+      return {
+        title: `Turn before lane ${rowIndex} does not fit inside headland`,
+        guidance: "Increase Headland clearance or enlarge the yellow field boundary at the turning ends.",
+        rawReason: text,
+        highlight: { kind: "boundary", rowIndex },
+      };
+    }
+    if (/Lane count extends beyond the working area/i.test(text)) {
+      return {
+        title: "Too many lanes for the current field boundary",
+        guidance: "Reduce Navigable lanes, check 'Use reviewed dimensions for the whole field', or expand the yellow field boundary.",
+        rawReason: text,
+        highlight: { kind: "boundary" },
+      };
+    }
+    if (/Half row spacing .* does not exceed robot clearance|clearance/i.test(text) && String(status).startsWith("ABSTAINED_")) {
+      return {
+        title: "Row spacing is too narrow for robot clearance",
+        guidance: "Increase Lane spacing or lower Robot clearance radius in Advanced options.",
+        rawReason: text,
+        highlight: { kind: "boundary" },
+      };
+    }
+    if (/simple polygon|self-intersect|edges cross|enclose an area/i.test(text)) {
+      return {
+        title: "Field boundary polygon is invalid",
+        guidance: "Reorder or separate crossing corners in Field boundary vertices, or click Restore boundary.",
+        rawReason: text,
+        highlight: { kind: "boundary" },
+      };
+    }
+    const cleanStatus = String(status || "")
+      .replace(/^ABSTAINED_/, "")
+      .toLowerCase()
+      .replaceAll("_", " ");
+    const titleMap = {
+      "insufficient field geometry": "Automatic field geometry incomplete",
+      "insufficient localization confidence": "Localization confidence too low",
+      "spacing inconsistent": "Irregular or uncertain row spacing",
+      "clearance unsafe": "Lane spacing unsafe for robot clearance",
+      "planner infeasible": "Field boundary cannot accommodate planned lanes",
+    };
+    return {
+      title: titleMap[cleanStatus] || (cleanStatus ? cleanStatus[0].toUpperCase() + cleanStatus.slice(1) : "Planner abstained"),
+      guidance: text || "Review parameters and field extent, or check 'Use reviewed dimensions for the whole field'.",
+      rawReason: text,
+      highlight: String(status) === "ABSTAINED_PLANNER_INFEASIBLE" ? { kind: "boundary" } : null,
+    };
+  }
 
   const state = {
     runs: [],
     currentRunId: null,
     runData: null,
+    proposedBoundary: null,
+    editedBoundary: null,
+    highlightedBoundaryVertex: null,
+    highlightedAnchor: false,
+    problemHighlight: null,
     geometryModel: null,
     config: null,
     experimentalMissionCandidate: null,
@@ -80,9 +189,10 @@
   }
 
   function laneAnchorInfo() {
-    const record = state.parameterSummary && state.parameterSummary.parameters && state.parameterSummary.parameters.row_anchor_xy_odom_m;
-    if (record && Array.isArray(record.final_value) && record.final_value.length === 2) {
-      return { value: record.final_value, provenance: record.final_provenance || record.automatic_provenance || "inferred" };
+    const record = planning.getState().phase2.parameters.row_anchor_xy_odom_m;
+    if (Array.isArray(record?.value) && record.value.length === 2) {
+      const edited = !Array.isArray(record.final_value) || record.value.some((value, i) => value !== record.final_value[i]);
+      return { value: record.value, provenance: edited ? "manual" : record.final_provenance || "inferred" };
     }
     const mission = activeMissionCandidate();
     const assumed = (mission && mission.assumed_parameters || []).find(item => item.parameter === "row_anchor_xy_odom_m");
@@ -106,6 +216,7 @@
         ys.push(p[1]);
       }
     };
+    if (!hasGeographicEvidence()) fieldBoundary().forEach(pushPt);
     state.observationPoints.forEach(pushPt);
     state.trajectoryPoints.forEach(pushPt);
     const anchorInfo = laneAnchorInfo();
@@ -165,6 +276,13 @@
     const sx = x => W / 2 + (x - cx) * scale;
     const sy = y => H / 2 - (y - cy) * scale;
 
+    const boundary = hasGeographicEvidence() ? [] : fieldBoundary();
+    const plotBoundary = points => points.map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ");
+    const edit = $("surveyEditMetricBoundary");
+    edit.classList.toggle("hidden", boundary.length < 3);
+    edit.textContent = editingMetricBoundary ? "Finish editing" : "Edit field boundary";
+    edit.setAttribute("aria-pressed", String(editingMetricBoundary));
+    $("surveyResetMetricBoundary").classList.toggle("hidden", !state.editedBoundary);
     const parts = [];
     parts.push(`<rect x="0" y="0" width="${W}" height="${H}" fill="#fbfdfc" />`);
 
@@ -199,6 +317,9 @@
       const markerX = sx(Number(ax));
       const markerY = sy(Number(ay));
       const assumed = anchorInfo.provenance === "assumed";
+      if (state.highlightedAnchor) {
+        parts.push(`<circle cx="${markerX.toFixed(1)}" cy="${markerY.toFixed(1)}" r="12" fill="none" stroke="#1764aa" stroke-width="2.5" stroke-dasharray="3,2" />`);
+      }
       parts.push(`<circle cx="${markerX.toFixed(1)}" cy="${markerY.toFixed(1)}" r="7" fill="${assumed ? "#fbbf24" : "#fff"}" stroke="#b45309" stroke-width="2.5"><title>${assumed ? "Assumed" : "Reviewed"} lane 0 anchor [${Number(ax).toFixed(3)}, ${Number(ay).toFixed(3)}] m in odom</title></circle>`);
       parts.push(`<text x="${(markerX + 10).toFixed(1)}" y="${(markerY - 8).toFixed(1)}" font-size="10" font-weight="700" fill="#92400e">lane 0 anchor${assumed ? " · assumed" : ""}</text>`);
     }
@@ -229,7 +350,7 @@
     }
     const mission = activeMissionCandidate();
     if (mission) {
-      if ((mission.polygon_xy_odom_m || []).length >= 3) {
+      if (boundary.length < 3 && (mission.polygon_xy_odom_m || []).length >= 3) {
         const pPts = mission.polygon_xy_odom_m.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
         parts.push(`<polygon points="${pPts}" fill="#e8f3ed" fill-opacity="0.25" stroke="#64748b" stroke-width="1.4" stroke-dasharray="6,4" />`);
       }
@@ -304,6 +425,89 @@
       );
     }
 
+    if (boundary.length >= 3) {
+      if (state.problemHighlight) {
+        parts.push(`<polygon data-layer="issue-halo" points="${plotBoundary(boundary)}" fill="none" stroke="#ea580c" stroke-width="6" stroke-opacity="0.55" stroke-dasharray="8,5" />`);
+      }
+      parts.push(`<polygon data-layer="field-boundary" points="${plotBoundary(boundary)}" fill="#fde047" fill-opacity="0.13" stroke="#a16207" stroke-width="2" />`);
+      if (editingMetricBoundary && !window.GeoZigZagPhase2Workflow?.getGenerationState().busy) {
+        boundary.forEach(([x, y], i) => {
+          const isHl = state.highlightedBoundaryVertex === i;
+          const px = sx(x);
+          const py = sy(y);
+          if (isHl) {
+            parts.push(`<circle cx="${px}" cy="${py}" r="14" fill="none" stroke="#1764aa" stroke-width="2.5" stroke-dasharray="3,2" />`);
+          }
+          parts.push(
+            `<g class="metric-boundary-handle${isHl ? " highlighted" : ""}" data-index="${i}">` +
+            `<circle cx="${px}" cy="${py}" r="10" fill="${isHl ? "#1764aa" : "#fde047"}" stroke="${isHl ? "#fff" : "#713f12"}" stroke-width="2"><title>Move corner ${i + 1}</title></circle>` +
+            `<text x="${px}" y="${py + 3.5}" font-size="10" font-weight="800" fill="${isHl ? "#fff" : "#422006"}" text-anchor="middle" pointer-events="none">${i + 1}</text>` +
+            `</g>`
+          );
+        });
+      } else if (state.highlightedBoundaryVertex !== null && boundary[state.highlightedBoundaryVertex]) {
+        const idx = state.highlightedBoundaryVertex;
+        const [hx, hy] = boundary[idx];
+        const px = sx(hx);
+        const py = sy(hy);
+        parts.push(
+          `<g class="metric-boundary-highlight" pointer-events="none">` +
+          `<circle cx="${px}" cy="${py}" r="12" fill="rgba(23,100,170,.2)" stroke="#1764aa" stroke-width="2.5" />` +
+          `<text x="${px}" y="${py + 3.5}" font-size="10" font-weight="800" fill="#0f172a" text-anchor="middle">${idx + 1}</text>` +
+          `</g>`
+        );
+      }
+    }
+    svg.onclick = event => {
+      if (!pickingAnchor || hasGeographicEvidence() || event.target.closest(".metric-boundary-handle")) return;
+      const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse());
+      setAnchorPicking(false);
+      window.GeoZigZagPhase2Workflow.setAnchor([cx + (point.x - W / 2) / scale, cy - (point.y - H / 2) / scale]);
+    };
+    const onHoverMove = event => {
+      const handle = event.target.closest(".metric-boundary-handle");
+      boundaryEditor?.highlight(handle ? Number(handle.dataset.index) : null);
+    };
+    svg.onpointermove = onHoverMove;
+    svg.onpointerleave = () => {
+      if (!svg.onpointerup) boundaryEditor?.highlight(null);
+    };
+    svg.onpointerdown = event => {
+      const handle = event.target.closest(".metric-boundary-handle");
+      if (!handle || event.button !== 0) return;
+      const index = Number(handle.dataset.index);
+      boundaryEditor?.highlight(index);
+      const circle = handle.querySelector("circle");
+      const label = handle.querySelector("text");
+      const outline = svg.querySelector('[data-layer="field-boundary"]');
+      const screenToSvg = svg.getScreenCTM().inverse();
+      svg.setPointerCapture(event.pointerId);
+      svg.onpointermove = move => {
+        if (move.pointerId !== event.pointerId) return;
+        const point = new DOMPoint(move.clientX, move.clientY).matrixTransform(screenToSvg);
+        boundary[index] = [cx + (point.x - W / 2) / scale, cy - (point.y - H / 2) / scale];
+        circle?.setAttribute("cx", point.x);
+        circle?.setAttribute("cy", point.y);
+        if (label) {
+          label.setAttribute("x", point.x);
+          label.setAttribute("y", point.y + 3.5);
+        }
+        outline?.setAttribute("points", plotBoundary(boundary));
+      };
+      svg.onpointerup = up => {
+        if (up.pointerId !== event.pointerId) return;
+        svg.onpointerup = svg.onpointercancel = null;
+        svg.onpointermove = onHoverMove;
+        boundaryEditor?.highlight(null);
+        window.GeoZigZagSurvey.setFieldBoundary(boundary);
+      };
+      svg.onpointercancel = () => {
+        svg.onpointerup = svg.onpointercancel = null;
+        svg.onpointermove = onHoverMove;
+        boundaryEditor?.highlight(null);
+        renderSvgCanvas();
+      };
+    };
     svg.innerHTML = parts.join("");
     const scaleBar = $("metricScaleLabel");
     if (scaleBar) {
@@ -372,9 +576,13 @@
     } else if (acceptedMission && !canExportMission()) {
       setStatus("Review required", "Confirm the field information to generate and export a plan.", "warn");
     } else if (acceptedMission) {
-      setStatus("Mission ready (planning only)", `${hasGeographicEvidence() ? "Georeferenced" : "Local metric"} · execution disabled`, "ok");
+      setStatus(acceptedMission.field_extent_source === "operator" ? "Whole-field plan · reviewed dimensions" : "Mission ready (planning only)", `${hasGeographicEvidence() ? "Georeferenced" : "Local metric"} · execution disabled`, "ok");
     } else if (String(state.status).startsWith("ABSTAINED_")) {
-      setStatus(state.status, state.reason || "Planner abstained cleanly.", "warn");
+      const issue = describePlanningIssue(state.status, state.reason);
+      const detail = issue.rawReason && issue.rawReason !== issue.guidance
+        ? `${issue.guidance} (${issue.rawReason})`
+        : issue.guidance;
+      setStatus(issue.title, detail, "warn");
     } else if (state.status === "IDLE") {
       setStatus("No survey loaded", "Choose a Phase 2 run or load field_geometry.json.", "idle");
     } else if (geom && ["PLANNED", "PLAN_READY_EXECUTION_DISABLED", "GEOMETRY_READY"].includes(state.status)) {
@@ -410,10 +618,14 @@
         dl.download = `geozigzag_${geographic ? "wgs84" : "local"}_mission_${state.currentRunId || "custom"}.json`;
         dl.setAttribute("aria-disabled", "false");
         dl.removeAttribute("tabindex");
+        dl.title = "Download GeoZigZag mission JSON";
       } else {
         dl.removeAttribute("href");
         dl.setAttribute("aria-disabled", "true");
         dl.setAttribute("tabindex", "-1");
+        dl.title = state.pending
+          ? "Generate an updated mission to enable export."
+          : "Resolve parameter confirmations and generate a mission before exporting.";
       }
     }
   }
@@ -504,6 +716,7 @@
 
   function renderAll({ renderParameters = false } = {}) {
     renderSvgCanvas();
+    syncBoundaryEditor();
     renderMetricsAndStatus();
     if (renderParameters) window.GeoZigZagPhase2Workflow?.renderParameters();
     renderContractDiagnostics();
@@ -552,6 +765,16 @@
       state.currentRunId = runId;
       state.runData = data;
       state.geometryModel = data.geometry_model || null;
+      state.proposedBoundary = hasGeographicEvidence()
+        ? (data.field_boundary_wgs84?.length ? data.field_boundary_wgs84 :
+          data.mission_candidate?.polygon_wgs84 || data.experimental_mission_candidate?.polygon_wgs84)
+        : data.field_boundary_xy_m || data.experimental_mission_candidate?.polygon_xy_odom_m;
+      state.editedBoundary = null;
+      state.highlightedBoundaryVertex = null;
+      state.highlightedAnchor = false;
+      state.problemHighlight = null;
+      editingMetricBoundary = false;
+      setAnchorPicking(false);
       state.config = data.configuration || {};
       state.experimentalMissionCandidate = data.experimental_mission_candidate || null;
       state.showExperimentalMission = !data.mission_candidate && Boolean(state.experimentalMissionCandidate);
@@ -607,7 +830,7 @@
     return overrides;
   }
 
-  async function replanSurvey(parameterReview = null, localGeometryConfirmed = false) {
+  async function replanSurvey(parameterReview = null, localGeometryConfirmed = false, fieldExtentReviewed = false) {
     const token = loadToken;
     const revision = planning.getState().phase2.revision;
     const isStale = () => token !== loadToken || planning.getState().phase2.revision !== revision;
@@ -617,6 +840,11 @@
         ? { run_id: state.currentRunId, parameter_review: parameterReview, overrides: gatherOverrides() }
         : { geometry_model: state.geometryModel, config: state.config || {}, overrides: gatherOverrides() };
       if (localGeometryConfirmed) payload.local_geometry_confirmed = true;
+      if (fieldExtentReviewed) payload.field_extent_reviewed = true;
+      const boundaryKey = hasGeographicEvidence() ? "field_boundary_wgs84" : "field_boundary_xy_m";
+      if (state.editedBoundary && (parameterReview || localGeometryConfirmed)) {
+        payload[boundaryKey] = state.editedBoundary;
+      }
       const resp = await fetch("/api/phase2/plan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -631,6 +859,12 @@
       }
       state.status = data.status;
       state.reason = data.reason || "";
+      state.problemHighlight = String(data.status || "").startsWith("ABSTAINED_")
+        ? (describePlanningIssue(data.status, data.reason).highlight || { kind: "boundary" })
+        : null;
+      if (!payload[boundaryKey] && data[boundaryKey]) {
+        state.proposedBoundary = data[boundaryKey];
+      }
       planning.setMission("phase2", data.mission_candidate || null);
       state.pending = false;
       state.showExperimentalMission = false;
@@ -663,6 +897,13 @@
         planning.loadPhase2Run({ geometry_model: geom });
         state.pending = false;
         state.currentRunId = null;
+        state.proposedBoundary = null;
+        state.editedBoundary = null;
+        state.highlightedBoundaryVertex = null;
+        state.highlightedAnchor = false;
+        state.problemHighlight = null;
+        editingMetricBoundary = false;
+        setAnchorPicking(false);
         state.runData = null;
         $("surveyRunSelect").value = "";
         state.geometryModel = geom;
@@ -690,6 +931,11 @@
   }
 
   function bindSurveyEvents() {
+    $("surveyEditMetricBoundary").addEventListener("click", () => {
+      editingMetricBoundary = !editingMetricBoundary;
+      renderSvgCanvas();
+    });
+    $("surveyResetMetricBoundary").addEventListener("click", () => window.GeoZigZagSurvey.setFieldBoundary(null));
     if ($("surveyRunSelect")) $("surveyRunSelect").addEventListener("change", event => loadRunById(event.target.value));
     if ($("surveyFileInput")) $("surveyFileInput").addEventListener("change", event => {
       const f = event.target.files && event.target.files[0];
@@ -706,6 +952,7 @@
     loadRunsList,
     loadRunById,
     replanSurvey,
+    describePlanningIssue,
     getState: () => ({ ...state, missionCandidate: currentAcceptedMission() }),
     getRouteState: () => state.routeStatus,
     hasLocalEvidence: () => Boolean(state.currentRunId || state.geometryModel),
@@ -713,8 +960,47 @@
     canExportMission,
     hasGeographicEvidence,
     populateOverrideInputs,
+    laneAnchorInfo,
+    refreshGeometryEditor() { syncBoundaryEditor(); renderSvgCanvas(); },
+    highlightBoundaryRow(index) { boundaryEditor?.highlight(index); },
+    setHighlightedBoundaryVertex(index) {
+      const next = index === null || index === undefined ? null : Number(index);
+      if (state.highlightedBoundaryVertex === next) return;
+      state.highlightedBoundaryVertex = next;
+      if (!hasGeographicEvidence()) renderSvgCanvas();
+      window.dispatchEvent(new CustomEvent("geozigzag:surveyhighlight", {
+        detail: { vertex: state.highlightedBoundaryVertex, anchor: state.highlightedAnchor },
+      }));
+    },
+    setHighlightedAnchor(enabled) {
+      const next = Boolean(enabled);
+      if (state.highlightedAnchor === next) return;
+      state.highlightedAnchor = next;
+      if (!hasGeographicEvidence()) renderSvgCanvas();
+      window.dispatchEvent(new CustomEvent("geozigzag:surveyhighlight", {
+        detail: { vertex: state.highlightedBoundaryVertex, anchor: state.highlightedAnchor },
+      }));
+    },
+    isPickingAnchor: () => pickingAnchor,
+    toggleAnchorPick() { setAnchorPicking(!pickingAnchor); },
+    cancelAnchorPick() { setAnchorPicking(false); },
+    pickGeographicAnchor(point) {
+      setAnchorPicking(false);
+      window.GeoZigZagPhase2Workflow.setAnchor(
+        window.GeoZigZagCoordinates.projectWgs84(point, state.runData.geographic_reference.origin_wgs84),
+      );
+    },
+    setFieldBoundary(boundary) {
+      state.editedBoundary = boundary;
+      state.problemHighlight = null;
+      planning.markEdited("phase2");
+      this.markMissionPending();
+      syncBoundaryEditor();
+      window.GeoZigZagPhase2Workflow?.renderWorkflowState();
+    },
     markMissionPending() {
       state.pending = true;
+      state.problemHighlight = null;
       state.status = state.manifestStatus || "REVIEW_PENDING";
       if (state.runData) state.geometryModel = state.runData.geometry_model || null;
       renderSvgCanvas();

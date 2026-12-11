@@ -76,7 +76,7 @@
             </section>
             <section class="drawer-section">
               <div class="modal-section-head">
-                <span>Available points</span>
+                <span>Available points</span><button id="addWaypointCoordinates" class="secondary" type="button">Enter coordinates</button>
               </div>
               <p class="drawer-hint">Choose a point below, or close this panel and click the map to create a named point.</p>
               <div id="poiGrid" class="poi-grid"></div>
@@ -127,6 +127,13 @@
               <button id="fitBtn" class="secondary" type="button">Fit map</button>
               <button id="cancelGenerateBtn" class="secondary hidden" type="button">Cancel preview</button>
             </div>
+            <div id="surveyBoundaryControls" class="hidden">
+              <div class="route-actions">
+                <button id="surveyEditBoundary" class="secondary" type="button" aria-pressed="false" aria-describedby="surveyBoundaryHelp">Edit field boundary</button>
+                <button id="surveyResetBoundary" class="secondary hidden" type="button">Restore boundary</button>
+              </div>
+              <p id="surveyBoundaryHelp" class="compact-note" role="status"></p>
+            </div>
             <div id="manualDownloads" class="downloads">
               <a id="downloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">CSV</a>
               <a id="downloadYaml" class="download" role="link" aria-disabled="true" tabindex="-1">YAML</a>
@@ -159,6 +166,8 @@
         <div class="metric-topbar">
           <span class="metric-badge">Local metric view · metres</span>
           <span id="metricMissionState" class="mission-state-badge">Select a Phase 2 experiment</span>
+          <button id="surveyEditMetricBoundary" class="secondary hidden" type="button" aria-pressed="false">Edit field boundary</button>
+          <button id="surveyResetMetricBoundary" class="secondary hidden" type="button">Restore boundary</button>
           <span id="metricScaleLabel" class="metric-scale">Frame: odom</span>
         </div>
         <div class="metric-svg-wrap">
@@ -228,6 +237,7 @@
               <button id="phase2ProcessBtn" class="primary" type="button" disabled>Start processing</button>
               <button id="phase2CancelBtn" class="secondary danger" type="button" disabled>Cancel job</button>
             </div>
+            <p id="phase2ProcessHint" class="inline-status process-hint" role="status">Select and validate a recording in Step 1 to enable processing.</p>
             <div id="phase2JobStatus" class="job-status" role="status" aria-live="polite">No processing job selected.</div>
             <details id="phase2JobDiagnostics" class="hidden job-diagnostics">
               <summary>Processing log</summary>
@@ -240,6 +250,14 @@
             <div id="surveyConfirmations" class="survey-confirmations hidden"></div>
             <div id="phase2ProposalWarning" class="proposal-warning hidden" role="status"></div>
             <div id="surveyParamsList" class="parameter-review-list"><div class="empty-state">Open an experiment to review its six mandatory planning parameters.</div></div>
+            <div id="surveyManualExtent" class="survey-confirmations hidden">
+              <label class="parameter-confirm">
+                <input id="surveyConfirmFieldExtent" type="checkbox" aria-describedby="surveyManualExtentHelp">
+                Use reviewed dimensions for the whole field
+              </label>
+              <p id="surveyManualExtentHelp" class="compact-note">Confirm a rectangular field using the first lane midpoint, lane spacing, lane count, row length and free headland depth. The plan can extend beyond observed rows.</p>
+            </div>
+            <div id="surveyBoundaryCoordinates" class="hidden"></div>
             <div id="phase2ReviewGate" class="review-gate" role="status">Choose an experiment to check parameter readiness.</div>
             <button id="surveyResetOverridesBtn" class="secondary" type="button" disabled>Reset to saved values</button>
           </section>
@@ -283,16 +301,30 @@
                   <button class="secondary" id="perfectRectBtn" type="button">Make square</button>
                 </div>
                 <div class="corner-grid">
-                  <div class="corner-card active-corner" id="card-nw"><div class="corner-label"><span class="corner-dot"></span>NW</div><input id="nw_lat" type="text" aria-label="NW latitude" inputmode="decimal" value="42.614491711416974" placeholder="lat"><input id="nw_lon" type="text" aria-label="NW longitude" inputmode="decimal" value="-5.563585388952936" placeholder="lon"></div>
-                  <div class="corner-card" id="card-ne"><div class="corner-label"><span class="corner-dot"></span>NE</div><input id="ne_lat" type="text" aria-label="NE latitude" inputmode="decimal" value="42.61448202489248" placeholder="lat"><input id="ne_lon" type="text" aria-label="NE longitude" inputmode="decimal" value="-5.563453034080995" placeholder="lon"></div>
-                  <div class="corner-card" id="card-sw"><div class="corner-label"><span class="corner-dot"></span>SW</div><input id="sw_lat" type="text" aria-label="SW latitude" inputmode="decimal" value="42.61438408328242" placeholder="lat"><input id="sw_lon" type="text" aria-label="SW longitude" inputmode="decimal" value="-5.563612444921233" placeholder="lon"></div>
-                  <div class="corner-card" id="card-se"><div class="corner-label"><span class="corner-dot"></span>SE</div><input id="se_lat" type="text" aria-label="SE latitude" inputmode="decimal" value="42.61436524833972" placeholder="lat"><input id="se_lon" type="text" aria-label="SE longitude" inputmode="decimal" value="-5.563474971352587" placeholder="lon"></div>
+                  <div class="corner-card active-corner" id="card-nw"><div class="corner-label"><span class="corner-dot"></span>NW</div><input id="nw_lat" type="text" aria-label="NW latitude (WGS84 degrees)" inputmode="decimal" value="42.614491711416974" placeholder="lat"><input id="nw_lon" type="text" aria-label="NW longitude (WGS84 degrees)" inputmode="decimal" value="-5.563585388952936" placeholder="lon"></div>
+                  <div class="corner-card" id="card-ne"><div class="corner-label"><span class="corner-dot"></span>NE</div><input id="ne_lat" type="text" aria-label="NE latitude (WGS84 degrees)" inputmode="decimal" value="42.61448202489248" placeholder="lat"><input id="ne_lon" type="text" aria-label="NE longitude (WGS84 degrees)" inputmode="decimal" value="-5.563453034080995" placeholder="lon"></div>
+                  <div class="corner-card" id="card-sw"><div class="corner-label"><span class="corner-dot"></span>SW</div><input id="sw_lat" type="text" aria-label="SW latitude (WGS84 degrees)" inputmode="decimal" value="42.61438408328242" placeholder="lat"><input id="sw_lon" type="text" aria-label="SW longitude (WGS84 degrees)" inputmode="decimal" value="-5.563612444921233" placeholder="lon"></div>
+                  <div class="corner-card" id="card-se"><div class="corner-label"><span class="corner-dot"></span>SE</div><input id="se_lat" type="text" aria-label="SE latitude (WGS84 degrees)" inputmode="decimal" value="42.61436524833972" placeholder="lat"><input id="se_lon" type="text" aria-label="SE longitude (WGS84 degrees)" inputmode="decimal" value="-5.563474971352587" placeholder="lon"></div>
                 </div>
+                <p id="rectCornerStatus" class="compact-note coord-status hidden" role="status"></p>
+                <details id="rectCornersPanel" class="advanced-panel rect-bulk-panel">
+                  <summary>Corners bulk paste / restore</summary>
+                  <div class="advanced-body coord-bulk-body">
+                    <label for="rectBulkInput">Four rectangle corners (NW, NE, SE, SW)</label>
+                    <textarea id="rectBulkInput" rows="4" spellcheck="false" aria-label="Rectangle four corners WGS84 coordinates"></textarea>
+                    <div class="coord-bulk-actions">
+                      <button id="rectCopyCornersBtn" type="button" class="secondary coord-mini-btn">Copy corners</button>
+                      <button id="rectPasteCornersBtn" type="button" class="secondary coord-mini-btn">Paste &amp; apply</button>
+                      <button id="rectRestoreDefaultBtn" type="button" class="secondary coord-mini-btn">Restore default</button>
+                    </div>
+                    <p id="rectBulkStatus" class="compact-note coord-status" role="status"></p>
+                  </div>
+                </details>
                 <div class="rect-adjust-grid">
                   <div class="field"><label for="rectCenterNS">Center N-S</label><div class="slider-row"><input type="range" id="rectCenterNS" min="-50" max="50" step="0.1" value="0"><span class="slider-val" id="rectCenterNSLbl">0.0 m</span></div></div>
                   <div class="field"><label for="rectCenterEW">Center E-W</label><div class="slider-row"><input type="range" id="rectCenterEW" min="-50" max="50" step="0.1" value="0"><span class="slider-val" id="rectCenterEWLbl">0.0 m</span></div></div>
-                  <div class="field"><label for="rectHeight">Height</label><div class="slider-row"><input type="range" id="rectHeight" min="0.5" max="100" step="0.1" value="12"><span class="slider-val" id="rectHeightLbl">12.0 m</span></div></div>
-                  <div class="field"><label for="rectWidth">Width</label><div class="slider-row"><input type="range" id="rectWidth" min="0.5" max="100" step="0.1" value="12"><span class="slider-val" id="rectWidthLbl">12.0 m</span></div></div>
+                  <div class="field"><label for="rectHeight">Height</label><div class="slider-row"><input type="range" id="rectHeight" min="0.5" max="100" step="0.1" value="12"><input type="number" id="rectHeightNumber" min="0.5" max="5000" step="any" value="12" aria-label="Height (m)"></div></div>
+                  <div class="field"><label for="rectWidth">Width</label><div class="slider-row"><input type="range" id="rectWidth" min="0.5" max="100" step="0.1" value="12"><input type="number" id="rectWidthNumber" min="0.5" max="5000" step="any" value="12" aria-label="Width (m)"></div></div>
                 </div>
                 <details id="rectToolsPanel" class="advanced-panel">
                   <summary>Rectangle alignment</summary>
@@ -321,7 +353,7 @@
 
               <div id="polyFields" class="hidden">
                 <div class="poly-hint">Click map points, then close the polygon. Points remain draggable.</div>
-                <div id="polyVList">No vertices yet…</div>
+                <div id="manualFieldCoordinates"></div>
                 <div class="actions spaced-actions">
                   <button class="secondary danger" id="clearPolyBtn" type="button">Clear</button>
                   <button class="secondary" id="closePolyBtn" type="button">Close polygon</button>
@@ -411,6 +443,7 @@
                   <button id="cancelManualObstacleBtn" class="secondary" type="button">Cancel drawing</button>
                   <button id="clearManualObstacleBtn" class="secondary danger" type="button">Delete all zones</button>
                 </div>
+                <div id="manualZoneCoordinates" class="hidden"></div>
                 <div id="manualObstacleList" class="zone-list"></div>
               </div>
               <div id="publicSemanticTools" class="cache-tools">
@@ -578,6 +611,7 @@
 
 <script src="static/robot-coverage.js"></script>
 <script src="static/planning-state.js"></script>
+<script src="static/coordinate-editor.js"></script>
 <script src="static/phase2-survey.js"></script>
 <script src="static/phase2-workflow.js"></script>
 <script src="static/studio.js"></script>
