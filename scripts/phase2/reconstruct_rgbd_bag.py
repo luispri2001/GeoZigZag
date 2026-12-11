@@ -241,17 +241,29 @@ def ransac_line(sample, rng):
     directions = vectors[viable] / lengths[viable, None]
     xy = sample[:, :2]
     best = None
-    for anchor, direction in zip(candidates_a, directions):
-        distances = distance_to_line(xy, anchor, direction)
-        inliers = distances <= RANSAC_THRESHOLD_M
-        count = int(inliers.sum())
-        if count < 8:
+    # Keep temporary arrays bounded and use the same anchored arithmetic as
+    # distance_to_line. Inlier count dominates the other two score terms.
+    batch_size = 64
+    for start in range(0, len(directions), batch_size):
+        anchors = candidates_a[start:start + batch_size]
+        batch_directions = directions[start:start + batch_size]
+        distances = np.abs(
+            (xy[:, 0] - anchors[:, 0, None]) * batch_directions[:, 1, None]
+            - (xy[:, 1] - anchors[:, 1, None]) * batch_directions[:, 0, None]
+        )
+        masks = distances <= RANSAC_THRESHOLD_M
+        counts = np.count_nonzero(masks, axis=1)
+        count = int(counts.max())
+        if count < (8 if best is None else best[0][0]):
             continue
-        along = xy[inliers] @ direction
-        span = float(along.max() - along.min())
-        score = (count, span, -float(np.square(distances[inliers]).sum()))
-        if best is None or score > best[0]:
-            best = (score, inliers)
+        # Preserve sampled order, the scalar secondary scores, and first-wins ties.
+        for index in np.flatnonzero(counts == count):
+            inliers = masks[index]
+            along = xy[inliers] @ batch_directions[index]
+            span = float(along.max() - along.min())
+            score = (count, span, -float(np.square(distances[index, inliers]).sum()))
+            if best is None or score > best[0]:
+                best = (score, inliers)
     if best is None:
         return None
     inliers = best[1]
