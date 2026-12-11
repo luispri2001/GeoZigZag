@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 _IDENTITY_KEYS = ("device", "inode", "size", "mtime_ns", "ctime_ns")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -50,6 +52,24 @@ def assert_no_active_sqlite_journal(path: Path, *, stage: str) -> None:
                 f"Rosbag has nonempty SQLite {suffix[1:]} sidecar {stage}: {sidecar}; "
                 "close/checkpoint the recording before reconstruction."
             )
+
+
+def assert_sqlite_reader_file(storage_dir: Path, db3_path: Path) -> None:
+    """Bind the bag directory's ROS metadata to the single verified database."""
+    metadata = storage_dir / "metadata.yaml"
+    try:
+        info = yaml.safe_load(metadata.read_text(encoding="utf-8"))["rosbag2_bagfile_information"]
+        files = info["relative_file_paths"]
+        if (
+            info["storage_identifier"] == "sqlite3"
+            and isinstance(files, list)
+            and len(files) == 1
+            and (storage_dir / files[0]).resolve(strict=True) == db3_path.resolve(strict=True)
+        ):
+            return
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise RuntimeError(f"Unable to verify the SQLite reader target from {metadata}: {exc}") from exc
+    raise RuntimeError(f"SQLite reader metadata does not select the verified database: {db3_path}")
 
 
 def sha256_file_verified(path: Path) -> tuple[str, dict[str, int]]:

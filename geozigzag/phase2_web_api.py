@@ -487,6 +487,8 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
     manifest = _read_json_optional(run_dir / "manifest.json")
     if manifest is None:
         raise KeyError(f"Manifest unavailable for run_id: {run_id}")
+    if manifest.get("stages", {}).get("source_integrity", {}).get("status") == "FAIL":
+        raise ValueError("The source rosbag changed during processing. Its planning outputs are unavailable.")
     configuration = _read_json_optional(run_dir / "configuration.json")
     geometry_model = _read_json_optional(run_dir / "planning" / "field_geometry.json")
     mission_candidate = _read_json_optional(run_dir / "planning" / "mission_candidate.json")

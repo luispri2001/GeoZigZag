@@ -1,5 +1,6 @@
 """Regression tests for once-per-job rosbag digest handoff integrity."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -7,10 +8,13 @@ from pathlib import Path
 
 from geozigzag.phase2_bag_integrity import (
     assert_file_identity,
+    assert_sqlite_reader_file,
     file_identity,
     sha256_file_verified,
     validate_sha256,
 )
+
+from geozigzag.phase2_web_api import load_phase2_run
 
 
 class BagIntegrityTests(unittest.TestCase):
@@ -49,6 +53,37 @@ class BagIntegrityTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "nonempty SQLite wal"):
                 sha256_file_verified(bag)
+
+    def test_reader_metadata_must_select_the_verified_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            verified = root / "verified.db3"
+            other = root / "other.db3"
+            verified.touch()
+            other.touch()
+            metadata = root / "metadata.yaml"
+            for name in (verified.name, other.name):
+                metadata.write_text(json.dumps({
+                    "rosbag2_bagfile_information": {
+                        "storage_identifier": "sqlite3", "relative_file_paths": [name],
+                    },
+                }), encoding="utf-8")
+                if name == verified.name:
+                    assert_sqlite_reader_file(root, verified)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "does not select"):
+                        assert_sqlite_reader_file(root, verified)
+
+    def test_source_integrity_failure_blocks_web_planning_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory)
+            run = runs / "survey" / "test-run"
+            run.mkdir(parents=True)
+            (run / "manifest.json").write_text(json.dumps({
+                "status": "FAILED", "stages": {"source_integrity": {"status": "FAIL"}},
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "source rosbag changed"):
+                load_phase2_run(runs, "survey__test-run")
 
     def test_verified_hash_rejects_replaced_path(self):
         with tempfile.TemporaryDirectory() as directory:

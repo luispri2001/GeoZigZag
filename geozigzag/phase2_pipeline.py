@@ -31,7 +31,12 @@ from .phase2_contracts import (
     sha256_file,
     write_json_new,
 )
-from .phase2_bag_integrity import assert_file_identity, sha256_file_verified, validate_sha256
+from .phase2_bag_integrity import (
+    assert_file_identity,
+    assert_sqlite_reader_file,
+    sha256_file_verified,
+    validate_sha256,
+)
 from .phase2_execution import (
     _assert_loopback_port_free,
     _execute_gazebo,
@@ -1445,6 +1450,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         source_bag = Path(config["source"]["rosbag"]).expanduser().resolve(strict=True)
         db3_path = _db3_for_bag(source_bag)
+        storage_dir = source_bag.parent if source_bag.is_file() else source_bag
+        assert_sqlite_reader_file(storage_dir, db3_path)
         source_db3_sha, source_db3_identity = sha256_file_verified(db3_path)
         expected_db3_sha = config["source"].get("expected_db3_sha256")
         if expected_db3_sha:
@@ -1596,6 +1603,8 @@ def main(argv: list[str] | None = None) -> int:
             }
 
             if args.execute:
+                assert_file_identity(db3_path, source_db3_identity, stage="before execution")
+                assert_sqlite_reader_file(storage_dir, db3_path)
                 execution_result = _execute_gazebo(
                     root=root,
                     run_dir=run_dir,
@@ -1623,7 +1632,8 @@ def main(argv: list[str] | None = None) -> int:
         if db3_path is not None and source_db3_identity is not None:
             try:
                 assert_file_identity(db3_path, source_db3_identity, stage="before final manifest")
-            except Exception as integrity_error:
+                assert_sqlite_reader_file(storage_dir, db3_path)
+            except (OSError, RuntimeError) as integrity_error:
                 manifest["status"] = "FAILED"
                 manifest["error"] = {
                     "type": type(integrity_error).__name__,

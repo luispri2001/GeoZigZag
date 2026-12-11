@@ -133,6 +133,7 @@ PROTECTED_OUTPUT_DIRS = (
 from geozigzag.field_survey import SurveyDataset, TimedRobotPose, WallSegmentObservation
 from geozigzag.phase2_bag_integrity import (
     assert_file_identity,
+    assert_sqlite_reader_file,
     sha256_file_verified,
     validate_sha256,
 )
@@ -168,6 +169,7 @@ def _resolve_bag_and_output():
         bag_db3 = db3_files[0]
     bag_db3 = bag_db3.resolve(strict=True)
     bag_storage_uri = bag.parent if bag.is_file() else bag
+    assert_sqlite_reader_file(bag_storage_uri, bag_db3)
     expected_sha = os.environ.get("GEOZIGZAG_EXPECTED_BAG_SHA256")
     if expected_sha:
         try:
@@ -1038,6 +1040,7 @@ def main():
         )
 
     assert_file_identity(bag_db3, input_bag_identity, stage="after metadata pass")
+    assert_sqlite_reader_file(bag_storage_uri, bag_db3)
     static_to_apply, tf_conflicts = resolve_tf_static_dynamic_conflicts(static_tf_deferred, dynamic_tf_edges)
     for transform in static_to_apply:
         tf_buffer.set_transform_static(transform, "offline_recorded_bag")
@@ -1474,6 +1477,7 @@ def main():
         counts["unexpected_depth_message_count"] = depth_index
 
     assert_file_identity(bag_db3, input_bag_identity, stage="after RGB-D pass")
+    assert_sqlite_reader_file(bag_storage_uri, bag_db3)
 
     # Freeze bag-derived observations before running the estimator.
     obs_path = out_dir / "observations.jsonl"
