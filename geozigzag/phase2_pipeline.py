@@ -338,6 +338,13 @@ def compare_regression_mission(
 
 def _reconstruction_environment(env: dict[str, str], config: dict[str, Any]) -> None:
     """Propagate optional reconstruction/segmentation settings to the RGB-D adapter."""
+    # The adapter repeatedly fits small matrices. Set the child environment before
+    # NumPy/SciPy/OpenCV load their native runtimes to avoid oversubscribing the host.
+    for name in (
+        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS", "OPENCV_NUM_THREADS",
+    ):
+        env[name] = "1"
     recon = config.get("reconstruction", {})
     source = config.get("source", {})
     if recon.get("coordinate_frame"):

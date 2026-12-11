@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from geozigzag.phase2_pipeline import (
+    _reconstruction_environment,
     _run_interactive_controller,
     build_execution_mission,
     compare_regression_mission,
@@ -483,6 +484,19 @@ class Phase2PipelineEntryConnectionTests(unittest.TestCase):
 
 class Phase2PipelineEntryPointTests(unittest.TestCase):
     """Integration coverage for the single pipeline entry point."""
+
+    def test_reconstruction_environment_caps_native_threads_before_spawn(self):
+        names = (
+            "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS", "OPENCV_NUM_THREADS",
+        )
+        env = dict.fromkeys(names, "24")
+        env["ROS_LOCALHOST_ONLY"] = "1"
+
+        _reconstruction_environment(env, {})
+
+        self.assertEqual([env[name] for name in names], ["1"] * len(names))
+        self.assertEqual(env["ROS_LOCALHOST_ONLY"], "1")
 
     def _config(self, tmp_path, *, rosbag):
         config = json.loads(
