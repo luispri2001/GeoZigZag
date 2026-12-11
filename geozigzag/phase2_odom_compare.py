@@ -361,6 +361,8 @@ def compare_odometry_streams(
         if t in topic_types
     }
     msg_classes = {t: get_message(topic_types[t]) for t in target_topics}
+    if target_topics:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=sorted(target_topics)))
 
     while reader.has_next():
         topic, raw, _bag_ns = reader.read_next()

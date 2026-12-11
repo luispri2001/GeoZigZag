@@ -120,6 +120,7 @@ def resolve_antenna_lever_arm_from_bag(
         }
 
     tf_cls = get_message(types[tf_static_topic])
+    reader.set_filter(rosbag2_py.StorageFilter(topics=[tf_static_topic]))
     edges: dict[tuple[str, str], np.ndarray] = {}
     while reader.has_next():
         topic, raw, _ = reader.read_next()
@@ -203,6 +204,10 @@ def audit_existing_map_odom_tf(
     static_map_edges: list[str] = []
     tf_cls = get_message(types[tf_topic]) if tf_topic in types else None
     tf_static_cls = get_message(types[tf_static_topic]) if tf_static_topic in types else None
+
+    tf_topics = sorted(topic for topic in (tf_topic, tf_static_topic) if topic in types)
+    if tf_topics:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=tf_topics))
 
     if tf_cls or tf_static_cls:
         while reader.has_next():

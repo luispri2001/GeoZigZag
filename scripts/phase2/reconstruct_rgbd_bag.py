@@ -185,6 +185,13 @@ def make_reader(bag_storage_uri):
     )
     return reader
 
+
+def filter_reader_topics(reader, topic_types, topics):
+    """Restrict an opened rosbag reader to topics present in its metadata."""
+    selected = sorted({topic for topic in topics if topic in topic_types})
+    if selected:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=selected))
+
 def header_ns(header):
     return int(header.stamp.sec) * 1_000_000_000 + int(header.stamp.nanosec)
 
@@ -896,6 +903,13 @@ def main():
     for required_topic in required:
         if required_topic not in topic_types:
             raise RuntimeError(f"Required topic missing from rosbag: {required_topic}")
+    # Keep TF/calibration/pose inputs in pass one; images are only needed in pass two.
+    pass_one_topics = [TF_STATIC_TOPIC, ODOM_TOPIC, RGB_INFO_TOPIC, DEPTH_INFO_TOPIC]
+    if TF_TOPIC in topic_types:
+        pass_one_topics.append(TF_TOPIC)
+    if IMU_TOPIC in topic_types:
+        pass_one_topics.append(IMU_TOPIC)
+    filter_reader_topics(reader, topic_types, pass_one_topics)
     tf_cls = get_message(topic_types[TF_TOPIC]) if TF_TOPIC in topic_types else None
     tf_static_cls = get_message(topic_types[TF_STATIC_TOPIC])
     odom_cls = get_message(topic_types[ODOM_TOPIC])
@@ -1163,6 +1177,7 @@ def main():
 
     # Second offline pass: pair only RGB/depth messages and process their recorded pixels.
     reader = make_reader(bag_storage_uri)
+    filter_reader_topics(reader, topic_types, [RGB_TOPIC, DEPTH_TOPIC])
     rgb_type = get_message(topic_types[RGB_TOPIC])
     depth_type = get_message(topic_types[DEPTH_TOPIC])
     pending = {}

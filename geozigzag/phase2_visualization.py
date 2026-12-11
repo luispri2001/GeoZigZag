@@ -340,6 +340,9 @@ def render_sample_rgbd_panels(
     tol_ns = max(0, int(sync_tolerance_ns))
     # Determine the <= max_panels target timestamps without retaining Image payloads in RAM.
     if not target_stamps_ns:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=sorted(
+            t for t in (rgb_topic, depth_topic) if t in types
+        )))
         rgb_stamps: list[int] = []
         depth_stamps: list[int] = []
         while reader.has_next():
@@ -382,6 +385,9 @@ def render_sample_rgbd_panels(
         target_rgb_set = {t_target for _, t_target in selected_targets}
         target_depth_set = set()
         target_stamp_list = sorted(target_rgb_set)
+
+    # Rendering needs calibration and TF in addition to the selected image streams.
+    reader.set_filter(rosbag2_py.StorageFilter(topics=sorted(needed)))
 
     tf_buffer = Buffer(cache_time=Duration(seconds=3600.0))
     static_tf_deferred: list[Any] = []

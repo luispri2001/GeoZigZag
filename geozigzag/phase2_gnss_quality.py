@@ -400,6 +400,9 @@ def ingest_gnss_from_bag(
         if topic in bag_types:
             topic_to_key[topic] = key
 
+    if topic_to_key:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=sorted(topic_to_key)))
+
     msg_classes: dict[str, Any] = {}
     missing_message_types: dict[str, str] = {}
     for topic, key in topic_to_key.items():
