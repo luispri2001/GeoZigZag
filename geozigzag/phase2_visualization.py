@@ -211,6 +211,30 @@ def render_topdown_reconstruction(
             mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
             ax.annotate(f"W{w['wall_index']} ({w['offset_m']:.2f}m)", (mx, my), fontsize=8, color="#7f1d1d", xytext=(4, 4), textcoords="offset points")
 
+        for obs_idx, obs in enumerate(geom.get("excluded_obstacle_structures") or []):
+            ends = obs.get("endpoints_xy_odom_m") or []
+            if len(ends) == 2:
+                (ox0, oy0), (ox1, oy1) = ends
+                ax.plot(
+                    [ox0, ox1], [oy0, oy1],
+                    color="#d97706",
+                    linestyle="--",
+                    linewidth=2.5,
+                    zorder=6,
+                    label="Excluded obstacle structure (kept for clearance)" if obs_idx == 0 else None,
+                )
+                ax.scatter([ox0, ox1], [oy0, oy1], color="#b45309", marker="x", s=55, linewidths=2.0, zorder=7)
+                omx, omy = (ox0 + ox1) / 2.0, (oy0 + oy1) / 2.0
+                ax.annotate(
+                    f"OBS{obs_idx} ({float(obs.get('offset_m', 0.0)):.2f}m)",
+                    (omx, omy),
+                    fontsize=8,
+                    fontweight="bold",
+                    color="#92400e",
+                    xytext=(4, -10),
+                    textcoords="offset points",
+                )
+
     mission = field_result.get("mission_candidate") or field_result.get("experimental_mission_candidate")
     if mission:
         for idx, path in enumerate(mission.get("row_paths_odom_m", [])):
@@ -228,9 +252,15 @@ def render_topdown_reconstruction(
             ax.scatter(wx, wy, color="#15803d", s=22, zorder=8)
             ax.scatter([wx[0]], [wy[0]], color="#22c55e", edgecolor="#052e16", s=70, zorder=9, label="Mission start")
 
-    ax.set_title("GeoZigZag Phase 2 — Top-Down (Cenital) Metric Reconstruction & Route", fontsize=12, fontweight="bold")
-    ax.set_xlabel(f"Local {frame_processing.get('odom_frame', 'odom')} X (m)")
-    ax.set_ylabel(f"Local {frame_processing.get('odom_frame', 'odom')} Y (m)")
+    coord_frame = str(frame_processing.get("odom_frame", "odom"))
+    if coord_frame == "local_enu":
+        ax.set_title("GeoZigZag Phase 2 — Top-Down (Cenital) Georeferenced ENU Reconstruction & Route", fontsize=12, fontweight="bold")
+        ax.set_xlabel("Local ENU East (m)")
+        ax.set_ylabel("Local ENU North (m)")
+    else:
+        ax.set_title("GeoZigZag Phase 2 — Top-Down (Cenital) Metric Reconstruction & Route", fontsize=12, fontweight="bold")
+        ax.set_xlabel(f"Local {coord_frame} X (m)")
+        ax.set_ylabel(f"Local {coord_frame} Y (m)")
     ax.axis("equal")
     ax.grid(True, alpha=0.3)
     handles, labels = ax.get_legend_handles_labels()

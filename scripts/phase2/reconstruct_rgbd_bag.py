@@ -39,9 +39,52 @@ DEPTH_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_DEPTH", "/wildboar_sim/camera/dept
 RGB_INFO_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_RGB_INFO", "/wildboar_sim/camera/rgb/camera_info")
 DEPTH_INFO_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_DEPTH_INFO", "/wildboar_sim/camera/depth/camera_info")
 ODOM_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_ODOM", "/wildboar_sim/odom")
+IMU_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_IMU", "/wildboar2/imu")
 ODOM_SOURCE = os.environ.get("GEOZIGZAG_ODOM_SOURCE", "tf").strip().lower()
 ODOM_INTERP_MAX_GAP_NS = int(os.environ.get("GEOZIGZAG_ODOM_INTERP_MAX_GAP_NS", "100000000"))
+ODOM_ALIGN_TO_TF = os.environ.get("GEOZIGZAG_ODOM_ALIGN_TO_TF", "1").strip().lower() not in {"0", "false", "no"}
+MAX_ATTITUDE_TILT_DEG = float(os.environ.get("GEOZIGZAG_MAX_ATTITUDE_TILT_DEG", "35.0"))
 RUN_PRELIMINARY_ESTIMATOR = os.environ.get("GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def _quat_valid_and_normalized(q_xyzw) -> tuple[float, float, float, float] | None:
+    try:
+        vals = [float(v) for v in q_xyzw]
+    except (TypeError, ValueError):
+        return None
+    if len(vals) != 4 or not all(math.isfinite(v) for v in vals):
+        return None
+    norm = math.sqrt(sum(v * v for v in vals))
+    if not (0.5 <= norm <= 1.5):
+        return None
+    return tuple(v / norm for v in vals)
+
+
+def _compute_planar_se2_z_align(
+    mat_tf_child: np.ndarray,
+    mat_odom_child: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Compute planar SE(2)+Z transform aligning native odom to TF without introducing roll/pitch."""
+    yaw_tf = float(Rotation.from_matrix(mat_tf_child[:3, :3]).as_euler("xyz")[2])
+    yaw_odom = float(Rotation.from_matrix(mat_odom_child[:3, :3]).as_euler("xyz")[2])
+    dpsi = float(np.arctan2(np.sin(yaw_tf - yaw_odom), np.cos(yaw_tf - yaw_odom)))
+    c = float(np.cos(dpsi))
+    s = float(np.sin(dpsi))
+    ox, oy, oz = float(mat_odom_child[0, 3]), float(mat_odom_child[1, 3]), float(mat_odom_child[2, 3])
+    tx_tf, ty_tf, tz_tf = float(mat_tf_child[0, 3]), float(mat_tf_child[1, 3]), float(mat_tf_child[2, 3])
+    tx = tx_tf - (c * ox - s * oy)
+    ty = ty_tf - (s * ox + c * oy)
+    tz = tz_tf - oz
+    mat_align = np.array(
+        [
+            [c, -s, 0.0, tx],
+            [s, c, 0.0, ty],
+            [0.0, 0.0, 1.0, tz],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    return mat_align, dpsi
 TF_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_TF", "/tf")
 TF_STATIC_TOPIC = os.environ.get("GEOZIGZAG_TOPIC_TF_STATIC", "/tf_static")
 ODOM_FRAME = os.environ.get("GEOZIGZAG_ODOM_FRAME", "odom")
@@ -856,16 +899,20 @@ def main():
     tf_cls = get_message(topic_types[TF_TOPIC]) if TF_TOPIC in topic_types else None
     tf_static_cls = get_message(topic_types[TF_STATIC_TOPIC])
     odom_cls = get_message(topic_types[ODOM_TOPIC])
+    imu_cls = get_message(topic_types[IMU_TOPIC]) if IMU_TOPIC in topic_types else None
     rgb_info_cls = get_message(topic_types[RGB_INFO_TOPIC])
     depth_info_cls = get_message(topic_types[DEPTH_INFO_TOPIC])
     tf_buffer = Buffer(cache_time=Duration(seconds=TF_CACHE_SECONDS))
     poses = []
     odom_samples = []
+    imu_samples = []
     odom_child_counts = Counter()
     tf_counts = Counter()
     dynamic_tf_edges = {}
     static_tf_deferred = []
     odom_frame_pairs = Counter()
+    invalid_odom_samples = 0
+    invalid_imu_samples = 0
     camera_info_by_topic = {RGB_INFO_TOPIC: {}, DEPTH_INFO_TOPIC: {}}
     camera_info_counts = Counter()
     while reader.has_next():
@@ -889,26 +936,43 @@ def main():
             msg = deserialize_message(raw, odom_cls)
             f_id = str(msg.header.frame_id)
             c_id = str(msg.child_frame_id)
-            odom_frame_pairs[(f_id, c_id)] += 1
-            odom_child_counts[c_id] += 1
             p = msg.pose.pose.position
             q = msg.pose.pose.orientation
+            px, py, pz = float(p.x), float(p.y), float(p.z)
+            q_normed = _quat_valid_and_normalized((q.x, q.y, q.z, q.w))
+            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)) or q_normed is None:
+                invalid_odom_samples += 1
+                continue
+            odom_frame_pairs[(f_id, c_id)] += 1
+            odom_child_counts[c_id] += 1
             stamp_ns = header_ns(msg.header)
+            qx, qy, qz, qw = q_normed
             yaw = math.atan2(
-                2.0 * (q.w * q.z + q.x * q.y),
-                1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+                2.0 * (qw * qz + qx * qy),
+                1.0 - 2.0 * (qy * qy + qz * qz),
             )
             poses.append(TimedRobotPose(
                 timestamp_ns=stamp_ns,
-                position_enu_m=(float(p.x), float(p.y)),
+                position_enu_m=(px, py),
                 heading_rad=yaw,
             ))
             odom_samples.append((
                 stamp_ns,
-                (float(p.x), float(p.y), float(p.z)),
-                (float(q.x), float(q.y), float(q.z), float(q.w)),
+                (px, py, pz),
+                q_normed,
                 c_id,
             ))
+        elif topic == IMU_TOPIC and imu_cls is not None:
+            msg = deserialize_message(raw, imu_cls)
+            cov0 = float(msg.orientation_covariance[0]) if len(msg.orientation_covariance) > 0 else 0.0
+            if cov0 == -1.0:
+                continue
+            q = msg.orientation
+            q_normed = _quat_valid_and_normalized((q.x, q.y, q.z, q.w))
+            if q_normed is None:
+                invalid_imu_samples += 1
+                continue
+            imu_samples.append((header_ns(msg.header), q_normed, str(msg.header.frame_id)))
         elif topic == RGB_INFO_TOPIC:
             record = camera_info_record(deserialize_message(raw, rgb_info_cls))
             camera_info_by_topic[RGB_INFO_TOPIC][record["header_ns"]] = record
@@ -917,6 +981,12 @@ def main():
             record = camera_info_record(deserialize_message(raw, depth_info_cls))
             camera_info_by_topic[DEPTH_INFO_TOPIC][record["header_ns"]] = record
             camera_info_counts[DEPTH_INFO_TOPIC] += 1
+
+    if ODOM_SOURCE != "tf" and len(odom_frame_pairs) > 1:
+        raise RuntimeError(
+            f"{ODOM_TOPIC} contains heterogeneous (frame_id, child_frame_id) pairs "
+            f"{[(f, c) for (f, c) in sorted(odom_frame_pairs)]}; refusing ambiguous stream interpolation."
+        )
 
     static_to_apply, tf_conflicts = resolve_tf_static_dynamic_conflicts(static_tf_deferred, dynamic_tf_edges)
     for transform in static_to_apply:
@@ -955,14 +1025,90 @@ def main():
     depth_info_stamps = sorted(camera_info_by_topic[DEPTH_INFO_TOPIC])
     odom_samples.sort(key=lambda item: item[0])
     odom_stamps = [item[0] for item in odom_samples]
+    imu_samples.sort(key=lambda item: item[0])
+    imu_stamps = [item[0] for item in imu_samples]
+    dominant_odom_parent_frame = (
+        max(odom_frame_pairs.items(), key=lambda kv: kv[1])[0][0]
+        if odom_frame_pairs
+        else ""
+    )
     dominant_odom_child_frame = odom_child_counts.most_common(1)[0][0] if odom_child_counts else ""
     static_extrinsic_cache = {}
+    base_rot_cache = {}
+    _rep103_optical_rot = Rotation.from_euler("xyz", [-90.0, 0.0, -90.0], degrees=True).as_matrix()
+
+    def _rot_base_to_sensor(sensor_frame: str, default_rot: np.ndarray) -> np.ndarray:
+        if not sensor_frame:
+            return default_rot
+        cached = base_rot_cache.get(sensor_frame)
+        if cached is not None:
+            return cached
+        resolved = default_rot
+        for base_cand in ("base_link", "base_footprint", dominant_odom_child_frame):
+            if not base_cand:
+                continue
+            try:
+                tr = tf_buffer.lookup_transform(base_cand, sensor_frame, Time(seconds=0))
+                resolved = _transform_stamped_to_matrix(tr)[:3, :3]
+                break
+            except Exception:
+                continue
+        base_rot_cache[sensor_frame] = resolved
+        return resolved
+
+    def _imu_tilt_at_deg(target_ns: int, max_dt_ns: int = 250_000_000) -> float | None:
+        if not imu_stamps:
+            return None
+        pos = bisect.bisect_left(imu_stamps, target_ns)
+        best = None
+        best_dt = max_dt_ns + 1
+        for k in (pos - 1, pos):
+            if 0 <= k < len(imu_stamps):
+                dt = abs(imu_stamps[k] - target_ns)
+                if dt < best_dt:
+                    best_dt = dt
+                    best = imu_samples[k]
+        if best is None:
+            return None
+        _, q_imu, imu_frame = best
+        r_world_imu = Rotation.from_quat(list(q_imu)).as_matrix()
+        r_base_imu = _rot_base_to_sensor(imu_frame, np.eye(3, dtype=np.float64))
+        r_world_base = r_world_imu @ r_base_imu.T
+        cos_tilt = max(-1.0, min(1.0, float(r_world_base[2, 2])))
+        return float(math.degrees(math.acos(cos_tilt)))
+
     odom_align_state = {
         "matrix": None,
         "aligned_to_tf": False,
         "stamp_ns": None,
         "translation_m": None,
+        "yaw_rad": None,
     }
+    if ODOM_SOURCE != "tf" and ODOM_ALIGN_TO_TF and odom_samples and dominant_odom_child_frame:
+        for sample_ts, sample_xyz, sample_q, sample_child in odom_samples:
+            align_child = sample_child or dominant_odom_child_frame
+            if not align_child:
+                continue
+            try:
+                tf_ref = tf_buffer.lookup_transform(
+                    ODOM_FRAME,
+                    align_child,
+                    Time(nanoseconds=int(sample_ts)),
+                    timeout=Duration(nanoseconds=0),
+                )
+            except Exception:
+                continue
+            mat_tf_child = _transform_stamped_to_matrix(tf_ref)
+            mat_odom_child = np.eye(4, dtype=np.float64)
+            mat_odom_child[:3, :3] = Rotation.from_quat(list(sample_q)).as_matrix()
+            mat_odom_child[:3, 3] = list(sample_xyz)
+            mat_align, align_yaw = _compute_planar_se2_z_align(mat_tf_child, mat_odom_child)
+            odom_align_state["matrix"] = mat_align
+            odom_align_state["aligned_to_tf"] = True
+            odom_align_state["stamp_ns"] = int(sample_ts)
+            odom_align_state["translation_m"] = [float(v) for v in mat_align[:3, 3]]
+            odom_align_state["yaw_rad"] = float(align_yaw)
+            break
 
     def _lookup_camera_transform(stamp_ns, rgb_frame_id):
         if ODOM_SOURCE == "tf":
@@ -1010,20 +1156,6 @@ def main():
         mat_odom_child = np.eye(4, dtype=np.float64)
         mat_odom_child[:3, :3] = r_interp.as_matrix()
         mat_odom_child[:3, 3] = list(xyz)
-        if odom_align_state["matrix"] is None:
-            try:
-                tf_ref = tf_buffer.lookup_transform(
-                    ODOM_FRAME, child_frame,
-                    Time(nanoseconds=stamp_ns), timeout=Duration(nanoseconds=0),
-                )
-                mat_tf_child = _transform_stamped_to_matrix(tf_ref)
-                mat_align = mat_tf_child @ np.linalg.inv(mat_odom_child)
-                odom_align_state["matrix"] = mat_align
-                odom_align_state["aligned_to_tf"] = True
-                odom_align_state["stamp_ns"] = int(stamp_ns)
-                odom_align_state["translation_m"] = [float(v) for v in mat_align[:3, 3]]
-            except Exception:
-                pass
         align_mat = odom_align_state["matrix"] if odom_align_state["matrix"] is not None else np.eye(4, dtype=np.float64)
         mat_odom_opt = align_mat @ mat_odom_child @ mat_child_opt
         q_opt = Rotation.from_matrix(mat_odom_opt[:3, :3]).as_quat()
@@ -1041,6 +1173,10 @@ def main():
     frame_records = []
     endpoint_records = []
     counts = Counter()
+    if invalid_odom_samples:
+        counts["dropped_invalid_odom_samples"] = invalid_odom_samples
+    if invalid_imu_samples:
+        counts["dropped_invalid_imu_samples"] = invalid_imu_samples
     endpoint_class_counts = Counter()
     visualization_class_counts = Counter()
     rgb_encodings = Counter()
@@ -1100,10 +1236,36 @@ def main():
                 "reason": str(exc).splitlines()[0], "bag_receive_skew_ns": bag_skew_ns,
             })
             return
+
+        tq = transform.transform.rotation
+        r_odom_opt = Rotation.from_quat([float(tq.x), float(tq.y), float(tq.z), float(tq.w)]).as_matrix()
+        r_base_opt = _rot_base_to_sensor(str(rgb_msg.header.frame_id), _rep103_optical_rot)
+        r_body = r_odom_opt @ r_base_opt.T
+        cam_tilt_deg = float(math.degrees(math.acos(max(-1.0, min(1.0, float(r_body[2, 2]))))))
+        imu_tilt_deg = _imu_tilt_at_deg(t)
+        if MAX_ATTITUDE_TILT_DEG > 0.0 and (
+            cam_tilt_deg > MAX_ATTITUDE_TILT_DEG
+            or (imu_tilt_deg is not None and imu_tilt_deg > MAX_ATTITUDE_TILT_DEG)
+        ):
+            counts["dropped_extreme_attitude_tilt"] += 1
+            frame_records.append({
+                "frame_index": frame_index,
+                "stamp_ns": t,
+                "status": "dropped_extreme_attitude_tilt",
+                "camera_tilt_deg": cam_tilt_deg,
+                "imu_tilt_deg": imu_tilt_deg,
+                "max_attitude_tilt_deg": MAX_ATTITUDE_TILT_DEG,
+                "bag_receive_skew_ns": bag_skew_ns,
+            })
+            return
+
         result = process_pair(frame_index, rgb_msg, depth_msg, transform, rgb_info_frame)
         stats = result["stats"]
         stats["bag_receive_skew_ns_rgb_minus_depth"] = bag_skew_ns
         stats["line_count"] = len(result["clusters"])
+        stats["camera_tilt_deg"] = cam_tilt_deg
+        if imu_tilt_deg is not None:
+            stats["imu_tilt_deg"] = imu_tilt_deg
         frame_records.append(stats)
         counts["tf_resolved_frames"] += 1
         counts["frames_with_orange"] += int(stats["mask_pixels"] > 0)
@@ -1282,11 +1444,46 @@ def main():
         "odom_frame": ODOM_FRAME,
         "odom_source": ODOM_SOURCE,
         "odom_topic": ODOM_TOPIC,
+        "odom_parent_frame_id": dominant_odom_parent_frame or None,
         "odom_child_frame_id": dominant_odom_child_frame or None,
         "odom_interp_max_gap_ns": ODOM_INTERP_MAX_GAP_NS,
+        "max_attitude_tilt_deg": MAX_ATTITUDE_TILT_DEG,
         "odom_origin_aligned_to_tf": odom_align_state["aligned_to_tf"],
         "odom_align_stamp_ns": odom_align_state["stamp_ns"],
         "odom_align_translation_m": odom_align_state["translation_m"],
+        "odom_align_yaw_rad": odom_align_state["yaw_rad"],
+        "odom_align_yaw_deg": float(np.degrees(odom_align_state["yaw_rad"])) if odom_align_state["yaw_rad"] is not None else None,
+        "odom_align_matrix_4x4": (
+            [[float(v) for v in row] for row in odom_align_state["matrix"]]
+            if odom_align_state["matrix"] is not None
+            else None
+        ),
+        "native_to_observation_se2": (
+            {
+                "dpsi_rad": float(odom_align_state["yaw_rad"]),
+                "tx_m": float(odom_align_state["translation_m"][0]),
+                "ty_m": float(odom_align_state["translation_m"][1]),
+                "tz_m": float(odom_align_state["translation_m"][2]),
+            }
+            if odom_align_state["aligned_to_tf"]
+            and odom_align_state["yaw_rad"] is not None
+            and odom_align_state["translation_m"] is not None
+            else None
+        ),
+        "observation_frame_provenance": {
+            "frame_kind": (
+                "tf_aligned_local_odom"
+                if odom_align_state["aligned_to_tf"]
+                else ("tf_local_odom" if ODOM_SOURCE == "tf" else "native_odom")
+            ),
+            "odom_source": ODOM_SOURCE,
+            "odom_topic": ODOM_TOPIC,
+            "odom_parent_frame_id": dominant_odom_parent_frame or None,
+            "odom_child_frame_id": dominant_odom_child_frame or None,
+            "aligned_to_tf_at_first_pose": bool(odom_align_state["aligned_to_tf"]),
+            "align_mode": "planar_se2_z" if odom_align_state["aligned_to_tf"] else "identity",
+            "transform_applied_count": 0,
+        },
         "segmentation_mode": SEGMENTATION_MODE,
         "rgb_encodings": dict(rgb_encodings),
         "depth_encodings": dict(depth_encodings),

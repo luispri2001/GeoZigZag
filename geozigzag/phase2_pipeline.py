@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 import math
 import os
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -346,6 +348,8 @@ def _reconstruction_environment(env: dict[str, str], config: dict[str, Any]) -> 
         env["GEOZIGZAG_RGBD_SYNC_TOLERANCE_NS"] = str(int(recon["rgbd_sync_tolerance_ns"]))
     if recon.get("camera_info_tolerance_ns") is not None:
         env["GEOZIGZAG_CAMERA_INFO_TOLERANCE_NS"] = str(int(recon["camera_info_tolerance_ns"]))
+    if recon.get("max_attitude_tilt_deg") is not None:
+        env["GEOZIGZAG_MAX_ATTITUDE_TILT_DEG"] = str(float(recon["max_attitude_tilt_deg"]))
     window = recon.get("time_window_ns")
     if window:
         env["GEOZIGZAG_TIME_WINDOW_NS"] = f"{int(window[0])},{int(window[1])}"
@@ -440,6 +444,36 @@ def _summarize_source_reconstruction(
     return summary
 
 
+def _poses_in_observation_frame(
+    native_poses: list[dict[str, Any]],
+    frame_data: dict[str, Any],
+    *,
+    expected_odom_topic: str | None = None,
+    expected_odom_source: str | None = None,
+) -> list[dict[str, Any]]:
+    """Map native `odom_source` base_link poses into `frame_data`'s observation coordinate frame."""
+    from .phase2_gnss_trajectory import extract_native_to_observation_se2
+
+    native_to_obs = extract_native_to_observation_se2(
+        frame_data,
+        expected_odom_topic=expected_odom_topic,
+        expected_odom_source=expected_odom_source,
+    )
+    if native_to_obs is None:
+        return [dict(pose) for pose in native_poses]
+    alpha, ax, ay = native_to_obs
+    ca, sa = math.cos(alpha), math.sin(alpha)
+    return [
+        {
+            **pose,
+            "x_m": ca * float(pose["x_m"]) - sa * float(pose["y_m"]) + ax,
+            "y_m": sa * float(pose["x_m"]) + ca * float(pose["y_m"]) + ay,
+            "yaw_rad": _wrap_angle(float(pose.get("yaw_rad", 0.0)) + alpha),
+        }
+        for pose in native_poses
+    ]
+
+
 def _run_odom_reconstruction_comparison(
     *,
     root: Path,
@@ -451,6 +485,8 @@ def _run_odom_reconstruction_comparison(
     odom_series: dict[str, Any],
     primary_frame_data: dict[str, Any],
     primary_geom_result: dict[str, Any],
+    gnss_assisted_entry: dict[str, Any] | None = None,
+    gnss_assisted_by_source: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Re-project RGB-D walls per odometry source and compare reconstructed geometries."""
     from .phase2_field_planner import estimate_field_geometry
@@ -500,14 +536,20 @@ def _run_odom_reconstruction_comparison(
                 timeout_s=3600.0,
             )
             sub_frame_data = json.loads((sub_out / "frame_processing.json").read_text(encoding="utf-8"))
+            native_poses = odom_series.get("base_streams", {}).get(src_key, [])
+            if not native_poses and odom_series.get("stream_provenance", {}).get(src_key, {}).get("base_conversion_valid", True):
+                native_poses = odom_series["raw_streams"].get(topic, [])
+            sub_poses = _poses_in_observation_frame(
+                native_poses,
+                sub_frame_data,
+                expected_odom_topic=topic,
+                expected_odom_source="odom_topic",
+            )
             sub_geom = estimate_field_geometry(
                 sub_frame_data,
                 config=config,
                 observations_jsonl=sub_out / "observations.jsonl",
-                odom_poses=(
-                    odom_series.get("aligned_streams", {}).get(src_key)
-                    or odom_series["raw_streams"].get(topic, [])
-                ),
+                odom_poses=sub_poses,
             )
             sources_out[src_key] = _summarize_source_reconstruction(
                 src_key,
@@ -527,9 +569,13 @@ def _run_odom_reconstruction_comparison(
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
+    if gnss_assisted_entry is not None:
+        sources_out["gnss_assisted"] = gnss_assisted_entry
+
     comparison = {
         "odom_interp_max_gap_ns": max_gap_ns,
         "sources": sources_out,
+        **({"gnss_assisted_by_source": gnss_assisted_by_source} if gnss_assisted_by_source is not None else {}),
     }
     out_path = odom_dir / "odom_reconstruction_comparison.json"
     write_json_new(out_path, comparison)
@@ -548,10 +594,26 @@ def _run_field_survey_stages(
     root: Path | None = None,
     base_env: dict[str, str] | None = None,
     skip_odom_recon_compare: bool = False,
+    manifest_out: dict[str, Any] | None = None,
 ) -> str:
-    """Run odometry comparison, data-driven GeoZigZag planning, and visualizations."""
+    """Run odometry comparison, GNSS quality/ENU alignment, GeoZigZag planning, and visualizations."""
     from .phase2_field_planner import estimate_field_geometry, plan_mission_from_geometry
     from .phase2_field_report import generate_field_evaluation_report
+    from .phase2_georef import (
+        enrich_parameter_summary_with_geography,
+        georeference_geometry_model,
+        plan_geographic_mission_from_geometry,
+    )
+    from .phase2_gnss_quality import analyze_bag_gnss_quality
+    from .phase2_gnss_trajectory import (
+        audit_existing_map_odom_tf,
+        build_geographic_reference,
+        evaluate_gnss_assisted_localization,
+        render_gnss_trajectory_plot,
+        resolve_antenna_lever_arm_from_bag,
+        transform_frame_data_and_observations_to_enu,
+    )
+    from .phase2_source_selection import select_localization_source_by_evidence
     from .phase2_odom_compare import compare_odometry_streams, render_odometry_comparison_plot
     from .phase2_parameter_completion import (
         build_parameter_summary,
@@ -564,6 +626,7 @@ def _run_field_survey_stages(
     odom_dir.mkdir(parents=True, exist_ok=True)
     raw_window = config.get("reconstruction", {}).get("time_window_ns")
     time_window_ns = (int(raw_window[0]), int(raw_window[1])) if raw_window else None
+    gnss_cfg = dict(config.get("gnss") or {})
     odom_report, odom_series = compare_odometry_streams(
         source_bag,
         primary_topic=str(topics.get("odom", "/wildboar2/odom")),
@@ -571,6 +634,7 @@ def _run_field_survey_stages(
         zed_topic=str(topics.get("zed_odom", "/wildboar2/zed/odom")),
         tf_topic=str(topics.get("tf", "/tf")),
         tf_static_topic=str(topics.get("tf_static", "/tf_static")),
+        base_frame=str(gnss_cfg.get("base_frame", "base_link")),
         time_window_ns=time_window_ns,
     )
     odom_json_path = odom_dir / "odometry_comparison.json"
@@ -585,29 +649,73 @@ def _run_field_survey_stages(
         "primary_vs_tf_max_residual": odom_report["primary_odom_vs_tf_consistency"].get("max_abs_pose_residual"),
     }
 
-    primary_raw_poses = odom_series["raw_streams"].get(str(topics.get("odom", "/wildboar2/odom")), [])
+    primary_topic = str(topics.get("odom", "/wildboar2/odom"))
+    base_streams = odom_series["base_streams"] if "base_streams" in odom_series else {
+        "primary_odom": odom_series["raw_streams"].get(primary_topic, []),
+        "wheel_odom": odom_series["raw_streams"].get(str(topics.get("wheel_odom", "/wildboar2/wheel/odometry")), []),
+        "zed_odom": odom_series["raw_streams"].get(str(topics.get("zed_odom", "/wildboar2/zed/odom")), []),
+    }
+    primary_raw_poses = odom_series["raw_streams"].get(primary_topic, [])
     obs_jsonl = reconstruction_dir / "observations.jsonl"
-    geom_result = estimate_field_geometry(
+    local_primary_geom = estimate_field_geometry(
         frame_data,
         config=config,
         observations_jsonl=obs_jsonl,
         odom_poses=primary_raw_poses,
     )
 
+    # GNSS ingestion, quality assessment & ENU localization alignment
+    all_stamps = [
+        int(p["timestamp_ns"])
+        for poses in base_streams.values()
+        for p in (poses or [])
+    ]
+    ref_time_range = (min(all_stamps), max(all_stamps)) if len(all_stamps) >= 2 else None
+    gnss_dir = run_dir / "gnss"
+    gnss_dir.mkdir(parents=True, exist_ok=True)
+    gnss_quality_report, gnss_epochs = analyze_bag_gnss_quality(
+        source_bag,
+        config=config,
+        time_window_ns=time_window_ns,
+        reference_time_range_ns=ref_time_range,
+    )
+    gnss_quality_path = gnss_dir / "gnss_quality.json"
+    write_json_new(gnss_quality_path, gnss_quality_report)
+    stages["gnss_quality"] = {
+        "status": "PASS" if gnss_quality_report["has_usable_fixes"] else "NO_USABLE_GNSS",
+        "json": str(gnss_quality_path),
+        "dominant_usable_tier": gnss_quality_report.get("dominant_usable_tier"),
+        "accepted_epochs": gnss_quality_report["counts"]["accepted_epochs"],
+        "rejected_epochs": gnss_quality_report["counts"]["rejected_epochs"],
+        "availability_fraction": gnss_quality_report.get("availability_fraction"),
+    }
+
+    lever_arm = resolve_antenna_lever_arm_from_bag(
+        source_bag,
+        base_frame=str(gnss_cfg.get("base_frame", "base_link")),
+        gnss_frame=str(gnss_cfg.get("antenna_frame", "ublox_rtk_link")),
+        tf_static_topic=str(topics.get("tf_static", "/tf_static")),
+        override_xyz_m=gnss_cfg.get("antenna_lever_arm_xyz_m"),
+    )
+    map_odom_audit = audit_existing_map_odom_tf(
+        source_bag,
+        tf_topic=str(topics.get("tf", "/tf")),
+        tf_static_topic=str(topics.get("tf_static", "/tf_static")),
+    )
+    gnss_localization, enu_poses_by_source = evaluate_gnss_assisted_localization(
+        gnss_quality_report=gnss_quality_report,
+        gnss_epochs=gnss_epochs,
+        odom_streams_base=base_streams,
+        lever_arm=lever_arm,
+        map_odom_audit=map_odom_audit,
+        config=config,
+    )
+    gnss_loc_path = gnss_dir / "gnss_localization.json"
     planning_dir = run_dir / "planning"
     planning_dir.mkdir(parents=True, exist_ok=True)
     geom_path = planning_dir / "field_geometry.json"
-    if geom_result.get("geometry_model"):
-        write_json_new(geom_path, geom_result["geometry_model"])
 
-    if geom_result["status"] == "GEOMETRY_READY":
-        field_result = plan_mission_from_geometry(
-            geom_result["geometry_model"],
-            config=config,
-        )
-    else:
-        field_result = geom_result
-
+    # Run per-source local comparison BEFORE GNSS ENU transformations so EKF/Wheel/ZED local results stay pure
     odom_recon_comparison = None
     if (
         config.get("odometry_comparison", {}).get("reconstruct_all_sources", False)
@@ -624,14 +732,256 @@ def _run_field_survey_stages(
             odom_report=odom_report,
             odom_series=odom_series,
             primary_frame_data=frame_data,
-            primary_geom_result=geom_result,
+            primary_geom_result=local_primary_geom,
         )
         stages["odometry_comparison"]["reconstruction_comparison"] = str(odom_recon_path)
+
+    active_frame_data = frame_data
+    active_obs_jsonl = obs_jsonl
+    active_poses = primary_raw_poses
+    geom_result = local_primary_geom
+
+    per_src_alignments = gnss_localization.get("per_source_alignments") or {}
+    any_gnss_aligned = any(v.get("valid") for v in per_src_alignments.values())
+    gnss_used = False
+    geo_ref = gnss_localization.get("geographic_reference") or {"valid": False, "datum": "WGS84", "reason": "no_usable_gnss"}
+    selected_src: str | None = None
+
+    if any_gnss_aligned and gnss_localization.get("origin_wgs84") is not None:
+        topic_by_src = {
+            "primary_odom": primary_topic,
+            "wheel_odom": str(topics.get("wheel_odom", "/wildboar2/wheel/odometry")),
+            "zed_odom": str(topics.get("zed_odom", "/wildboar2/zed/odom")),
+        }
+        enu_frame_data_by_source: dict[str, dict[str, Any]] = {}
+        enu_obs_path_by_source: dict[str, Path] = {}
+        enu_poses_aligned_by_source: dict[str, list[dict[str, Any]]] = {}
+        enu_geom_by_source: dict[str, dict[str, Any]] = {}
+        transform_stats_by_source: dict[str, dict[str, Any]] = {}
+        by_src_enu: dict[str, Any] = {}
+
+        for s_key in ("primary_odom", "wheel_odom", "zed_odom"):
+            s_align = per_src_alignments.get(s_key, {})
+            if not s_align.get("valid"):
+                by_src_enu[s_key] = {"valid": False, "reason": s_align.get("reason")}
+                continue
+            s_fd: dict[str, Any] | None = None
+            s_obs: Path | None = None
+            if s_key == "primary_odom":
+                s_fd, s_obs = frame_data, obs_jsonl
+            else:
+                s_dir = odom_dir / "reconstructions" / s_key
+                if (
+                    not ((s_dir / "frame_processing.json").is_file() and (s_dir / "observations.jsonl").is_file())
+                    and not skip_odom_recon_compare
+                    and root is not None
+                    and base_env is not None
+                ):
+                    sub_env = dict(base_env)
+                    sub_env["GEOZIGZAG_RECONSTRUCTION_OUT"] = str(s_dir)
+                    sub_env["GEOZIGZAG_TOPIC_ODOM"] = topic_by_src[s_key]
+                    sub_env["GEOZIGZAG_ODOM_SOURCE"] = "odom_topic"
+                    sub_env["GEOZIGZAG_ODOM_INTERP_MAX_GAP_NS"] = str(
+                        int(config.get("odometry_comparison", {}).get("odom_interp_max_gap_ns", 100_000_000))
+                    )
+                    sub_env["GEOZIGZAG_RUN_PRELIMINARY_ESTIMATOR"] = "0"
+                    try:
+                        _run_logged(
+                            [sys.executable, str(root / "scripts" / "phase2" / "reconstruct_rgbd_bag.py")],
+                            run_dir / "logs" / f"reconstruction_{s_key}.log",
+                            env=sub_env,
+                            cwd=root,
+                            timeout_s=3600.0,
+                        )
+                    except Exception as exc:
+                        by_src_enu[s_key] = {"valid": False, "reason": f"reconstruction_failed:{type(exc).__name__}: {exc}"}
+                        continue
+                if (s_dir / "frame_processing.json").is_file() and (s_dir / "observations.jsonl").is_file():
+                    s_fd = json.loads((s_dir / "frame_processing.json").read_text(encoding="utf-8"))
+                    s_obs = s_dir / "observations.jsonl"
+            if s_fd is None or s_obs is None:
+                by_src_enu[s_key] = {"valid": False, "reason": "local_reconstruction_unavailable"}
+                continue
+            try:
+                s_enu_fd, s_enu_obs, s_enu_poses, s_stats = transform_frame_data_and_observations_to_enu(
+                    s_fd,
+                    observations_jsonl=s_obs,
+                    odom_poses=base_streams.get(s_key, []),
+                    alignment_result={**s_align, "enu_poses": enu_poses_by_source.get(s_key, [])},
+                    out_dir=gnss_dir / f"enu_reconstruction_{s_key}",
+                    config=config,
+                    expected_odom_topic=topic_by_src.get(s_key),
+                )
+            except Exception as exc:
+                by_src_enu[s_key] = {"valid": False, "reason": f"enu_transform_failed:{type(exc).__name__}: {exc}"}
+                continue
+            s_enu_geom = estimate_field_geometry(
+                s_enu_fd, config=config, observations_jsonl=s_enu_obs, odom_poses=s_enu_poses
+            )
+            enu_frame_data_by_source[s_key] = s_enu_fd
+            enu_obs_path_by_source[s_key] = s_enu_obs
+            enu_poses_aligned_by_source[s_key] = s_enu_poses
+            enu_geom_by_source[s_key] = s_enu_geom
+            transform_stats_by_source[s_key] = s_stats
+            by_src_enu[s_key] = _summarize_source_reconstruction(
+                f"{s_key}_gnss", f"{s_key}+gnss_enu", s_align["mode"], s_enu_fd, s_enu_geom
+            )
+
+        arbitration_report = select_localization_source_by_evidence(
+            gnss_localization=gnss_localization,
+            gnss_quality_report=gnss_quality_report,
+            odom_report=odom_report,
+            enu_frame_data_by_source=enu_frame_data_by_source,
+            enu_geom_by_source=enu_geom_by_source,
+            transform_stats_by_source=transform_stats_by_source,
+            config=config,
+        )
+        gnss_localization["source_arbitration"] = arbitration_report
+        arb_selected = arbitration_report["selected_odom_source"]
+
+        if arb_selected is not None and arb_selected in enu_frame_data_by_source:
+            selected_src = arb_selected
+            gnss_used = True
+            sel_align = per_src_alignments[selected_src]
+            gnss_localization["gnss_used"] = True
+            gnss_localization["selected_odom_source"] = selected_src
+            gnss_localization["selected_strategy"] = str(sel_align["mode"])
+            gnss_localization["fallback_reason"] = None
+            geo_ref = build_geographic_reference(
+                selected_odom_source=selected_src,
+                alignment_info=sel_align,
+                origin_wgs84=gnss_localization["origin_wgs84"],
+                gnss_quality_report=gnss_quality_report,
+                lever_arm=lever_arm,
+            )
+            gnss_localization["geographic_reference"] = geo_ref
+
+            enu_dir = gnss_dir / "enu_reconstruction"
+            enu_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(gnss_dir / f"enu_reconstruction_{selected_src}" / "frame_processing.json", enu_dir / "frame_processing.json")
+            shutil.copy2(gnss_dir / f"enu_reconstruction_{selected_src}" / "observations.jsonl", enu_dir / "observations.jsonl")
+
+            active_frame_data = enu_frame_data_by_source[selected_src]
+            active_obs_jsonl = enu_dir / "observations.jsonl"
+            active_poses = enu_poses_aligned_by_source[selected_src]
+            transform_stats = transform_stats_by_source[selected_src]
+            write_json_new(gnss_dir / "enu_trajectory.json", {
+                "coordinate_frame": "local_enu",
+                "source_odom": selected_src,
+                "origin_wgs84": geo_ref["origin_wgs84"],
+                "transform_stats": transform_stats,
+                "poses": active_poses,
+            })
+            geom_result = deepcopy(enu_geom_by_source[selected_src])
+            if geom_result.get("geometry_model"):
+                geom_result["geometry_model"] = georeference_geometry_model(geom_result["geometry_model"], geo_ref)
+
+            if odom_recon_comparison is not None:
+                gnss_summary = _summarize_source_reconstruction(
+                    "gnss_assisted",
+                    f"{selected_src}+gnss_enu",
+                    gnss_localization["selected_strategy"],
+                    active_frame_data,
+                    geom_result,
+                    primary_geom=odom_recon_comparison["sources"].get("primary_odom"),
+                )
+                gnss_summary["gnss_used"] = True
+                gnss_summary["localization_strategy"] = gnss_localization["selected_strategy"]
+                odom_recon_comparison["sources"]["gnss_assisted"] = gnss_summary
+                by_src_enu[selected_src] = gnss_summary
+        else:
+            gnss_used = False
+            selected_src = None
+            gnss_localization["gnss_used"] = False
+            gnss_localization["selected_odom_source"] = None
+            gnss_localization["selected_strategy"] = "abstained_no_credible_source"
+            gnss_localization["arbitration_abstained"] = True
+            gnss_localization["fallback_reason"] = arbitration_report["selection_reason"]
+            geo_ref = {"valid": False, "datum": "WGS84", "reason": arbitration_report["selection_reason"]}
+            gnss_localization["geographic_reference"] = geo_ref
+            best_ranked_key = next(
+                (k for k in arbitration_report.get("ranking", []) if k in enu_geom_by_source),
+                None,
+            )
+            best_partial = (
+                enu_geom_by_source[best_ranked_key].get("partial_estimates")
+                if best_ranked_key is not None
+                else None
+            ) or local_primary_geom.get("partial_estimates")
+            geom_result = {
+                "status": "ABSTAINED_INSUFFICIENT_LOCALIZATION_CONFIDENCE",
+                "reason": arbitration_report["selection_reason"],
+                "diagnostics": {"source_arbitration": arbitration_report},
+                "parameters_by_status": {
+                    "detected": {},
+                    "inferred": {},
+                    "configured": local_primary_geom.get("parameters_by_status", {}).get("configured", {}),
+                },
+                "partial_estimates": best_partial,
+            }
+
+        if odom_recon_comparison is not None:
+            odom_recon_comparison["gnss_assisted_by_source"] = by_src_enu
+            odom_recon_comparison["source_arbitration"] = arbitration_report
+            (odom_dir / "odom_reconstruction_comparison.json").write_text(
+                json.dumps(odom_recon_comparison, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+    write_json_new(gnss_loc_path, gnss_localization)
+    gnss_png_path: str | None = None
+    if gnss_epochs:
+        gnss_png_path = render_gnss_trajectory_plot(
+            out_png=gnss_dir / "gnss_trajectory_comparison.png",
+            gnss_quality_report=gnss_quality_report,
+            gnss_epochs=gnss_epochs,
+            gnss_localization=gnss_localization,
+            enu_poses_by_source=enu_poses_by_source,
+        )
+
+    arb_status = (gnss_localization.get("source_arbitration") or {}).get("status")
+    stages["gnss_localization"] = {
+        "status": "PASS" if gnss_used else ("ABSTAINED_NO_CREDIBLE_SOURCE" if arb_status == "ABSTAINED_NO_CREDIBLE_LOCALIZATION_SOURCE" else "LOCAL_FALLBACK"),
+        "json": str(gnss_loc_path),
+        "gnss_used": gnss_used,
+        "selected_strategy": gnss_localization.get("selected_strategy"),
+        "selected_odom_source": gnss_localization.get("selected_odom_source"),
+        "source_arbitration_status": arb_status,
+        "fallback_reason": gnss_localization.get("fallback_reason"),
+        **({"plot": gnss_png_path} if gnss_png_path else {}),
+    }
+    if manifest_out is not None:
+        manifest_out["gnss_used"] = gnss_used
+        manifest_out["localization_strategy"] = str(gnss_localization.get("selected_strategy", "local_odom_only"))
+        manifest_out["selected_odom_source"] = gnss_localization.get("selected_odom_source")
+        manifest_out["source_arbitration_status"] = arb_status
+        manifest_out["geographic_reference"] = geo_ref
+
+    if geom_result.get("geometry_model"):
+        write_json_new(geom_path, geom_result["geometry_model"])
+
+    if geom_result["status"] == "GEOMETRY_READY":
+        field_result = plan_mission_from_geometry(
+            geom_result["geometry_model"],
+            config=config,
+        )
+    else:
+        field_result = geom_result
 
     if field_result["status"] == "PLANNED":
         req_path = planning_dir / "planner_request.json"
         resp_path = planning_dir / "planner_response.json"
         mission_path = planning_dir / "mission_candidate.json"
+        if gnss_used and geo_ref.get("valid"):
+            geo_plan = plan_geographic_mission_from_geometry(geom_result["geometry_model"], field_result, geo_ref)
+            if geo_plan["status"] == "GEOGRAPHIC_PLANNED":
+                write_json_new(planning_dir / "geographic_planner_request.json", geo_plan["geographic_planner_request"])
+                write_json_new(planning_dir / "geographic_planner_response.json", geo_plan["geographic_planner_response"])
+                field_result["mission_candidate"].update(geo_plan["mission_geographic_fields"])
+                field_result["geographic_planner_request"] = geo_plan["geographic_planner_request"]
+                field_result["geographic_planner_response"] = geo_plan["geographic_planner_response"]
+            else:
+                field_result["mission_candidate"]["geographic_planning_status"] = geo_plan
         write_json_new(req_path, field_result["planner_request"])
         write_json_new(resp_path, field_result["planner_response"])
         write_json_new(mission_path, field_result["mission_candidate"])
@@ -640,6 +990,7 @@ def _run_field_survey_stages(
             "field_geometry": str(geom_path),
             "planner_request": str(req_path),
             "planner_response": str(resp_path),
+            **({"geographic_planner_request": str(planning_dir / "geographic_planner_request.json")} if (planning_dir / "geographic_planner_request.json").is_file() else {}),
             "waypoint_count": field_result["mission_candidate"]["waypoint_count"],
             "route_length_m": field_result["mission_candidate"]["route_length_m"],
             "minimum_wall_clearance_m": field_result["mission_candidate"]["minimum_wall_clearance_m"],
@@ -671,11 +1022,16 @@ def _run_field_survey_stages(
 
     param_summary = build_parameter_summary(
         geom_result,
-        frame_data,
+        active_frame_data,
         config,
-        odom_poses=primary_raw_poses,
-        observations_jsonl=obs_jsonl,
+        odom_poses=active_poses,
+        observations_jsonl=active_obs_jsonl,
         complete_missing=False,
+    )
+    param_summary = enrich_parameter_summary_with_geography(
+        param_summary,
+        geo_ref if gnss_used else {"valid": False, "datum": "WGS84", "reason": gnss_localization.get("fallback_reason")},
+        geom_result.get("geometry_model"),
     )
     param_summary_path = planning_dir / "parameter_summary.json"
     write_json_new(param_summary_path, param_summary)
@@ -685,22 +1041,38 @@ def _run_field_survey_stages(
     if config.get("planning", {}).get("complete_experimental_mission", False):
         exp_res = complete_parameters_and_plan_experimental_mission(
             geom_result,
-            frame_data,
+            active_frame_data,
             config,
-            odom_poses=primary_raw_poses,
-            observations_jsonl=obs_jsonl,
+            odom_poses=active_poses,
+            observations_jsonl=active_obs_jsonl,
         )
+        exp_comp = enrich_parameter_summary_with_geography(
+            exp_res["parameter_completion"],
+            geo_ref if gnss_used else {"valid": False, "datum": "WGS84", "reason": gnss_localization.get("fallback_reason")},
+            exp_res.get("geometry_model"),
+        )
+        exp_res["parameter_completion"] = exp_comp
         exp_comp_path = planning_dir / "experimental_parameter_completion.json"
-        write_json_new(exp_comp_path, exp_res["parameter_completion"])
+        write_json_new(exp_comp_path, exp_comp)
         exp_stage: dict[str, Any] = {
             "status": exp_res["status"],
             "validation_status": exp_res["validation_status"],
             "execution_authorized": False,
             "parameter_completion": str(exp_comp_path),
-            "mandatory_parameter_counts": exp_res["parameter_completion"]["mandatory_parameter_counts"],
-            "assumed_parameter_count": len(exp_res["parameter_completion"]["assumed_parameters"]),
+            "mandatory_parameter_counts": exp_comp["mandatory_parameter_counts"],
+            "assumed_parameter_count": len(exp_comp["assumed_parameters"]),
         }
         if exp_res["status"] in ("PLANNED", "EXPERIMENTAL_PLANNED"):
+            if gnss_used and geo_ref.get("valid"):
+                exp_res["geometry_model"] = georeference_geometry_model(exp_res["geometry_model"], geo_ref)
+                exp_geo = plan_geographic_mission_from_geometry(exp_res["geometry_model"], exp_res, geo_ref)
+                if exp_geo["status"] == "GEOGRAPHIC_PLANNED":
+                    write_json_new(planning_dir / "experimental_geographic_planner_request.json", exp_geo["geographic_planner_request"])
+                    write_json_new(planning_dir / "experimental_geographic_planner_response.json", exp_geo["geographic_planner_response"])
+                    exp_res["mission_candidate"].update(exp_geo["mission_geographic_fields"])
+                    exp_res["mission_candidate"]["parameter_summary"] = exp_comp
+                exp_res["mission_candidate"]["gnss_used"] = True
+                exp_res["mission_candidate"]["localization_strategy"] = gnss_localization.get("selected_strategy")
             exp_req = planning_dir / "experimental_planner_request.json"
             exp_resp = planning_dir / "experimental_planner_response.json"
             exp_cand = planning_dir / "experimental_mission_candidate.json"
@@ -714,11 +1086,11 @@ def _run_field_survey_stages(
             )
             exp_viz = render_topdown_reconstruction(
                 out_dir=viz_dir,
-                frame_processing=frame_data,
+                frame_processing=active_frame_data,
                 field_result=exp_res,
-                observations_jsonl=obs_jsonl,
-                odom_poses=primary_raw_poses,
-                odom_comparison_series=odom_series,
+                observations_jsonl=active_obs_jsonl,
+                odom_poses=active_poses,
+                odom_comparison_series=None if gnss_used else odom_series,
                 out_stem="topdown_experimental_mission",
                 banner_text=banner,
             )
@@ -732,14 +1104,14 @@ def _run_field_survey_stages(
                 **exp_viz,
             })
 
-            # Compare experimental parameter completion & mission across all usable odometry sources
+            active_exp_key = selected_src or "primary_odom"
             exp_sources: dict[str, Any] = {
-                "primary_odom": {
-                    "topic": str(topics.get("odom", "/wildboar2/odom")),
+                active_exp_key: {
+                    "topic": topic_by_src.get(active_exp_key, primary_topic) if any_gnss_aligned and gnss_localization.get("origin_wgs84") is not None else primary_topic,
                     "status": exp_res["status"],
                     "validation_status": exp_res["validation_status"],
                     "automatic_geometry_status": exp_res["automatic_geometry_status"],
-                    "mandatory_parameter_counts": exp_res["parameter_completion"]["mandatory_parameter_counts"],
+                    "mandatory_parameter_counts": exp_comp["mandatory_parameter_counts"],
                     "parameters": {
                         k: {
                             "automatic_estimate": v["automatic_estimate"],
@@ -747,7 +1119,7 @@ def _run_field_survey_stages(
                             "final_value": v["final_value"],
                             "final_provenance": v["final_provenance"],
                         }
-                        for k, v in exp_res["parameter_completion"]["parameters"].items()
+                        for k, v in exp_comp["parameters"].items()
                         if v["mandatory"]
                     },
                     "waypoint_count": exp_res["mission_candidate"]["waypoint_count"],
@@ -764,37 +1136,54 @@ def _run_field_survey_stages(
                     primary_raw_poses[0],
                 )
             for src_key, topic_key, default_topic in (
+                ("primary_odom", "odom", "/wildboar2/odom"),
                 ("wheel_odom", "wheel_odom", "/wildboar2/wheel/odometry"),
                 ("zed_odom", "zed_odom", "/wildboar2/zed/odom"),
             ):
-                src_dir = odom_dir / "reconstructions" / src_key
-                fp_file = src_dir / "frame_processing.json"
-                if not fp_file.is_file():
+                if src_key == active_exp_key:
                     continue
-                sub_fd = json.loads(fp_file.read_text(encoding="utf-8"))
-                sub_obs = src_dir / "observations.jsonl"
-                sub_topic = str(topics.get(topic_key, default_topic))
-                aligned_pts = odom_series.get("aligned_streams", {}).get(src_key, [])
-                if aligned_pts and primary_ref is not None:
-                    x0 = float(primary_ref["x_m"])
-                    y0 = float(primary_ref["y_m"])
-                    yaw0 = float(primary_ref["yaw_rad"])
-                    c0, s0 = math.cos(yaw0), math.sin(yaw0)
-                    sub_poses = [
-                        {
-                            "x_m": x0 + c0 * float(p["x_m"]) - s0 * float(p["y_m"]),
-                            "y_m": y0 + s0 * float(p["x_m"]) + c0 * float(p["y_m"]),
-                            "yaw_rad": yaw0 + float(p["yaw_rad"]),
-                        }
-                        for p in aligned_pts
-                    ]
+                if src_key == "primary_odom":
+                    sub_fd = frame_data
+                    sub_obs = obs_jsonl
+                    sub_topic = primary_topic
+                    sub_poses = primary_raw_poses
                 else:
-                    sub_poses = [
-                        {"x_m": float(rec["transform_translation_odom"][0]), "y_m": float(rec["transform_translation_odom"][1]), "yaw_rad": 0.0}
-                        for rec in sub_fd.get("frame_records", [])
-                        if isinstance(rec.get("transform_translation_odom"), (list, tuple))
-                        and len(rec["transform_translation_odom"]) >= 2
-                    ] or odom_series.get("raw_streams", {}).get(sub_topic, [])
+                    src_dir = odom_dir / "reconstructions" / src_key
+                    fp_file = src_dir / "frame_processing.json"
+                    if not fp_file.is_file():
+                        continue
+                    sub_fd = json.loads(fp_file.read_text(encoding="utf-8"))
+                    sub_obs = src_dir / "observations.jsonl"
+                    sub_topic = str(topics.get(topic_key, default_topic))
+                    base_pts = odom_series.get("base_streams", {}).get(src_key, [])
+                    aligned_pts = odom_series.get("aligned_streams", {}).get(src_key, [])
+                    if base_pts:
+                        sub_poses = _poses_in_observation_frame(
+                            base_pts,
+                            sub_fd,
+                            expected_odom_topic=sub_topic,
+                            expected_odom_source="odom_topic",
+                        )
+                    elif aligned_pts and primary_ref is not None:
+                        x0 = float(primary_ref["x_m"])
+                        y0 = float(primary_ref["y_m"])
+                        yaw0 = float(primary_ref["yaw_rad"])
+                        c0, s0 = math.cos(yaw0), math.sin(yaw0)
+                        sub_poses = [
+                            {
+                                "x_m": x0 + c0 * float(p["x_m"]) - s0 * float(p["y_m"]),
+                                "y_m": y0 + s0 * float(p["x_m"]) + c0 * float(p["y_m"]),
+                                "yaw_rad": yaw0 + float(p["yaw_rad"]),
+                            }
+                            for p in aligned_pts
+                        ]
+                    else:
+                        sub_poses = [
+                            {"x_m": float(rec["transform_translation_odom"][0]), "y_m": float(rec["transform_translation_odom"][1]), "yaw_rad": 0.0}
+                            for rec in sub_fd.get("frame_records", [])
+                            if isinstance(rec.get("transform_translation_odom"), (list, tuple))
+                            and len(rec["transform_translation_odom"]) >= 2
+                        ] or odom_series.get("raw_streams", {}).get(sub_topic, [])
                 sub_geom = estimate_field_geometry(
                     sub_fd,
                     config=config,
@@ -850,11 +1239,11 @@ def _run_field_survey_stages(
 
     viz_paths = render_topdown_reconstruction(
         out_dir=viz_dir,
-        frame_processing=frame_data,
+        frame_processing=active_frame_data,
         field_result=field_result,
-        observations_jsonl=obs_jsonl,
-        odom_poses=primary_raw_poses,
-        odom_comparison_series=odom_series,
+        observations_jsonl=active_obs_jsonl,
+        odom_poses=active_poses,
+        odom_comparison_series=None if gnss_used else odom_series,
     )
     seg_cfg = config.get("reconstruction", {}).get("segmentation", {})
     resolved_stamps = [
@@ -892,22 +1281,26 @@ def _run_field_survey_stages(
     stages["visualization"] = {
         "status": "PASS",
         **viz_paths,
+        **({"gnss_trajectory_png": gnss_png_path} if gnss_png_path else {}),
         "sample_rgbd_panels": panel_path,
     }
     viz_report_paths = {
         **viz_paths,
         "sample_rgbd_panels": panel_path,
         "odometry_png": str(odom_png_path),
+        **({"gnss_trajectory_png": gnss_png_path} if gnss_png_path else {}),
     }
     report_path = generate_field_evaluation_report(
         run_dir=run_dir,
         source_bag=source_bag,
         source_db3_sha256=source_db3_sha256,
-        frame_data=frame_data,
+        frame_data=active_frame_data,
         odom_report=odom_report,
         field_result=field_result,
         viz_paths=viz_report_paths,
         odom_recon_comparison=odom_recon_comparison,
+        gnss_quality=gnss_quality_report,
+        gnss_localization=gnss_localization,
     )
     stages["report"] = {
         "status": "PASS",
@@ -954,6 +1347,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Complete unavailable parameters provisionally and export an unvalidated offline experimental mission proposal.",
     )
     parser.add_argument(
+        "--gnss-mode",
+        choices=("auto", "require", "disable"),
+        help="Override gnss.mode ('auto' uses GNSS when valid and falls back to local odom, 'require' fails if GNSS unusable, 'disable' forces local odom).",
+    )
+    parser.add_argument(
         "--execute", action="store_true",
         help="Build an isolated Gazebo overlay, run disarmed preflight, then wait for the controller ARM handshake.",
     )
@@ -977,6 +1375,8 @@ def main(argv: list[str] | None = None) -> int:
         config.setdefault("reconstruction", {})["time_window_ns"] = parts
     if args.complete_experimental_mission:
         config.setdefault("planning", {})["complete_experimental_mission"] = True
+    if args.gnss_mode is not None:
+        config.setdefault("gnss", {})["mode"] = str(args.gnss_mode)
 
     pipeline_mode = str(config.get("experiment", {}).get("pipeline_mode", "nominal_pilot"))
     execution_cfg = config.get("execution", {})
@@ -1008,6 +1408,8 @@ def main(argv: list[str] | None = None) -> int:
         "ground_truth_used_as_reconstruction_or_planner_input": False,
         "physical_robot_accessed": False,
         "gnss_used": False,
+        "localization_strategy": "local_odom_only",
+        "geographic_reference": {"valid": False, "datum": "WGS84", "reason": "not_evaluated"},
         "stages": stages,
         "status": "RUNNING",
         "command": shlex.join(sys.argv),
@@ -1105,6 +1507,7 @@ def main(argv: list[str] | None = None) -> int:
                 root=root,
                 base_env=env,
                 skip_odom_recon_compare=args.skip_odom_recon_compare,
+                manifest_out=manifest,
             )
             manifest["execution_result"] = {
                 "status": "disabled",

@@ -53,7 +53,8 @@
 
   function savedPhase2Parameters(summary) {
     return Object.fromEntries(Object.entries((summary && summary.parameters) || {}).map(([name, record]) => {
-      const confirmed = record.confirmed === undefined
+      const needsExplicitConfirmation = (summary.manual_confirmation_required || []).some(item => item.item === name);
+      const confirmed = needsExplicitConfirmation ? false : record.confirmed === undefined
         ? ["passed_automatic_acceptance", "operator_confirmed", "configured_default", "manual_operator_override"]
           .includes(record.validation_status)
         : record.confirmed === true;
@@ -65,6 +66,9 @@
     const run = copy(runData);
     const geometry = run.geometry_model || null;
     const summary = run.parameter_summary || null;
+    if (summary && Array.isArray(run.manual_confirmation_required)) {
+      summary.manual_confirmation_required = run.manual_confirmation_required;
+    }
     const revision = state.phase2.revision + 1;
     const acceptedMission = run.mission_candidate || null;
     state.phase2 = {

@@ -115,10 +115,55 @@ Due to an unintentional in-place spin and sensor/EKF reset (`t ≈ 116.5–174.1
 - **Open-loop wheel slip on grass:** Extended multi-turn trajectories on Wheel odometry suffer heading drift (`~25–45°`), preventing single global orientation consensus over `> 100 s` loops.
 - **Endpoints & headlands:** Physical crop-row endpoints remain predominantly `inferred` (`segmentation_boundary` / `image_boundary` limits rather than directly observed terminals), and Phase 2 perception does not verify free headland depth beyond row ends (`headland_m` always `missing`/`assumed` unless manually entered).
 - **Uniform-spacing planner assumption:** `plan_mission_from_geometry` / `local_coverage_request` construct a constant-pitch lane grid (`anchor + k * row_spacing_m`), so irregular multi-bay fields like Segment A (`2.056 m` wide gap) still abstain automatically under `ABSTAINED_SPACING_INCONSISTENT`.
+- **Real GNSS rosbag field evaluation still pending:** Synthetic multi-field and multi-source evaluation is verified; validation on an upcoming real Wildboar 2 GNSS+RTK bag is required before relying on real-world RTK availability.
+- **Single-antenna stationary heading unobservable:** In fixed-base RTK rover mode (`NavRELPOSNED9.FLAGS_IS_MOVING == 0`), `/wildboar2/navheading` reflects base-to-rover azimuth rather than vehicle heading; geographic yaw alignment requires either `>= 1.5 m` moving trajectory baseline or moving-baseline dual-antenna flags.
+
+---
+
+## 7. GNSS/RTK-Assisted Georeferenced Field Estimation (`phase2_gnss_quality`, `phase2_gnss_trajectory`, `phase2_georef`)
+
+### Architecture Review of Existing Wildboar 2 Localization
+Inspection of `wildboar_localization` (`ekf_odom.yaml`, `ekf_map.yaml`, `navsat.yaml`, `imu_compass.yaml`), `ublox_gps` headers (`ublox_firmware7plus.hpp`, `hp_pos_rec_product.hpp`), and `/tf_static` in `geozigzag_field_20261209_130857` established:
+1. **`map -> odom` / `map -> utm` cannot be assumed as truth:** `navsat_transform_node` fuses magnetometer-based `imu/data_compass` (`yaw_meas_variance: 10.0`) and `fix` without gating on UBX carrier-phase RTK status. The offline pipeline audits `map -> odom` for diagnostics (`map_odom_audit`) and supersedes it with vetted GNSS/RTK ENU alignment.
+2. **Single-solution coupling:** `ublox_gps` publishes `/wildboar2/navpvt`, `/wildboar2/fix`, and `/wildboar2/fix_velocity` inside one `callbackNavPvt` call. `phase2_gnss_quality.py` deduplicates these into one `GnssEpoch` per receiver solution so position updates are never double-counted.
+3. **Never infer RTK-fixed from `NavSatFix` alone:** `ublox_gps` maps both standard 3D and `CARRIER_PHASE_FLOAT` to `STATUS_FIX (0)`, and `NavSatFix` without UBX carrier-phase corroboration is classified strictly as `standard_gnss` (or `unknown` if covariance is unknown).
+4. **Heading conventions & COG:** `NavRELPOSNED9`/`navheading` in single-antenna fixed-base mode gives reference-station azimuth, not vehicle yaw, and `NavPVT.heading` is Course Over Ground (invalid in reverse/stationary). Vehicle heading from GNSS is accepted only when `FLAGS_IS_MOVING | FLAGS_REL_POS_HEAD_VALID` (`0.15..10 m` baseline) or `FLAGS_HEAD_VEH_VALID` holds within accuracy bounds.
+5. **Antenna lever arm:** `/tf_static` resolves `base_link -> chasis -> top_cover -> ublox_rtk_base_link -> ublox_rtk_link` = `(0.0, 0.0, 0.2012) m` on Wildboar 2 (`resolve_antenna_lever_arm_from_bag`), with arbitrary configurable `base_frame -> antenna_frame` support for other platforms.
+
+### Wildboar 2 GNSS Topics & Quality Tiers (`geozigzag/phase2_gnss_quality.py`)
+- Supported configurable topics (all 13 Wildboar 2 streams): `/wildboar2/fix`, `/wildboar2/fix_velocity`, `/wildboar2/navheading`, `/wildboar2/navpvt`, `/wildboar2/navrelposned`, `/wildboar2/navstate` (`NavSAT`), `/wildboar2/navstatus`, `/wildboar2/navsvin`, `/wildboar2/rxmrtcm`, `/wildboar2/navclock`, `/wildboar2/monhw`, `/wildboar2/aidalm`, `/wildboar2/aideph`. Missing optional `ublox_msgs` types degrade cleanly to standard ROS messages.
+- Six quality tiers: `rtk_fixed`, `rtk_float`, `standard_gnss`, `invalid` (spoofing, critical jamming, low SVs, excessive `h_acc`, stale/frozen epochs, timestamp jitter, kinematic jumps), `outage`, `unknown`. Systematic ROS-vs-bag clock offsets are reconciled when stationary.
+
+### Alignment, Fallback & Georeferenced Planning (`phase2_gnss_trajectory.py`, `phase2_georef.py`)
+- Aligns continuous (reset-split) `primary_odom`, `wheel_odom`, and `zed_odom` streams independently to WGS84-referenced `local_enu` (`ll_to_xy` / `enu_to_wgs84` via `geozigzag.geometry` & `geozigzag.field_survey.geography`) using lever-arm-compensated weighted RANSAC + Huber IRLS SE(2) Kabsch (`gnss_rigid_se2_enu`), upgrading smoothly to `gnss_drift_corrected_se2_enu` only when systematic low-frequency odometry drift is evidenced.
+- Propagates growing outage uncertainty across temporary GNSS outages and automatically falls back to `local_odom_only` (`gnss_used: false`, no fabricated WGS84) whenever GNSS is missing, heading-unobservable, or inconsistent (overrideable with `--gnss-mode {auto,require,disable}`).
+- When valid ENU alignment holds, runs `estimate_field_geometry` and `plan_mission_from_geometry` in `local_enu` (`row_direction_geographic_deg` CW North) and invokes `geozigzag.robot_coverage.coverage_request` to emit WGS84 `row_anchor_wgs84`, `row_endpoints_wgs84` (preserving `observed` vs `inferred` terminal status), and `waypoints_wgs84`.
+
+### Synthetic 4-Way Verification Summary (NOT Real Field Data)
+Evaluated via `scripts/phase2/evaluate_gnss_synthetic.py` across arbitrary synthetic geometries with `0.35 m` lever arm, simulated EKF/Wheel(`10–11°` drift)/ZED odometries, a `3.3 s` outage, and isolated RTK spikes (`GZP2-P2-GNSS-SYNTHETIC-EVAL/run_002`):
+- **3 walls / `33.0°` / `1.45 m` spacing / `10.0 m` span:** GNSS-assisted recovers `32.60°`, `1.442 m`, `55` WGS84 waypoints; `Wheel+GNSS` triggers `gnss_drift_corrected_se2_enu` (`0.450 -> 0.301 m` alignment RMSE), restoring common span from `6.93 m` (Wheel-only) to `9.71 m`.
+- **4 walls / `112.0°` / `1.90 m` spacing / `11.0 m` span:** GNSS-assisted recovers `112.00°`, `1.900 m`, `97` WGS84 waypoints; `Wheel+GNSS` restores common span from `6.68 m` (Wheel-only) to `10.69 m`.
+
+### Evaluation Commands for Upcoming Real GNSS Rosbags
+```bash
+source /opt/ros/humble/setup.bash
+# 1. Standard GNSS/RTK-assisted run (auto fallback + full 4-way EKF/Wheel/ZED/GNSS comparison)
+python3 -m geozigzag.phase2_pipeline \
+  --config configs/phase2_wildboar2_survey.json \
+  --bag /path/to/new_wildboar2_gnss_rosbag \
+  --complete-experimental-mission
+
+# 2. Pure local-odometry A/B baseline on the exact same GNSS rosbag
+python3 -m geozigzag.phase2_pipeline \
+  --config configs/phase2_wildboar2_survey.json \
+  --bag /path/to/new_wildboar2_gnss_rosbag \
+  --gnss-mode disable \
+  --complete-experimental-mission
+```
 
 ### Prioritized Pending Tasks
-1. **Non-uniform / variable `lane_offsets_m` planning (next backend task):** Extend `plan_mission_from_geometry` and `local_coverage_request` to plan directly from verified navigable wall-pair centerlines (`lane_offsets_m`) and explicit missing-row bay handling without equal-spacing phase drift.
-2. **Web UI Field Survey integration (`Codex` scope):** Build `web/` views consuming `parameter_summary.json`, `GET /api/phase2/runs`, `POST /api/phase2/plan`, provenance badges, and operator confirmation gates.
-3. **Clean field rosbag & ground-truth campaign:** Capture a smooth multi-row Wildboar 2 survey without sudden obstacle spins, accompanied by manual tape measurements (row spacing, orientation, wall lengths, headland clearances) for quantitative error validation.
+1. **Validate upcoming real GNSS-enabled Wildboar 2 rosbag:** Run the A/B commands above on the first real RTK survey bag before changing thresholds or alignment heuristics.
+2. **Non-uniform / variable `lane_offsets_m` planning (next algorithmic task):** Extend `plan_mission_from_geometry` and `local_coverage_request` (and WGS84 `coverage_request`) to plan directly from verified navigable wall-pair centerlines (`lane_offsets_m`) without uniform-pitch assumptions.
+3. **Web UI Field Survey & GNSS map integration (`Codex` scope):** Build unified map-centered `web/` views consuming `parameter_summary.json`, `gnss_quality`, `geographic_reference`, `waypoints_wgs84`, and `POST /api/phase2/plan` confirmation gates.
 4. **Additional acquisition modes (future):** UI-triggered manual rosbag recording (Mode 2) and stationary quick multi-frame snapshot estimation (Mode 3).
 5. **Phase 3 (parked):** Live robot execution, controller tuning, and the deferred Gazebo Turn-16 controller diagnostics (`docs/phase2/phase3_deferred_diagnostics.md`).

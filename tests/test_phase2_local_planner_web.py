@@ -304,6 +304,25 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
         self.assertTrue(lane["confirmed_by_operator"])
         self.assertIsNone(accepted["parameters"]["row_anchor_xy_odom_m"]["automatic_estimate"])
 
+    def test_enu_review_requires_backend_endpoint_and_headland_confirmation(self) -> None:
+        summary = _sample_parameter_summary()
+        summary["coordinate_frame"] = "local_enu"
+        for record in summary["parameters"].values():
+            record["coordinate_frame"] = "local_enu"
+        summary["manual_confirmation_required"] = [{"item": "row_endpoints"}, {"item": "headland_m"}]
+        review = _sample_review()
+        review["parameters"]["headland_m"] = {"value": 0.5, "confirmed": False}
+        with self.assertRaises(ParameterReviewError) as context:
+            validate_parameter_review(summary, review)
+        self.assertEqual(set(context.exception.details["blocking_parameters"]), {"row_endpoints", "headland_m"})
+
+        review["parameters"]["headland_m"]["confirmed"] = True
+        review["confirmations"] = {"row_endpoints": True}
+        result = validate_parameter_review(summary, review)
+        self.assertEqual(result["confirmed_items"], ["row_endpoints", "headland_m"])
+        self.assertEqual(result["parameters"]["headland_m"]["final_provenance"], "configured")
+        self.assertTrue(result["parameters"]["headland_m"]["confirmed_by_operator"])
+
     def test_replan_uses_reviewed_geometry_and_leaves_run_artifacts_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             runs_root = Path(temporary)
@@ -327,6 +346,48 @@ class Phase2LocalPlannerWebTests(unittest.TestCase):
             self.assertEqual(result["planner_request"]["robot"]["headland_m"], 0.75)
             self.assertEqual(result["parameter_review"]["parameters"]["row_length_m"]["value"], 6.0)
             self.assertEqual(summary_path.read_bytes(), original_summary)
+
+    def test_reviewed_spacing_is_used_by_the_clearance_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root = Path(temporary)
+            run_id = _write_review_run(runs_root)
+            review = _sample_review()
+            review["parameters"]["row_spacing_m"]["value"] = 0.4
+
+            result = replan_phase2_request({"run_id": run_id, "parameter_review": review}, runs_root=runs_root)
+            self.assertEqual(result["status"], "ABSTAINED_CLEARANCE_UNSAFE")
+
+    def test_direction_review_projects_wall_extents_on_the_new_axes(self) -> None:
+        from geozigzag.phase2_web_api import _apply_parameter_review_to_geometry
+
+        geometry = _sample_geometry_model()
+        review = _sample_review()
+        review["parameters"]["row_direction_deg"]["value"] = 84.0
+        normalized = validate_parameter_review(_sample_parameter_summary(), review)
+        updated = _apply_parameter_review_to_geometry(geometry, normalized)
+
+        from geozigzag.field_survey.geography import row_basis
+
+        along, normal = row_basis(84.0)
+        for wall in updated["walls"]:
+            points = wall["endpoints_xy_odom_m"]
+            expected = sorted(x * along[0] + y * along[1] for x, y in points)
+            self.assertEqual(wall["s_interval_m"], expected)
+            self.assertAlmostEqual(wall["offset_m"], sum(x * normal[0] + y * normal[1] for x, y in points) / 2)
+        self.assertEqual(updated["row_anchor_xy_odom_m"], [2.0, 0.625])
+        self.assertAlmostEqual(updated["common_longitudinal_extent_m"][1] - updated["common_longitudinal_extent_m"][0], 6.0)
+
+    def test_standalone_local_confirmation_is_recorded_without_georeferencing(self) -> None:
+        geometry = _sample_geometry_model()
+        geometry["endpoints_all_observed"] = False
+        geometry["geographic_reference"] = {"valid": True, "origin_wgs84": [42.6, -5.57]}
+        result = replan_phase2_request({"geometry_model": geometry, "local_geometry_confirmed": True})
+        mission = result["mission_candidate"]
+        self.assertEqual(result["status"], "PLANNED")
+        self.assertFalse(mission["gnss_used"])
+        self.assertFalse(mission["requires_operator_confirmation"])
+        self.assertFalse(mission["endpoints_all_observed"])
+        self.assertTrue(mission["local_geometry_review"]["confirmed_by_operator"])
 
     def test_unconfirmed_assumption_is_rejected_before_planner_and_clearance_still_abstains(self) -> None:
         summary = _sample_parameter_summary()

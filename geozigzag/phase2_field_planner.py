@@ -7,6 +7,7 @@ import math
 import statistics
 from collections import Counter, defaultdict
 from copy import deepcopy
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -602,6 +603,283 @@ def _configured_planner_parameters(planner_cfg: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _clipped_common_intervals_and_longest(
+    walls: list[dict[str, Any]],
+) -> tuple[float, float, float, list[list[float]], float, list[float], float, bool]:
+    """Intersect observed coverage intervals across walls and extract longest contiguous support."""
+    common_lo = max(float(w["s_interval_m"][0]) for w in walls)
+    common_hi = min(float(w["s_interval_m"][1]) for w in walls)
+    common_span = float(common_hi - common_lo)
+
+    raw_common = tuple((float(a), float(b)) for a, b in walls[0].get("observed_coverage_intervals_m") or [])
+    for wall in walls[1:]:
+        raw_common = _intersect_interval_sets(
+            raw_common,
+            [(float(a), float(b)) for a, b in wall.get("observed_coverage_intervals_m") or []],
+        )
+
+    clipped: list[list[float]] = []
+    if common_hi > common_lo:
+        for a, b in raw_common:
+            ca = max(common_lo, float(a))
+            cb = min(common_hi, float(b))
+            if cb > ca + 1e-6:
+                clipped.append([float(ca), float(cb)])
+    elif raw_common:
+        for a, b in raw_common:
+            if float(b) > float(a) + 1e-6:
+                clipped.append([float(a), float(b)])
+
+    common_observed_span_m = sum(max(0.0, iv[1] - iv[0]) for iv in clipped)
+    if clipped:
+        best_iv = max(clipped, key=lambda iv: (iv[1] - iv[0], -abs(iv[0])))
+        longest_extent = [float(best_iv[0]), float(best_iv[1])]
+        longest_span_m = float(best_iv[1] - best_iv[0])
+    else:
+        longest_extent = [float(common_lo), float(common_lo)]
+        longest_span_m = 0.0
+
+    fragmented = (
+        len(clipped) > 1
+        or (bool(clipped) and (common_span - longest_span_m) > 0.25)
+        or (not clipped and common_span > 0.0)
+    )
+    return (
+        common_lo,
+        common_hi,
+        common_span,
+        clipped,
+        float(common_observed_span_m),
+        longest_extent,
+        longest_span_m,
+        bool(fragmented),
+    )
+
+
+def _extract_dominant_regular_wall_pattern(
+    walls: list[dict[str, Any]],
+    *,
+    equal_spacing_tol_m: float,
+    min_navigable_spacing_m: float,
+    min_common_span_m: float,
+    min_dominant_weight_fraction: float = 0.80,
+    max_outlier_relative_weight: float = 0.35,
+) -> dict[str, Any] | None:
+    """Recover a dominant regularly spaced >=3-wall subset when weak outliers break uniformity."""
+    n = len(walls)
+    if n < 4:
+        return None
+    total_weight = sum(max(0.0, float(w.get("effective_frame_weight", 0.0))) for w in walls)
+    if total_weight <= 1e-9:
+        return None
+    max_weight = max(float(w.get("effective_frame_weight", 0.0)) for w in walls)
+
+    candidate_index_sets: set[tuple[int, ...]] = set()
+    for i in range(n):
+        for j in range(i + 3, n + 1):
+            if j - i < n:
+                candidate_index_sets.add(tuple(range(i, j)))
+
+    weak_indices = [
+        idx
+        for idx, _w in sorted(
+            (
+                (i, float(w.get("effective_frame_weight", 0.0)))
+                for i, w in enumerate(walls)
+                if float(w.get("effective_frame_weight", 0.0))
+                <= float(max_outlier_relative_weight) * max_weight + 1e-9
+            ),
+            key=lambda item: item[1],
+        )[:8]
+    ]
+    if weak_indices:
+        all_idx = set(range(n))
+        for r in range(1, min(len(weak_indices), n - 3) + 1):
+            for drop_tuple in combinations(weak_indices, r):
+                kept = tuple(sorted(all_idx - set(drop_tuple)))
+                if len(kept) >= 3:
+                    candidate_index_sets.add(kept)
+
+    best_choice: dict[str, Any] | None = None
+    best_rank: tuple[int, float, float, float] | None = None
+
+    for kept_idx in sorted(candidate_index_sets):
+        kept = [walls[i] for i in kept_idx]
+        excluded = [walls[i] for i in range(n) if i not in kept_idx]
+        if not excluded:
+            continue
+
+        kept_weights = [max(0.0, float(w.get("effective_frame_weight", 0.0))) for w in kept]
+        kept_weight_sum = sum(kept_weights)
+        weight_frac = kept_weight_sum / total_weight
+        if weight_frac + 1e-9 < float(min_dominant_weight_fraction):
+            continue
+
+        median_kept_w = float(statistics.median(kept_weights))
+        if median_kept_w <= 1e-9:
+            continue
+        if any(
+            float(w.get("effective_frame_weight", 0.0))
+            > float(max_outlier_relative_weight) * median_kept_w + 1e-9
+            for w in excluded
+        ):
+            continue
+
+        sub_spacings = [float(b["offset_m"] - a["offset_m"]) for a, b in zip(kept, kept[1:])]
+        if any(s <= float(min_navigable_spacing_m) for s in sub_spacings):
+            continue
+        sub_mean = statistics.mean(sub_spacings)
+        if max(abs(s - sub_mean) for s in sub_spacings) > float(equal_spacing_tol_m):
+            continue
+        sub_rms = math.sqrt(sum((s - sub_mean) ** 2 for s in sub_spacings) / len(sub_spacings))
+
+        c_lo, c_hi, c_span, _clipped, _obs_sum, _long_ext, long_span_m, _frag = (
+            _clipped_common_intervals_and_longest(kept)
+        )
+        if c_span < float(min_common_span_m) or long_span_m < float(min_common_span_m):
+            continue
+
+        rank = (len(kept), float(weight_frac), float(long_span_m), -float(sub_rms))
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            kept_copies = [deepcopy(w) for w in kept]
+            for new_i, w in enumerate(kept_copies):
+                w["wall_index"] = new_i
+            excluded_copies = []
+            for ex in excluded:
+                ex_c = deepcopy(ex)
+                ex_w = float(ex_c.get("effective_frame_weight", 0.0))
+                ex_c["exclusion_reason"] = "outlier_outside_dominant_regular_pattern"
+                ex_c["obstacle_type"] = "excluded_parallel_structure"
+                ex_c["relative_weight_to_dominant_median"] = float(ex_w / median_kept_w)
+                excluded_copies.append(ex_c)
+            best_choice = {
+                "kept_walls": kept_copies,
+                "excluded_walls": excluded_copies,
+                "metadata": {
+                    "extracted": True,
+                    "original_wall_count": n,
+                    "kept_wall_count": len(kept_copies),
+                    "excluded_wall_count": len(excluded_copies),
+                    "dominant_weight_fraction": float(weight_frac),
+                    "dominant_median_wall_weight": float(median_kept_w),
+                    "excluded_max_relative_weight": float(
+                        max(ex["relative_weight_to_dominant_median"] for ex in excluded_copies)
+                    ),
+                    "kept_spacings_m": [float(s) for s in sub_spacings],
+                    "spacing_rms_m": float(sub_rms),
+                    "longest_contiguous_observed_span_m": float(long_span_m),
+                    "dominant_common_extent_m": [float(c_lo), float(c_hi)],
+                },
+            }
+
+    return best_choice
+
+
+def build_manual_confirmation_requirements(
+    *,
+    geometry_model: dict[str, Any] | None = None,
+    headland_m: float | None = None,
+    headland_provenance: str = "configured",
+    parameter_entries: dict[str, Any] | None = None,
+    excluded_obstacle_structures: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """List unobserved, uncorroborated, inferred, or obstacle items requiring operator confirmation."""
+    gm = geometry_model if isinstance(geometry_model, dict) else {}
+    entries = parameter_entries if isinstance(parameter_entries, dict) else {}
+    items: list[dict[str, Any]] = []
+
+    hl_entry = entries.get("headland_m") or {}
+    hl_prov = str(hl_entry.get("final_provenance", headland_provenance))
+    hl_val = hl_entry.get("final_value", headland_m)
+    if hl_prov != "manual":
+        items.append({
+            "item": "headland_m",
+            "status": hl_prov,
+            "current_value": float(hl_val) if hl_val is not None else None,
+            "units": "m",
+            "reason": "Phase 2 RGB-D perception does not verify free turning headland depth beyond crop rows.",
+            "action_required": "Verify physical headland turning clearance in the field or enter measured headland_m.",
+        })
+
+    fragmented = bool(gm.get("fragmented_longitudinal_coverage", False))
+    all_obs = bool(gm.get("endpoints_all_observed", False)) and not fragmented
+    if gm and not all_obs:
+        items.append({
+            "item": "row_endpoints",
+            "status": "fragmented_clipped" if fragmented else "inferred",
+            "current_value": gm.get("common_longitudinal_extent_m"),
+            "units": "m",
+            "reason": (
+                "Shared wall observations were longitudinally fragmented; navigable extent was clipped to the longest contiguous observed interval."
+                if fragmented
+                else "One or more crop wall endpoints are segmentation/image boundaries rather than physically observed row terminals."
+            ),
+            "action_required": "Confirm row start/end positions on the map before field execution.",
+        })
+
+    sp_entry_prov = str((entries.get("row_spacing_m") or {}).get("final_provenance", ""))
+    if (
+        gm
+        and gm.get("row_spacing_m") is not None
+        and sp_entry_prov not in {"assumed", "missing"}
+        and not bool(gm.get("spacing_corroborated_multi_gap", int(gm.get("wall_count", 0)) >= 3))
+    ):
+        items.append({
+            "item": "row_spacing_m",
+            "status": "single_gap_uncorroborated",
+            "current_value": gm.get("row_spacing_m"),
+            "units": "m",
+            "reason": "Only 2 parallel walls (1 inter-row gap) were observed; regularity could not be corroborated across multiple corridors.",
+            "action_required": "Verify physical inter-row spacing and confirm adjacent corridors.",
+        })
+
+    for name, entry in entries.items():
+        if name == "headland_m" or not entry.get("mandatory"):
+            continue
+        prov = str(entry.get("final_provenance", ""))
+        if prov in {"assumed", "missing"}:
+            items.append({
+                "item": str(name),
+                "status": prov,
+                "current_value": entry.get("final_value"),
+                "units": entry.get("units"),
+                "reason": (
+                    (entry.get("assumption_record") or {}).get("why_not_estimated_automatically")
+                    or f"Parameter {name} was {prov} and not automatically verified."
+                ),
+                "action_required": f"Confirm or override {name} manually in the Field Survey UI.",
+            })
+
+    obs_list = (
+        excluded_obstacle_structures
+        if excluded_obstacle_structures is not None
+        else (gm.get("excluded_obstacle_structures") or [])
+    )
+    if obs_list:
+        items.append({
+            "item": "excluded_obstacle_structures",
+            "status": "detected_outlier_kept_as_obstacle",
+            "current_value": [
+                {
+                    "wall_index": o.get("wall_index"),
+                    "offset_m": o.get("offset_m"),
+                    "length_m": o.get("length_m"),
+                    "exclusion_reason": o.get("exclusion_reason"),
+                }
+                for o in obs_list
+            ],
+            "units": "m",
+            "reason": (
+                f"{len(obs_list)} parallel cluster(s) fell outside the dominant regularly spaced row pattern "
+                "and are retained as collision-clearance obstacles."
+            ),
+            "action_required": "Inspect flagged outlier structure(s) on map/top-down plot to confirm whether they are physical obstacles.",
+        })
+
+    return items
+
+
 def estimate_field_geometry(
     frame_processing: dict[str, Any],
     *,
@@ -621,7 +899,10 @@ def estimate_field_geometry(
     min_obs_wall = int(recon_cfg.get("minimum_observations_per_wall", 10))
     min_wall_span_m = float(recon_cfg.get("minimum_wall_span_m", 0.8))
     min_common_span_m = float(recon_cfg.get("minimum_common_span_m", 0.8))
+    min_contiguous_span_m = float(recon_cfg.get("minimum_contiguous_common_span_m", min_common_span_m))
     equal_spacing_tol_m = float(recon_cfg.get("equal_spacing_tolerance_m", 0.25))
+    min_dominant_weight_fraction = float(recon_cfg.get("dominant_pattern_min_weight_fraction", 0.80))
+    max_outlier_relative_weight = float(recon_cfg.get("dominant_pattern_max_outlier_relative_weight", 0.35))
     min_survey_travel_m = float(recon_cfg.get("minimum_survey_travel_m", 0.5))
     endpoint_cand_tol_m = float(recon_cfg.get("endpoint_candidate_tolerance_m", 0.15))
     endpoint_cons_tol_m = float(recon_cfg.get("endpoint_group_gap_m", 0.10))
@@ -911,6 +1192,51 @@ def estimate_field_geometry(
         len(spacings) >= 2
         and max(abs(s - spacing_mean_m) for s in spacings) > equal_spacing_tol_m
     )
+    excluded_obstacle_structures: list[dict[str, Any]] = []
+    dominant_pattern_extraction: dict[str, Any] = {
+        "extracted": False,
+        "original_wall_count": len(walls),
+        "kept_wall_count": len(walls),
+        "excluded_wall_count": 0,
+    }
+    if irregular_spacing and len(walls) >= 4:
+        dom = _extract_dominant_regular_wall_pattern(
+            walls,
+            equal_spacing_tol_m=equal_spacing_tol_m,
+            min_navigable_spacing_m=min_navigable,
+            min_common_span_m=min_contiguous_span_m,
+            min_dominant_weight_fraction=min_dominant_weight_fraction,
+            max_outlier_relative_weight=max_outlier_relative_weight,
+        )
+        if dom is not None:
+            walls = dom["kept_walls"]
+            excluded_obstacle_structures = dom["excluded_walls"]
+            dominant_pattern_extraction = dom["metadata"]
+            spacings = [float(b["offset_m"] - a["offset_m"]) for a, b in zip(walls, walls[1:])]
+            navigable_spacings = [s for s in spacings if s > min_navigable]
+            spacing_mean_m = statistics.mean(spacings)
+            spacing_median_m = statistics.median(spacings)
+            spacing_rms = math.sqrt(sum((s - spacing_mean_m) ** 2 for s in spacings) / len(spacings))
+            spacing_mad = (
+                statistics.median(abs(s - spacing_median_m) for s in spacings)
+                if len(spacings) >= 2
+                else 0.0
+            )
+            irregular_spacing = (
+                len(spacings) >= 2
+                and max(abs(s - spacing_mean_m) for s in spacings) > equal_spacing_tol_m
+            )
+
+    spacing_corroborated_multi_gap = len(spacings) >= 2
+    if dominant_pattern_extraction.get("extracted"):
+        spacing_regularity_status = "dominant_regular_with_outliers_excluded"
+    elif spacing_corroborated_multi_gap and not irregular_spacing:
+        spacing_regularity_status = "regular_corroborated"
+    elif len(spacings) == 1:
+        spacing_regularity_status = "single_gap_uncorroborated"
+    else:
+        spacing_regularity_status = "irregular_unreconciled"
+    base_diagnostics["dominant_pattern_extraction"] = dominant_pattern_extraction
 
     if irregular_spacing:
         rep_spacings = navigable_spacings if navigable_spacings else spacings
@@ -996,26 +1322,36 @@ def estimate_field_geometry(
             ),
         }
 
-    common_lo = max(w["s_interval_m"][0] for w in walls)
-    common_hi = min(w["s_interval_m"][1] for w in walls)
-    common_span = common_hi - common_lo
+    (
+        inferred_common_lo,
+        inferred_common_hi,
+        inferred_common_span_m,
+        common_intervals_clipped,
+        common_observed_span_m,
+        longest_contiguous_extent,
+        longest_contiguous_observed_span_m,
+        fragmented_longitudinal_coverage,
+    ) = _clipped_common_intervals_and_longest(walls)
+    common_intervals = tuple((float(iv[0]), float(iv[1])) for iv in common_intervals_clipped)
 
-    common_intervals = tuple((float(a), float(b)) for a, b in walls[0]["observed_coverage_intervals_m"])
-    for wall in walls[1:]:
-        common_intervals = _intersect_interval_sets(
-            common_intervals,
-            [(float(a), float(b)) for a, b in wall["observed_coverage_intervals_m"]],
-        )
-    common_observed_span_m = sum(max(0.0, float(b - a)) for a, b in common_intervals)
-
-    if common_span < min_common_span_m:
+    if (
+        inferred_common_span_m < min_common_span_m
+        or longest_contiguous_observed_span_m < min_contiguous_span_m
+    ):
         return {
             "status": "ABSTAINED_INSUFFICIENT_COMMON_SUPPORT",
-            "reason": f"Common observed span across walls is {common_span:.3f} m < {min_common_span_m:.2f} m.",
+            "reason": (
+                f"Common observed span across walls is {inferred_common_span_m:.3f} m "
+                f"(longest contiguous observed support={longest_contiguous_observed_span_m:.3f} m; "
+                f"thresholds span>={min_common_span_m:.2f} m, contiguous>={min_contiguous_span_m:.2f} m)."
+            ),
             "diagnostics": {
                 **base_diagnostics,
                 "walls": walls,
-                "common_span_m": common_span,
+                "common_span_m": inferred_common_span_m,
+                "longest_contiguous_observed_span_m": longest_contiguous_observed_span_m,
+                "min_contiguous_common_span_m": min_contiguous_span_m,
+                "excluded_obstacle_structures": excluded_obstacle_structures,
                 "common_observed_coverage_intervals_m": [[float(a), float(b)] for a, b in common_intervals],
             },
             "parameters_by_status": base_params(det=detected_base),
@@ -1027,18 +1363,25 @@ def estimate_field_geometry(
                 direction_status=direction_status,
                 walls=walls,
                 spacings=spacings,
-                common_lo=common_lo,
-                common_hi=common_hi,
+                common_lo=inferred_common_lo,
+                common_hi=inferred_common_hi,
                 clearance_m=clearance_m,
             ),
         }
+
+    common_lo = float(longest_contiguous_extent[0])
+    common_hi = float(longest_contiguous_extent[1])
+    common_span = float(longest_contiguous_observed_span_m)
 
     lane_offsets = [(a["offset_m"] + b["offset_m"]) / 2.0 for a, b in zip(walls, walls[1:])]
     lane_count = len(lane_offsets)
     anchor_s = (common_lo + common_hi) / 2.0
     row_anchor_xy = point_from_row_coordinates(anchor_s, lane_offsets[0], row_direction_deg)
 
-    all_endpoints_observed = all(w["endpoint_status"] == ["observed", "observed"] for w in walls)
+    all_endpoints_observed = (
+        all(w["endpoint_status"] == ["observed", "observed"] for w in walls)
+        and not fragmented_longitudinal_coverage
+    )
     observed_ends = [
         {
             "wall_index": w["wall_index"],
@@ -1153,6 +1496,14 @@ def estimate_field_geometry(
         "common_observed_coverage_intervals_m": [[float(a), float(b)] for a, b in common_intervals],
         "common_observed_coverage_span_m": float(common_observed_span_m),
         "row_anchor_xy_odom_m": [float(row_anchor_xy[0]), float(row_anchor_xy[1])],
+        "longest_contiguous_observed_span_m": float(longest_contiguous_observed_span_m),
+        "inferred_common_longitudinal_extent_m": [float(inferred_common_lo), float(inferred_common_hi)],
+        "inferred_common_span_m": float(inferred_common_span_m),
+        "fragmented_longitudinal_coverage": bool(fragmented_longitudinal_coverage),
+        "spacing_corroborated_multi_gap": bool(spacing_corroborated_multi_gap),
+        "spacing_regularity_status": spacing_regularity_status,
+        "excluded_obstacle_structures": excluded_obstacle_structures,
+        "dominant_pattern_extraction": dominant_pattern_extraction,
         "walls": walls,
         "endpoints_all_observed": all_endpoints_observed,
         "endpoint_evidence_summary": endpoint_summary,
@@ -1311,9 +1662,14 @@ def plan_mission_from_geometry(
         row_anchor_xy = tuple(float(v) for v in geometry_model["row_anchor_xy_odom_m"])
 
     lane_count = int(geometry_model["lane_count"])
+    fragmented_coverage = bool(geometry_model.get("fragmented_longitudinal_coverage", False))
     base_end_margin = headland_m + 2.0 * clearance_m + turn_clearance_margin_m
-    start_margin = base_end_margin + max(0.0, common_lo - furthest_wall_start)
-    end_margin = base_end_margin + max(0.0, furthest_wall_end - common_hi)
+    if fragmented_coverage and not direction_overridden:
+        start_margin = base_end_margin
+        end_margin = base_end_margin
+    else:
+        start_margin = base_end_margin + max(0.0, common_lo - furthest_wall_start)
+        end_margin = base_end_margin + max(0.0, furthest_wall_end - common_hi)
     side_margin = max(lateral_margin_m, clearance_m + headland_m)
     field_s_lo = common_lo - start_margin
     field_s_hi = common_hi + end_margin
@@ -1321,10 +1677,35 @@ def plan_mission_from_geometry(
     field_n_hi = field_n_hi_base + side_margin
 
     frame_id = str(geometry_model.get("coordinate_frame", "odom"))
-    crop_walls_xy = [
-        [[float(p[0]), float(p[1])] for p in w["endpoints_xy_odom_m"]]
-        for w in walls
-    ]
+    if fragmented_coverage and not direction_overridden:
+        crop_walls_xy = []
+        for w in walls:
+            ws_lo = float(w["s_interval_m"][0])
+            ws_hi = float(w["s_interval_m"][1])
+            cov_ivs = w.get("observed_coverage_intervals_m") or []
+            added_seg = False
+            for iv in cov_ivs:
+                if len(iv) >= 2:
+                    sa = max(ws_lo, float(iv[0]))
+                    sb = min(ws_hi, float(iv[1]))
+                    if sb > sa + 1e-4:
+                        crop_walls_xy.append([
+                            list(point_from_row_coordinates(sa, float(w["offset_m"]), row_direction_deg)),
+                            list(point_from_row_coordinates(sb, float(w["offset_m"]), row_direction_deg)),
+                        ])
+                        added_seg = True
+            if not added_seg:
+                crop_walls_xy.append([[float(p[0]), float(p[1])] for p in w["endpoints_xy_odom_m"]])
+    else:
+        crop_walls_xy = [
+            [[float(p[0]), float(p[1])] for p in w["endpoints_xy_odom_m"]]
+            for w in walls
+        ]
+    excluded_obstacles = list(geometry_model.get("excluded_obstacle_structures") or [])
+    for obs in excluded_obstacles:
+        obs_ends = obs.get("endpoints_xy_odom_m")
+        if isinstance(obs_ends, (list, tuple)) and len(obs_ends) == 2:
+            crop_walls_xy.append([[float(p[0]), float(p[1])] for p in obs_ends])
     vertices_xy = [
         list(point_from_row_coordinates(field_s_lo, field_n_lo, row_direction_deg)),
         list(point_from_row_coordinates(field_s_hi, field_n_lo, row_direction_deg)),
@@ -1371,7 +1752,17 @@ def plan_mission_from_geometry(
     wall_clearances = list(planner_response.get("wall_clearances_m", []))
     min_clearance = planner_response.get("minimum_wall_clearance_m")
     route_length_m = float(planner_response["distance_m"])
-    all_endpoints_observed = bool(geometry_model.get("endpoints_all_observed", False))
+    all_endpoints_observed = (
+        bool(geometry_model.get("endpoints_all_observed", False))
+        and not bool(geometry_model.get("fragmented_longitudinal_coverage", False))
+    )
+    hl_prov = str(cfg_params.get("headland_m", {}).get("source", "")).startswith("user_override") and "manual" or "configured"
+    confirmation_items = build_manual_confirmation_requirements(
+        geometry_model=geometry_model,
+        headland_m=headland_m,
+        headland_provenance=hl_prov,
+        excluded_obstacle_structures=excluded_obstacles,
+    )
 
     effective_geometry = dict(geometry_model)
     effective_geometry["parameters_by_status"] = params_by_status
@@ -1384,6 +1775,16 @@ def plan_mission_from_geometry(
         "execution_authorized": False,
         "gnss_used": False,
         "endpoints_all_observed": all_endpoints_observed,
+        "longest_contiguous_observed_span_m": float(
+            geometry_model.get("longest_contiguous_observed_span_m", max(0.0, common_hi - common_lo))
+        ),
+        "fragmented_longitudinal_coverage": bool(fragmented_coverage),
+        "spacing_corroborated_multi_gap": bool(
+            geometry_model.get("spacing_corroborated_multi_gap", int(geometry_model.get("wall_count", len(walls))) >= 3)
+        ),
+        "excluded_obstacle_structures": excluded_obstacles,
+        "requires_operator_confirmation": bool(confirmation_items),
+        "manual_confirmation_required": confirmation_items,
         "row_count": len(row_paths_odom),
         "waypoint_count": len(waypoints_odom),
         "route_length_m": route_length_m,

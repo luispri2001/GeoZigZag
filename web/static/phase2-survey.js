@@ -3,6 +3,8 @@
   "use strict";
 
   const $ = id => document.getElementById(id);
+  const planning = window.GeoZigZagPlanningState;
+  let loadToken = 0;
 
   const state = {
     runs: [],
@@ -10,7 +12,6 @@
     runData: null,
     geometryModel: null,
     config: null,
-    missionCandidate: null,
     experimentalMissionCandidate: null,
     showExperimentalMission: false,
     parameterSummary: null,
@@ -22,6 +23,8 @@
     odomReconComparison: null,
     availableAssets: {},
     status: "IDLE",
+    pending: false,
+    routeStatus: { type: "idle", title: "No survey loaded", detail: "Choose a Phase 2 run or load field_geometry.json." },
     reason: "",
   };
 
@@ -41,10 +44,33 @@
     return String(val);
   }
 
+  function currentAcceptedMission() {
+    return planning.isMissionCurrent("phase2") ? planning.getState().phase2.mission : null;
+  }
+
   function activeMissionCandidate() {
     return state.showExperimentalMission && state.experimentalMissionCandidate
       ? state.experimentalMissionCandidate
-      : state.missionCandidate;
+      : currentAcceptedMission();
+  }
+
+  function hasGeographicEvidence() {
+    const data = state.runData;
+    const origin = data?.geographic_reference?.origin_wgs84;
+    return data?.gnss_used === true && data.geographic_reference?.valid === true &&
+      Array.isArray(origin) && origin.length === 2 && origin.every(Number.isFinite) &&
+      Math.abs(origin[0]) <= 90 && Math.abs(origin[1]) <= 180 &&
+      (!state.geometryModel || state.geometryModel.coordinate_frame === "local_enu");
+  }
+
+  function canExportMission() {
+    const mission = activeMissionCandidate();
+    return Boolean(mission && !state.pending && (state.showExperimentalMission ||
+      !(mission.requires_operator_confirmation ?? state.runData?.requires_operator_confirmation)));
+  }
+
+  function excludedStructures() {
+    return state.geometryModel?.excluded_obstacle_structures || state.runData?.excluded_obstacle_structures || [];
   }
 
   function displayWalls() {
@@ -67,10 +93,8 @@
   }
 
   function setStatus(statusText, detailText, tone = "idle") {
-    const box = $("surveyStatusCard");
-    if (!box) return;
-    box.className = `run-state ${tone}`;
-    box.innerHTML = `<div><strong>${escapeHtml(statusText)}</strong><span>${escapeHtml(detailText || "")}</span></div>`;
+    state.routeStatus = { type: tone, title: statusText, detail: detailText || "" };
+    window.dispatchEvent(new Event("geozigzag:phase2state"));
   }
 
   function collectBounds() {
@@ -86,7 +110,7 @@
     state.trajectoryPoints.forEach(pushPt);
     const anchorInfo = laneAnchorInfo();
     if (anchorInfo) pushPt(anchorInfo.value);
-    for (const wall of displayWalls()) {
+    for (const wall of [...displayWalls(), ...excludedStructures()]) {
       (wall.endpoints_xy_odom_m || []).forEach(pushPt);
     }
     const mission = activeMissionCandidate();
@@ -193,6 +217,16 @@
       parts.push(`<polyline fill="none" stroke="#334155" stroke-width="1.8" stroke-opacity="0.85" points="${ptsAttr}" />`);
     }
 
+    for (const polygon of state.runData?.observed_extent_xy || []) {
+      const points = polygon.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y).toFixed(1)}`).join(" ");
+      parts.push(`<polygon data-layer="observed-extent" points="${points}" fill="#38bdf8" fill-opacity="0.14" stroke="#0284c7" stroke-dasharray="4,4" />`);
+    }
+    for (const wall of excludedStructures()) {
+      const ends = wall.endpoints_xy_odom_m || [];
+      if (ends.length !== 2) continue;
+      const points = ends.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y).toFixed(1)}`).join(" ");
+      parts.push(`<polyline data-layer="excluded-obstacle" points="${points}" fill="none" stroke="#ea580c" stroke-width="3" stroke-dasharray="3,3" />`);
+    }
     const mission = activeMissionCandidate();
     if (mission) {
       if ((mission.polygon_xy_odom_m || []).length >= 3) {
@@ -280,6 +314,7 @@
   function renderMetricsAndStatus() {
     const geom = state.geometryModel;
     const mission = activeMissionCandidate();
+    const acceptedMission = currentAcceptedMission();
     const partials = state.abstentionReport && state.abstentionReport.partial_estimates || {};
     const laneRecord = state.parameterSummary && state.parameterSummary.parameters && state.parameterSummary.parameters.lane_count;
     const laneCount = geom && geom.lane_count !== undefined
@@ -315,7 +350,10 @@
         const n = (state.experimentalMissionCandidate.assumed_parameters || []).length;
         missionBadge.textContent = `UNVALIDATED EXPERIMENTAL · ${n} assumption${n === 1 ? "" : "s"}`;
         missionBadge.classList.add("experimental");
-      } else if (state.missionCandidate) {
+      } else if (acceptedMission && !canExportMission()) {
+        missionBadge.textContent = "PROPOSAL · OPERATOR REVIEW REQUIRED";
+        missionBadge.classList.add("partial");
+      } else if (acceptedMission) {
         missionBadge.textContent = "ACCEPTED PLANNING RESULT · EXECUTION DISABLED";
         missionBadge.classList.add("accepted");
       } else if (state.abstentionReport && String(state.status).startsWith("ABSTAINED_")) {
@@ -326,35 +364,50 @@
       }
     }
 
-    if (state.showExperimentalMission && state.experimentalMissionCandidate) {
+    if (state.pending) {
+      setStatus("Pending changes", "Generate a new mission to update the route and exports.", "pending");
+    } else if (state.showExperimentalMission && state.experimentalMissionCandidate) {
       const assumptions = (state.experimentalMissionCandidate.assumed_parameters || []).length;
       setStatus("Unvalidated experimental proposal", `${assumptions} assumed parameter(s) · execution disabled`, "warn");
-    } else if (state.status === "PLANNED" || state.status === "PLAN_READY_EXECUTION_DISABLED") {
-      setStatus("Mission ready (planning only)", "No GNSS · execution_authorized=false", "ok");
+    } else if (acceptedMission && !canExportMission()) {
+      setStatus("Review required", "Confirm the field information to generate and export a plan.", "warn");
+    } else if (acceptedMission) {
+      setStatus("Mission ready (planning only)", `${hasGeographicEvidence() ? "Georeferenced" : "Local metric"} · execution disabled`, "ok");
     } else if (String(state.status).startsWith("ABSTAINED_")) {
       setStatus(state.status, state.reason || "Planner abstained cleanly.", "warn");
     } else if (state.status === "IDLE") {
       setStatus("No survey loaded", "Choose a Phase 2 run or load field_geometry.json.", "idle");
+    } else if (geom && ["PLANNED", "PLAN_READY_EXECUTION_DISABLED", "GEOMETRY_READY"].includes(state.status)) {
+      setStatus("Geometry ready for review", "Review the planning values and generate a mission.", "idle");
     } else {
       setStatus(state.status, state.reason || "", "warn");
     }
 
     const dl = $("surveyDownloadMission");
     if (dl) {
-      if (mission) {
+      if (dl.dataset.blobUrl) {
+        URL.revokeObjectURL(dl.dataset.blobUrl);
+        delete dl.dataset.blobUrl;
+      }
+      if (canExportMission()) {
+        const geographic = hasGeographicEvidence() && mission.gnss_used === true;
         const exportPayload = {
           ...mission,
-          frame_id: "odom",
-          units: { position: "m", yaw: "rad" },
-          gnss_used: false,
+          frame_id: mission.frame_id || "odom",
+          units: mission.units || { position: "m", yaw: "rad" },
+          gnss_used: geographic,
           execution_authorized: false,
         };
+        if (!geographic) {
+          for (const key of Object.keys(exportPayload)) {
+            if (key.endsWith("_wgs84") || key === "geographic_reference") delete exportPayload[key];
+          }
+        }
         const blob = new Blob([JSON.stringify(exportPayload, null, 2) + "\n"], { type: "application/json" });
-        if (dl.dataset.blobUrl) URL.revokeObjectURL(dl.dataset.blobUrl);
         const url = URL.createObjectURL(blob);
         dl.dataset.blobUrl = url;
         dl.href = url;
-        dl.download = `geozigzag_local_mission_${state.currentRunId || "custom"}.json`;
+        dl.download = `geozigzag_${geographic ? "wgs84" : "local"}_mission_${state.currentRunId || "custom"}.json`;
         dl.setAttribute("aria-disabled", "false");
         dl.removeAttribute("tabindex");
       } else {
@@ -365,8 +418,29 @@
     }
   }
 
-  function renderProvenanceSection() {
-    if (window.GeoZigZagPhase2Workflow) window.GeoZigZagPhase2Workflow.renderParameters();
+  function renderContractDiagnostics() {
+    const box = $("surveyContractDiagnostics");
+    const data = state.runData;
+    if (!data) { box.textContent = ""; return; }
+    const geometry = data.geometry_model || {};
+    const arbitration = data.source_arbitration;
+    const labels = { primary_odom: "EKF", zed_odom: "ZED", wheel_odom: "Wheel" };
+    const source = labels[data.selected_odom_source] || data.selected_odom_source || "None";
+    const span = geometry.longest_contiguous_observed_span_m;
+    const extent = geometry.inferred_common_longitudinal_extent_m;
+    const spacing = geometry.spacing_regularity_status;
+    const parts = [
+      `Source: ${source}${hasGeographicEvidence() ? " + RTK/GNSS" : ""}`,
+      data.source_arbitration_status && `Arbitration: ${data.source_arbitration_status.replaceAll("_", " ")}`,
+      Number.isFinite(span) && `Contiguous observed span: ${span.toFixed(2)} m`,
+      Array.isArray(extent) && `Inferred extent: ${extent.map(value => Number(value).toFixed(2)).join(" to ")} m`,
+      geometry.fragmented_longitudinal_coverage && "Fragmented observed coverage",
+      spacing && `Spacing: ${spacing.replaceAll("_", " ")}`,
+      geometry.spacing_corroborated_multi_gap === false && "Spacing supported by a single gap",
+      excludedStructures().length > 0 && `Excluded obstacles: ${excludedStructures().length}`,
+    ].filter(Boolean);
+    box.innerHTML = parts.map(part => `<div>${escapeHtml(part)}</div>`).join("") +
+      (arbitration ? `<details><summary>Source selection evidence</summary><pre class="job-log">${escapeHtml(JSON.stringify(arbitration, null, 2))}</pre></details>` : "");
   }
 
   function renderOdometryAndAssets() {
@@ -428,10 +502,11 @@
     if ($("surveyStartCorner")) $("surveyStartCorner").value = String(getCfg("start_corner", "se"));
   }
 
-  function renderAll() {
+  function renderAll({ renderParameters = false } = {}) {
     renderSvgCanvas();
     renderMetricsAndStatus();
-    renderProvenanceSection();
+    if (renderParameters) window.GeoZigZagPhase2Workflow?.renderParameters();
+    renderContractDiagnostics();
     renderOdometryAndAssets();
     if (window.GeoZigZagPhase2Workflow) window.GeoZigZagPhase2Workflow.renderWorkflowState();
   }
@@ -465,18 +540,21 @@
   }
 
   async function loadRunById(runId) {
+    const token = ++loadToken;
     if (!runId) return;
     try {
       const resp = await fetch(`/api/phase2/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
       const data = await resp.json();
+      if (token !== loadToken) return;
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      planning.loadPhase2Run(data);
+      state.pending = false;
       state.currentRunId = runId;
       state.runData = data;
       state.geometryModel = data.geometry_model || null;
       state.config = data.configuration || {};
-      state.missionCandidate = data.mission_candidate || null;
       state.experimentalMissionCandidate = data.experimental_mission_candidate || null;
-      state.showExperimentalMission = !state.missionCandidate && Boolean(state.experimentalMissionCandidate);
+      state.showExperimentalMission = !data.mission_candidate && Boolean(state.experimentalMissionCandidate);
       state.parameterSummary = data.parameter_summary || null;
       state.abstentionReport = data.abstention_report || null;
       state.parametersByStatus = data.parameters_by_status || { detected: {}, inferred: {}, configured: {} };
@@ -491,10 +569,10 @@
       state.reason = (data.abstention_report && data.abstention_report.reason) || "";
       if ($("surveyRunSelect")) $("surveyRunSelect").value = runId;
       populateOverrideInputs();
-      renderAll();
+      renderAll({ renderParameters: true });
       window.dispatchEvent(new CustomEvent("geozigzag:runloaded", { detail: state }));
     } catch (err) {
-      setStatus("Failed to load run", String(err.message || err), "err");
+      if (token === loadToken) setStatus("Failed to load run", String(err.message || err), "err");
     }
   }
 
@@ -529,18 +607,23 @@
     return overrides;
   }
 
-  async function replanSurvey(parameterReview = null) {
-    setStatus("Planning local-metric mission…", "No GNSS · validating crop-wall clearances", "busy");
+  async function replanSurvey(parameterReview = null, localGeometryConfirmed = false) {
+    const token = loadToken;
+    const revision = planning.getState().phase2.revision;
+    const isStale = () => token !== loadToken || planning.getState().phase2.revision !== revision;
+    setStatus("Planning mission…", "Checking crop-wall and turning clearances", "busy");
     try {
       const payload = state.currentRunId && parameterReview
         ? { run_id: state.currentRunId, parameter_review: parameterReview, overrides: gatherOverrides() }
         : { geometry_model: state.geometryModel, config: state.config || {}, overrides: gatherOverrides() };
+      if (localGeometryConfirmed) payload.local_geometry_confirmed = true;
       const resp = await fetch("/api/phase2/plan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       const data = await resp.json();
+      if (isStale()) return { stale: true };
       if (!resp.ok) {
         const error = new Error(data.error || `HTTP ${resp.status}`);
         error.details = data;
@@ -548,15 +631,15 @@
       }
       state.status = data.status;
       state.reason = data.reason || "";
-      state.missionCandidate = data.mission_candidate || null;
-      state.experimentalMissionCandidate = null;
+      planning.setMission("phase2", data.mission_candidate || null);
+      state.pending = false;
       state.showExperimentalMission = false;
       if (data.geometry_model) state.geometryModel = data.geometry_model;
-      state.parametersByStatus = data.parameters_by_status || state.parametersByStatus;
       renderAll();
       window.dispatchEvent(new CustomEvent("geozigzag:planupdated", { detail: { ok: true, data } }));
       return { ok: true, data };
     } catch (err) {
+      if (isStale()) return { stale: true };
       setStatus("Re-plan failed", String(err.message || err), "err");
       const result = { ok: false, error: String(err.message || err), details: err.details || {} };
       window.dispatchEvent(new CustomEvent("geozigzag:planupdated", { detail: result }));
@@ -566,21 +649,27 @@
 
   function loadJsonFile(file) {
     if (!file) return;
+    const token = ++loadToken;
     const reader = new FileReader();
     reader.onload = () => {
+      if (token !== loadToken) return;
       try {
         const parsed = JSON.parse(String(reader.result || ""));
-        const geom = parsed.geometry_model || (parsed.walls ? parsed : null);
-        if (!geom || !Array.isArray(geom.walls)) {
+        const imported = parsed.geometry_model || (parsed.walls ? parsed : null);
+        if (!imported || !Array.isArray(imported.walls)) {
           throw new Error("JSON does not contain reconstructed walls.");
         }
+        const { geographic_reference, geographic_alignment, ...geom } = imported;
+        planning.loadPhase2Run({ geometry_model: geom });
+        state.pending = false;
         state.currentRunId = null;
+        state.runData = null;
+        $("surveyRunSelect").value = "";
         state.geometryModel = geom;
         state.abstentionReport = parsed.abstention_report || null;
         state.config = parsed.configuration || parsed.config || state.config || {};
-        state.missionCandidate = parsed.mission_candidate || null;
         state.experimentalMissionCandidate = parsed.experimental_mission_candidate || null;
-        state.showExperimentalMission = !state.missionCandidate && Boolean(state.experimentalMissionCandidate);
+        state.showExperimentalMission = !parsed.mission_candidate && Boolean(state.experimentalMissionCandidate);
         state.parameterSummary = parsed.parameter_summary || null;
         state.parametersByStatus = parsed.parameters_by_status || geom.parameters_by_status || { detected: {}, inferred: {}, configured: {} };
         state.observationPoints = parsed.observation_points_xy || [];
@@ -588,10 +677,11 @@
         state.odometryComparison = parsed.odometry_comparison || null;
         state.odomReconComparison = parsed.odom_reconstruction_comparison || null;
         state.availableAssets = {};
-        state.status = state.missionCandidate ? "PLANNED" : (parsed.status || geom.status || "GEOMETRY_READY");
+        state.status = parsed.status || geom.status || "GEOMETRY_READY";
+        state.manifestStatus = state.status;
         state.reason = parsed.reason || "";
         populateOverrideInputs();
-        renderAll();
+        renderAll({ renderParameters: true });
       } catch (err) {
         setStatus("Invalid JSON file", String(err.message || err), "err");
       }
@@ -609,25 +699,26 @@
 
   window.GeoZigZagSurvey = {
     onActivate() {
-      if (!state.runs.length && !window.GeoZigZagPhase2Workflow) loadRunsList(false);
-      else renderAll();
       if (window.GeoZigZagPhase2Workflow) window.GeoZigZagPhase2Workflow.onActivate();
+      else if (!state.runs.length) loadRunsList(false);
     },
     renderAll,
     loadRunsList,
     loadRunById,
     replanSurvey,
-    getState: () => state,
+    getState: () => ({ ...state, missionCandidate: currentAcceptedMission() }),
+    getRouteState: () => state.routeStatus,
+    hasLocalEvidence: () => Boolean(state.currentRunId || state.geometryModel),
     activeMissionCandidate,
-    clearMission({ render = true } = {}) {
-      state.missionCandidate = null;
+    canExportMission,
+    hasGeographicEvidence,
+    populateOverrideInputs,
+    markMissionPending() {
+      state.pending = true;
       state.status = state.manifestStatus || "REVIEW_PENDING";
-      state.reason = "Parameter values changed. Generate a new mission to refresh the preview.";
-      if (render) renderAll();
-      else {
-        renderSvgCanvas();
-        renderMetricsAndStatus();
-      }
+      if (state.runData) state.geometryModel = state.runData.geometry_model || null;
+      renderSvgCanvas();
+      renderMetricsAndStatus();
     },
     showExperimentalMission(show) {
       state.showExperimentalMission = Boolean(show && state.experimentalMissionCandidate);

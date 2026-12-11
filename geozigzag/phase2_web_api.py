@@ -6,12 +6,15 @@ import json
 import math
 import os
 import re
+import statistics
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .field_survey.geography import enu_to_wgs84, point_from_row_coordinates, row_basis
 from .phase2_contracts import parameter_record
 from .phase2_field_planner import plan_mission_from_geometry
+from .phase2_georef import plan_geographic_mission_from_geometry
 
 DEFAULT_PHASE2_RUNS_DIR = Path.home() / ".local/share/geozigzag/phase2/artifacts"
 
@@ -21,6 +24,7 @@ ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "experimental_topdown_png": ("visualizations/topdown_experimental_mission.png", "image/png"),
     "experimental_topdown_svg": ("visualizations/topdown_experimental_mission.svg", "image/svg+xml"),
     "odometry_png": ("odometry/odometry_comparison.png", "image/png"),
+    "gnss_trajectory_png": ("gnss/gnss_trajectory_comparison.png", "image/png"),
     "sample_rgbd_png": ("visualizations/sample_rgbd_panels.png", "image/png"),
     "report_md": ("FIELD_EVALUATION_REPORT.md", "text/markdown; charset=utf-8"),
 }
@@ -79,9 +83,9 @@ def validate_parameter_review(
             "The selected run has no valid parameter_summary.",
             {"status": "BLOCKED", "blocking_parameters": list(MANDATORY_REVIEW_PARAMETERS), "issues": {}},
         )
-    if not isinstance(review, dict) or set(review) != {"parameters"} or not isinstance(review.get("parameters"), dict):
+    if not isinstance(review, dict) or set(review) - {"parameters", "confirmations"} or not isinstance(review.get("parameters"), dict):
         raise ParameterReviewError(
-            "parameter_review must contain only a parameters object.",
+            "parameter_review must contain a parameters object and optional confirmations.",
             {"status": "BLOCKED", "blocking_parameters": ["parameter_review"], "issues": {"parameter_review": ["invalid_shape"]}},
         )
 
@@ -92,7 +96,27 @@ def validate_parameter_review(
     for unknown in sorted(set(supplied) - set(MANDATORY_REVIEW_PARAMETERS)):
         issues.setdefault(str(unknown), []).append("unsupported_parameter")
 
-    values: dict[str, Any] = {}
+    required = list(dict.fromkeys(
+        item["item"] for item in parameter_summary.get("manual_confirmation_required", [])
+        if isinstance(item, dict) and isinstance(item.get("item"), str)
+    ))
+    confirmations = review.get("confirmations", {})
+    if not isinstance(confirmations, dict) or any(
+        name not in required or name in MANDATORY_REVIEW_PARAMETERS or not isinstance(value, bool)
+        for name, value in confirmations.items()
+    ):
+        issues["confirmations"] = ["unsupported_confirmation"]
+        confirmations = {}
+    confirmed_items = []
+    for name in required:
+        entry = supplied.get(name) if name in MANDATORY_REVIEW_PARAMETERS else None
+        confirmed = entry.get("confirmed") if isinstance(entry, dict) else confirmations.get(name)
+        if confirmed is True:
+            confirmed_items.append(name)
+        else:
+            issues[name] = ["operator_confirmation_required"]
+
+    frame = parameter_summary.get("coordinate_frame", "odom")
     for name in MANDATORY_REVIEW_PARAMETERS:
         canonical = records.get(name)
         entry = supplied.get(name)
@@ -146,8 +170,8 @@ def validate_parameter_review(
         if isinstance(canonical, dict):
             if canonical.get("units") != _REVIEW_PARAMETER_UNITS[name]:
                 field_issues.append("contract_units_mismatch")
-            if canonical.get("coordinate_frame") != "odom":
-                field_issues.append("coordinate_frame_must_be_odom")
+            if frame not in {"odom", "local_enu"} or canonical.get("coordinate_frame") != frame:
+                field_issues.append("coordinate_frame_mismatch")
             automatic_provenance = canonical.get("automatic_provenance") or canonical.get("final_provenance")
             final_provenance = canonical.get("final_provenance") or automatic_provenance
             if automatic_provenance not in _KNOWN_PROVENANCE or final_provenance not in _KNOWN_PROVENANCE:
@@ -161,6 +185,7 @@ def validate_parameter_review(
             if (requires_confirmation or changed) and not confirmed:
                 field_issues.append("operator_confirmation_required")
 
+            review_confirmation = requires_confirmation or changed or name in required
             final_value = value if not any(issue.startswith("expected_") for issue in field_issues) and value is not None else None
             final_source = "manual" if changed or requires_confirmation or final_provenance == "manual" else final_provenance
             normalized[name] = {
@@ -174,13 +199,13 @@ def validate_parameter_review(
                 "original_final_value": canonical.get("final_value"),
                 "original_final_provenance": canonical.get("final_provenance"),
                 "final_provenance": final_source,
-                "confirmed_by_operator": bool(confirmed and (requires_confirmation or changed)),
-                "confirmation_required": requires_confirmation or changed,
-                "validation_status": "operator_confirmed" if requires_confirmation and confirmed else validation_status,
+                "confirmed_by_operator": bool(confirmed and review_confirmation),
+                "confirmation_required": review_confirmation,
+                "original_validation_status": validation_status,
+                "validation_status": "operator_confirmed" if review_confirmation and confirmed else validation_status,
                 "notes": canonical.get("notes"),
                 "assumption_record": canonical.get("assumption_record"),
             }
-        values[name] = value
         if field_issues:
             issues[name] = field_issues
 
@@ -191,7 +216,8 @@ def validate_parameter_review(
             "Parameter review is incomplete or invalid: " + ", ".join(blocking),
             detail,
         )
-    return {"status": "READY", "blocking_parameters": [], "issues": {}, "parameters": normalized}
+    return {"status": "READY", "blocking_parameters": [], "issues": {},
+            "parameters": normalized, "confirmed_items": confirmed_items}
 
 
 def _project_wall_extent(geometry_model: dict[str, Any], direction_deg: float) -> tuple[float, float]:
@@ -219,6 +245,18 @@ def _apply_parameter_review_to_geometry(
     original_direction = float(geometry["row_direction_deg"])
     direction = float(params["row_direction_deg"]["value"])
     current_extent = geometry.get("common_longitudinal_extent_m")
+    if direction != original_direction:
+        if geometry.get("fragmented_longitudinal_coverage"):
+            raise ParameterReviewError(
+                "Changing direction on fragmented observations requires a manually defined field.",
+                {"status": "BLOCKED", "blocking_parameters": ["row_direction_deg"],
+                 "issues": {"row_direction_deg": ["fragmented_coverage_requires_original_direction"]}},
+            )
+        along, normal = row_basis(direction)
+        for wall in geometry.get("walls", []):
+            endpoints = wall["endpoints_xy_odom_m"]
+            wall["s_interval_m"] = sorted(x * along[0] + y * along[1] for x, y in endpoints)
+            wall["offset_m"] = statistics.mean(x * normal[0] + y * normal[1] for x, y in endpoints)
     if direction != original_direction or not isinstance(current_extent, (list, tuple)) or len(current_extent) != 2:
         current_extent = _project_wall_extent(geometry, direction)
     extent_midpoint = (float(current_extent[0]) + float(current_extent[1])) / 2.0
@@ -366,6 +404,18 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             mtime_ns = (run_dir / "manifest.json").stat().st_mtime_ns
         except OSError:
             mtime_ns = 0
+        geo_ref = manifest.get("geographic_reference") or {}
+        param_sum_light = _read_json_optional(run_dir / "planning" / "parameter_summary.json")
+        exp_comp_light = _read_json_optional(run_dir / "planning" / "experimental_parameter_completion.json")
+        mc_light = _read_json_optional(mission_path) if mission_path.is_file() else None
+        if isinstance(param_sum_light, dict) and "requires_operator_confirmation" in param_sum_light:
+            req_confirm = bool(param_sum_light["requires_operator_confirmation"])
+        elif isinstance(mc_light, dict) and "requires_operator_confirmation" in mc_light:
+            req_confirm = bool(mc_light["requires_operator_confirmation"])
+        elif isinstance(exp_comp_light, dict) and "requires_operator_confirmation" in exp_comp_light:
+            req_confirm = bool(exp_comp_light["requires_operator_confirmation"])
+        else:
+            req_confirm = manifest.get("status") != "PLAN_READY_EXECUTION_DISABLED"
         summary = {
             "run_id": run_id,
             "task_id": manifest.get("task_id"),
@@ -373,7 +423,13 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
             "status": manifest.get("status"),
             "source_rosbag": (manifest.get("source") or {}).get("rosbag"),
             "gnss_used": bool(manifest.get("gnss_used", False)),
+            "localization_strategy": manifest.get("localization_strategy", "local_odom_only"),
+            "selected_odom_source": manifest.get("selected_odom_source"),
+            "source_arbitration_status": manifest.get("source_arbitration_status"),
+            "geographic_aligned": bool(geo_ref.get("valid", False)),
+            "has_gnss_quality": (run_dir / "gnss" / "gnss_quality.json").is_file(),
             "physical_robot_accessed": bool(manifest.get("physical_robot_accessed", False)),
+            "requires_operator_confirmation": req_confirm,
             "has_geometry": geom_path.is_file(),
             "has_mission": mission_path.is_file(),
             "has_experimental_mission": (run_dir / "planning" / "experimental_mission_candidate.json").is_file(),
@@ -383,6 +439,33 @@ def discover_phase2_runs(runs_root: Path) -> list[dict[str, Any]]:
         items.append((mtime_ns, run_id, summary))
     items.sort(key=lambda row: (row[0], row[1]), reverse=True)
     return [row[2] for row in items]
+
+
+def _observed_extent(model: dict[str, Any], reference: dict[str, Any]) -> tuple[list, list]:
+    """Project the stored common RGB-D intervals between the outer accepted walls."""
+    offsets = [wall.get("offset_m") for wall in model.get("walls", [])]
+    if len(offsets) < 2 or not all(_is_finite_number(value) for value in offsets):
+        return [], []
+    direction = model.get("row_direction_deg")
+    if not _is_finite_number(direction):
+        return [], []
+    left, right = min(offsets), max(offsets)
+    polygons = []
+    for interval in model.get("common_observed_coverage_intervals_m") or []:
+        if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+            continue
+        lo, hi = interval
+        if _is_finite_number(lo) and _is_finite_number(hi) and lo < hi:
+            corners = ((lo, left), (hi, left), (hi, right), (lo, right))
+            polygons.append([point_from_row_coordinates(s, n, direction) for s, n in corners])
+    origin = reference.get("origin_wgs84")
+    geo_polygons = []
+    if polygons and model.get("coordinate_frame") == "local_enu" and reference.get("valid") is True:
+        try:
+            geo_polygons = [[enu_to_wgs84(point, origin) for point in polygon] for polygon in polygons]
+        except (TypeError, ValueError):
+            pass
+    return polygons, geo_polygons
 
 
 def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
@@ -411,22 +494,58 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         run_dir / "odometry" / "experimental_mission_comparison.json"
     )
     odometry_validity = _read_json_optional(run_dir / "odometry" / "odometry_validity.json")
+    gnss_quality = _read_json_optional(run_dir / "gnss" / "gnss_quality.json")
+    gnss_localization = _read_json_optional(run_dir / "gnss" / "gnss_localization.json")
+    trajectory_enu_file = _read_json_optional(run_dir / "gnss" / "enu_trajectory.json")
+    geographic_planner_request = _read_json_optional(run_dir / "planning" / "geographic_planner_request.json")
+    geographic_planner_response = _read_json_optional(run_dir / "planning" / "geographic_planner_response.json")
 
-    observation_points_xy = _load_observation_xy(run_dir / "reconstruction" / "observations.jsonl")
+    obs_jsonl_path = (
+        run_dir / "gnss" / "enu_reconstruction" / "observations.jsonl"
+        if bool(manifest.get("gnss_used", False))
+        and (run_dir / "gnss" / "enu_reconstruction" / "observations.jsonl").is_file()
+        else run_dir / "reconstruction" / "observations.jsonl"
+    )
+    fp_for_summary = (
+        _read_json_optional(run_dir / "gnss" / "enu_reconstruction" / "frame_processing.json")
+        if bool(manifest.get("gnss_used", False))
+        else None
+    ) or frame_processing
+
+    observation_points_xy = _load_observation_xy(obs_jsonl_path)
     trajectory_xy: list[list[float]] = []
     frame_summary: dict[str, Any] = {}
-    if frame_processing:
+    if fp_for_summary:
         frame_summary = {
-            "odom_frame": frame_processing.get("odom_frame"),
-            "segmentation_mode": frame_processing.get("segmentation_mode"),
-            "counts": frame_processing.get("counts"),
-            "endpoint_class_counts": frame_processing.get("endpoint_class_counts"),
+            "odom_frame": fp_for_summary.get("odom_frame"),
+            "segmentation_mode": fp_for_summary.get("segmentation_mode"),
+            "counts": fp_for_summary.get("counts"),
+            "endpoint_class_counts": fp_for_summary.get("endpoint_class_counts"),
         }
-        for rec in frame_processing.get("frame_records", []):
+        for rec in fp_for_summary.get("frame_records", []):
+            if rec.get("alignment_valid") is False:
+                continue
             tr = rec.get("transform_translation_odom")
             if isinstance(tr, (list, tuple)) and len(tr) >= 2:
                 trajectory_xy.append([float(tr[0]), float(tr[1])])
         trajectory_xy = _downsample_xy(trajectory_xy, 1000)
+
+    trajectory_wgs84: list[list[float]] = []
+    if trajectory_enu_file and isinstance(trajectory_enu_file.get("poses"), list):
+        raw_wgs = [
+            [float(p["lat_deg"]), float(p["lon_deg"])]
+            for p in trajectory_enu_file["poses"]
+            if "lat_deg" in p and "lon_deg" in p
+        ]
+        trajectory_wgs84 = _downsample_xy(raw_wgs, 1000)
+
+    geographic_reference = (
+        manifest.get("geographic_reference")
+        or (gnss_localization or {}).get("geographic_reference")
+        or (geometry_model or {}).get("geographic_reference")
+        or {"valid": False, "reason": "no_usable_gnss"}
+    )
+    gnss_used_flag = bool(manifest.get("gnss_used", False))
 
     parameters_by_status = (
         (mission_candidate or {}).get("parameters_by_status")
@@ -440,9 +559,37 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         if (run_dir / rel_path).is_file()
     }
 
+    manual_confirmation_required = (
+        (parameter_summary or {}).get("manual_confirmation_required")
+        or (mission_candidate or {}).get("manual_confirmation_required")
+        or (experimental_parameter_completion or {}).get("manual_confirmation_required")
+        or (experimental_mission_candidate or {}).get("manual_confirmation_required")
+        or []
+    )
+    requires_operator_confirmation = bool(
+        (parameter_summary or {}).get(
+            "requires_operator_confirmation",
+            (mission_candidate or {}).get(
+                "requires_operator_confirmation",
+                bool(manual_confirmation_required) or manifest.get("status") != "PLAN_READY_EXECUTION_DISABLED",
+            ),
+        )
+    )
+    excluded_obstacle_structures = (
+        (geometry_model or {}).get("excluded_obstacle_structures")
+        or (parameter_summary or {}).get("excluded_obstacle_structures")
+        or []
+    )
+
+    observed_extent_xy, observed_extent_wgs84 = _observed_extent(
+        geometry_model or {}, geographic_reference if gnss_used_flag else {},
+    )
     return {
         "run_id": run_id,
-        "gnss_used": False,
+        "gnss_used": gnss_used_flag,
+        "localization_strategy": manifest.get("localization_strategy", "local_odom_only"),
+        "selected_odom_source": manifest.get("selected_odom_source"),
+        "source_arbitration_status": manifest.get("source_arbitration_status"),
         "physical_robot_accessed": False,
         "execution_authorized": False,
         "manifest": manifest,
@@ -455,8 +602,21 @@ def load_phase2_run(runs_root: Path, run_id: str) -> dict[str, Any]:
         "frame_summary": frame_summary,
         "observation_points_xy": observation_points_xy,
         "trajectory_xy": trajectory_xy,
+        "trajectory_wgs84": trajectory_wgs84,
+        "gnss_quality": gnss_quality,
+        "gnss_localization": gnss_localization,
+        "source_arbitration": (gnss_localization or {}).get("source_arbitration"),
+        "geographic_reference": geographic_reference,
+        "geographic_planner_request": geographic_planner_request,
+        "geographic_planner_response": geographic_planner_response,
         "parameters_by_status": parameters_by_status,
         "parameter_summary": parameter_summary,
+        "manual_confirmation_required": manual_confirmation_required,
+        "requires_operator_confirmation": requires_operator_confirmation,
+        "excluded_obstacle_structures": excluded_obstacle_structures,
+        "excluded_obstacle_structures_wgs84": (geometry_model or {}).get("excluded_obstacle_structures_wgs84", []),
+        "observed_extent_xy": observed_extent_xy,
+        "observed_extent_wgs84": observed_extent_wgs84,
         "experimental_mission_candidate": experimental_mission_candidate,
         "experimental_parameter_completion": experimental_parameter_completion,
         "experimental_mission_comparison": experimental_mission_comparison,
@@ -487,7 +647,7 @@ def replan_phase2_request(
     """Re-run local-metric GeoZigZag mission generation from a reconstructed Phase 2 model."""
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object.")
-    allowed = {"run_id", "geometry_model", "config", "overrides", "parameter_review"}
+    allowed = {"run_id", "geometry_model", "config", "overrides", "parameter_review", "local_geometry_confirmed"}
     unknown = set(payload) - allowed
     if unknown:
         raise ValueError(f"Unsupported payload key(s): {sorted(unknown)}")
@@ -496,6 +656,14 @@ def replan_phase2_request(
     config = payload.get("config")
     run_id = payload.get("run_id")
     parameter_summary = None
+    local_review = payload.get("local_geometry_confirmed", False)
+    if not isinstance(local_review, bool) or (local_review and (run_id is not None or "parameter_review" in payload)):
+        raise ValueError("Local geometry confirmation applies only to a standalone geometry request.")
+    if local_review and isinstance(geometry_model, dict):
+        geometry_model = {
+            key: value for key, value in geometry_model.items()
+            if key not in {"geographic_reference", "geographic_alignment"}
+        }
 
     if run_id is not None:
         if runs_root is None:
@@ -515,6 +683,12 @@ def replan_phase2_request(
                 "parameter_review requires a saved Phase 2 run with parameter_summary.",
                 {"status": "BLOCKED", "blocking_parameters": list(MANDATORY_REVIEW_PARAMETERS), "issues": {}},
             )
+        if payload.get("geometry_model") is not None:
+            raise ValueError("A reviewed mission must use its saved reconstruction geometry.")
+        parameter_summary = {
+            **parameter_summary,
+            "manual_confirmation_required": loaded.get("manual_confirmation_required", []),
+        }
         parameter_review = validate_parameter_review(parameter_summary, payload.get("parameter_review"))
         if isinstance(geometry_model, dict):
             geometry_model = _apply_parameter_review_to_geometry(geometry_model, parameter_review)
@@ -537,16 +711,54 @@ def replan_phase2_request(
     if not isinstance(config, dict):
         raise ValueError("config must be a JSON object.")
 
-    result = plan_mission_from_geometry(geometry_model, config=config, overrides=overrides)
+    planner_geometry = geometry_model
+    if parameter_review is not None:
+        reviewed_spacing = parameter_review["parameters"]["row_spacing_m"]
+        if not _same_value(reviewed_spacing["value"], reviewed_spacing["original_final_value"]):
+            # Check both the existing observed gaps and the edited grid spacing.
+            original_gaps = geometry_model.get("spacings_m") or [reviewed_spacing["original_final_value"]]
+            planner_geometry = {
+                **geometry_model,
+                "spacings_m": [*[gap for gap in original_gaps if _is_finite_number(gap)], reviewed_spacing["value"]],
+            }
+    result = plan_mission_from_geometry(planner_geometry, config=config, overrides=overrides)
+    if planner_geometry is not geometry_model and isinstance(result.get("geometry_model"), dict):
+        # The edited spacing affected clearance, but it is not an observed gap.
+        if "spacings_m" in geometry_model:
+            result["geometry_model"]["spacings_m"] = geometry_model["spacings_m"]
+        else:
+            result["geometry_model"].pop("spacings_m", None)
+    geo_ref = geometry_model.get("geographic_reference") or geometry_model.get("geographic_alignment")
+    gnss_used = False
+    if result.get("status") == "PLANNED" and isinstance(geo_ref, dict) and geo_ref.get("valid"):
+        geo_plan = plan_geographic_mission_from_geometry(geometry_model, result, geo_ref)
+        if geo_plan.get("status") == "GEOGRAPHIC_PLANNED":
+            gnss_used = True
+            result["mission_candidate"].update(geo_plan["mission_geographic_fields"])
+            result["geographic_planner_request"] = geo_plan["geographic_planner_request"]
+            result["geographic_planner_response"] = geo_plan["geographic_planner_response"]
+        else:
+            result["geographic_planning_status"] = geo_plan
     if parameter_review is not None:
         result["parameter_review"] = parameter_review
         mission = result.get("mission_candidate")
         if isinstance(mission, dict):
             mission["parameter_review"] = parameter_review
             mission["requires_operator_confirmation"] = False
+            mission["manual_confirmation_required"] = []
+            result["requires_operator_confirmation"] = False
+            result["manual_confirmation_required"] = []
             mission["unvalidated_experimental_proposal"] = False
+    if local_review and isinstance(result.get("mission_candidate"), dict):
+        mission = result["mission_candidate"]
+        mission["local_geometry_review"] = {
+            "confirmed_by_operator": True,
+            "confirmed_items": mission.get("manual_confirmation_required", []),
+        }
+        mission["requires_operator_confirmation"] = False
+        mission["manual_confirmation_required"] = []
     return {
-        "gnss_used": False,
+        "gnss_used": gnss_used,
         "physical_robot_accessed": False,
         "execution_authorized": False,
         **result,

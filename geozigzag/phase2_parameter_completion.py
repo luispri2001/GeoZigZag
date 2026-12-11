@@ -21,7 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from .field_survey.geography import point_from_row_coordinates, row_basis
-from .phase2_field_planner import estimate_field_geometry, plan_mission_from_geometry
+from .phase2_field_planner import (
+    build_manual_confirmation_requirements,
+    estimate_field_geometry,
+    plan_mission_from_geometry,
+)
 
 MANDATORY_PARAM_ORDER: tuple[str, ...] = (
     "row_direction_deg",
@@ -671,6 +675,32 @@ def _build_parameter_summary_with_internal(
         if item.get("assumption_record") is not None:
             assumed_list.append(item["assumption_record"])
 
+    excluded_obstacles = deepcopy(
+        (geom or {}).get("excluded_obstacle_structures")
+        or (diag or {}).get("excluded_obstacle_structures")
+        or []
+    )
+    geom_for_confirm = (
+        geom
+        if isinstance(geom, dict)
+        else {
+            "wall_count": len(macro_walls) if len(macro_walls) >= 2 else len(wall_candidates),
+            "row_spacing_m": final_sp_val,
+            "common_longitudinal_extent_m": final_ext_val,
+            "endpoints_all_observed": False,
+            "fragmented_longitudinal_coverage": False,
+            "spacing_corroborated_multi_gap": bool(len(navigable_corridor_gaps) >= 2 and consistent_inferred_spacing),
+            "excluded_obstacle_structures": excluded_obstacles,
+        }
+    )
+    confirmation_items = build_manual_confirmation_requirements(
+        geometry_model=geom_for_confirm,
+        headland_m=final_hl_val,
+        headland_provenance=final_hl_prov,
+        parameter_entries=entries,
+        excluded_obstacle_structures=excluded_obstacles,
+    )
+
     return {
         "automatic_geometry_status": geom_status,
         "complete_missing_applied": bool(complete_missing),
@@ -684,6 +714,9 @@ def _build_parameter_summary_with_internal(
         "raw_candidate_wall_count": len(wall_candidates),
         "raw_candidate_spacings_m": list(partial.get("spacings_m") or diag.get("spacings_m") or []),
         "navigable_macro_spacings_m": navigable_gaps,
+        "excluded_obstacle_structures": excluded_obstacles,
+        "requires_operator_confirmation": bool(confirmation_items),
+        "manual_confirmation_required": confirmation_items,
         "trajectory_summary": traj,
         "_internal": {
             "row_direction_deg": final_dir_val,
@@ -787,6 +820,11 @@ def complete_parameters_and_plan_experimental_mission(
                 "terminal_class_counts": {},
                 "provenance": "provisional_from_completed_parameters",
             })
+        excluded_obs = deepcopy(
+            (raw_geom or {}).get("excluded_obstacle_structures")
+            or (geom_result.get("diagnostics") or {}).get("excluded_obstacle_structures")
+            or []
+        )
         planning_geom = {
             "status": "PROVISIONAL_COMPLETED_GEOMETRY_UNVALIDATED",
             "wall_provenance": "provisional_from_completed_parameters",
@@ -804,6 +842,9 @@ def complete_parameters_and_plan_experimental_mission(
             "common_longitudinal_extent_m": [s_lo, s_hi],
             "common_observed_coverage_intervals_m": [],
             "common_observed_coverage_span_m": 0.0,
+            "fragmented_longitudinal_coverage": False,
+            "spacing_corroborated_multi_gap": bool(lane_count >= 2),
+            "excluded_obstacle_structures": excluded_obs,
             "row_anchor_xy_odom_m": list(internal["row_anchor_xy_odom_m"]),
             "walls": provisional_walls,
             "endpoints_all_observed": False,
@@ -850,6 +891,8 @@ def complete_parameters_and_plan_experimental_mission(
     )
     validation_status = "validated_offline_proposal" if is_validated else "unvalidated_experimental_proposal"
     mission_cand = dict(plan_res["mission_candidate"])
+    combined_confirmation = summary.get("manual_confirmation_required") or mission_cand.get("manual_confirmation_required") or []
+    requires_confirm = bool((not is_validated) or summary.get("requires_operator_confirmation") or combined_confirmation)
     mission_cand.update({
         "status": (
             "provisional_offline_mission_not_execution_authorized"
@@ -857,7 +900,9 @@ def complete_parameters_and_plan_experimental_mission(
             else "unvalidated_experimental_proposal_not_execution_authorized"
         ),
         "validation_status": validation_status,
-        "requires_operator_confirmation": not is_validated,
+        "requires_operator_confirmation": requires_confirm,
+        "manual_confirmation_required": combined_confirmation,
+        "excluded_obstacle_structures": summary.get("excluded_obstacle_structures", []),
         "automatic_geometry_status": summary["automatic_geometry_status"],
         "execution_authorized": False,
         "physical_robot_accessed": False,

@@ -79,7 +79,7 @@ test("map, route controls and accessible inputs fit across both modes", async ()
       await page.setViewportSize(viewport);
       for (const mode of ["coverage", "mission"]) {
         await open(page, mode, "cost");
-        assert.equal(await page.locator("#geoWorkspaceTab").getAttribute("aria-pressed"), "true");
+        assert.equal(await page.locator("#manualSourceBtn").getAttribute("aria-pressed"), "true");
         assert.equal(await page.locator("#surveyTab").getAttribute("aria-pressed"), "false");
         const issues = await page.evaluate(() => {
           const bounds = selector => document.querySelector(selector).getBoundingClientRect();
@@ -237,19 +237,35 @@ test("mobile mission supports map controls, keyboard waypoints and semantic zone
   });
 });
 
-test("top-level workspaces keep geographic modes and survey workspace separate", async () => {
+test("manualPlanningStaysAvailableWithoutRecording", async () => {
   await withPage(sizes[0], async page => {
     await open(page, "coverage");
-    assert.equal(await page.locator("#coverageTab").getAttribute("aria-pressed"), "true");
+    await page.locator("#loadCoverageDemo").click();
+    await page.locator("#rowSpacing").fill("0.8");
+    await generate(page);
+    assert.equal(await page.locator("#runState.ok").isVisible(), true);
+    assert.equal(await page.locator("#statPoints").isVisible(), true);
+    for (const id of ["downloadCsv", "downloadYaml", "downloadArduPilot", "downloadPlan"]) {
+      assert.equal(await page.locator("#" + id).getAttribute("aria-disabled"), "false");
+    }
+  });
+});
+
+test("changingAcquisitionSourcePreservesManualMission", async () => {
+  await withPage(sizes[0], async page => {
+    await open(page, "coverage");
+    await page.locator("#loadCoverageDemo").click();
+    await generate(page);
+    const corner = await page.locator("#nw_lat").inputValue();
+    const points = await page.locator("#statPoints").textContent();
     for (const viewport of sizes) {
       await page.setViewportSize(viewport);
       await page.locator("#surveyTab").click();
-      await page.locator("#metricWorkspace").waitFor({ state: "visible" });
-      assert.equal(await page.locator("#geoModeTabs").isVisible(), false);
       assert.equal(await page.locator("#surveyPanel").isVisible(), true);
-      assert.equal(await page.locator("#mapWorkspace").isVisible(), false);
-      assert.equal(await page.locator("#phase2QuickCapture").isDisabled(), true);
-      assert.equal(await page.locator("#phase2LiveSurvey").isDisabled(), true);
+      assert.equal(await page.locator("#geoModeTabs").isVisible(), false);
+      assert.equal(await page.locator("#mapWorkspace").isVisible(), true);
+      assert.equal(await page.locator("#coveragePanel").isVisible(), false);
+      assert.equal(await page.locator("#generateBtn").isVisible(), true);
       const issues = await page.evaluate(() => ({
         horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
         unnamedInputs: [...document.querySelectorAll("#surveyPanel input, #surveyPanel select")]
@@ -257,9 +273,12 @@ test("top-level workspaces keep geographic modes and survey workspace separate",
           .map(el => el.id),
       }));
       assert.deepEqual(issues, { horizontalOverflow: false, unnamedInputs: [] }, `${viewport.width} px Phase 2`);
-      await page.locator("#geoWorkspaceTab").click();
+      await page.locator("#manualSourceBtn").click();
       assert.equal(await page.locator("#geoModeTabs").isVisible(), true);
       assert.equal(await page.locator("#coveragePanel").isVisible(), true);
+      assert.equal(await page.locator("#nw_lat").inputValue(), corner);
+      assert.equal(await page.locator("#statPoints").textContent(), points);
+      assert.equal(await page.locator("#downloadPlan").getAttribute("aria-disabled"), "false");
     }
   });
 });

@@ -3,6 +3,8 @@
   "use strict";
 
   const $ = id => document.getElementById(id);
+  const planning = window.GeoZigZagPlanningState;
+  const SAVED_JOB = "geozigzag.phase2.latestJob";
   const RUN_LOADING_STATES = new Set(["PENDING", "VALIDATING", "RUNNING", "CANCEL_REQUESTED"]);
   const FIELD_ORDER = [
     { name: "row_direction_deg", label: "Row orientation", units: "deg", min: 0, max: 179.999, step: 0.1 },
@@ -17,11 +19,11 @@
     runs: [],
     selectedRecordingId: "",
     recordingValidation: null,
+    recordingSelectionRevision: 0,
     activeJob: null,
     jobTimer: null,
     jobRequestBusy: false,
-    loadedRunId: null,
-    inputOriginals: {},
+    planningBusy: false,
     lastGate: { ready: false, blockers: [] },
     hasActivated: false,
   };
@@ -87,6 +89,7 @@
     const select = $("phase2RecordingSelect");
     if (!box || !select) return;
     const recording = state.recordings.find(item => item.recording_id === select.value);
+    state.recordingSelectionRevision += 1;
     state.selectedRecordingId = recording ? recording.recording_id : "";
     state.recordingValidation = null;
     $("phase2ValidateRecordingBtn").disabled = !recording;
@@ -134,6 +137,7 @@
   async function validateRecording() {
     const recordingId = state.selectedRecordingId;
     if (!recordingId) return;
+    const revision = state.recordingSelectionRevision;
     const button = $("phase2ValidateRecordingBtn");
     button.disabled = true;
     setInlineStatus("Checking metadata and SQLite storage…");
@@ -143,6 +147,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ recording_id: recordingId }),
       });
+      if (revision !== state.recordingSelectionRevision) return;
       state.recordingValidation = result;
       if (result.valid) {
         setInlineStatus("Recording is valid. Processing can start.", "ok");
@@ -154,21 +159,23 @@
         $("phase2ProcessBtn").disabled = true;
       }
     } catch (error) {
+      if (revision !== state.recordingSelectionRevision) return;
       state.recordingValidation = null;
       setInlineStatus(`Validation failed: ${error.message}`, "err");
       $("phase2ProcessBtn").disabled = true;
     } finally {
-      button.disabled = !state.selectedRecordingId;
+      if (revision === state.recordingSelectionRevision) button.disabled = !state.selectedRecordingId;
     }
   }
 
   function renderJob(job) {
     const box = $("phase2JobStatus");
     const logBox = $("phase2JobLog");
+    const diagnostics = $("phase2JobDiagnostics");
     if (!job) {
       box.dataset.state = "IDLE";
       box.textContent = "No processing job selected.";
-      logBox.classList.add("hidden");
+      diagnostics.classList.add("hidden");
       $("phase2CancelBtn").disabled = true;
       return;
     }
@@ -181,7 +188,7 @@
     box.innerHTML = `<strong>${escapeHtml(status.replaceAll("_", " "))}${escapeHtml(stage)}</strong><div>${escapeHtml(summary)}${escapeHtml(elapsed)}</div>`;
     const lines = Array.isArray(job.log_tail) ? job.log_tail.slice(-20) : [];
     logBox.textContent = lines.join("\n");
-    logBox.classList.toggle("hidden", !lines.length);
+    diagnostics.classList.toggle("hidden", !lines.length);
     $("phase2CancelBtn").disabled = !RUN_LOADING_STATES.has(status) || Boolean(job.cancel_requested);
     $("phase2ProcessBtn").disabled = Boolean(RUN_LOADING_STATES.has(status) || !state.recordingValidation?.valid);
     if (status === "COMPLETED") {
@@ -230,7 +237,7 @@
         stopJobPolling();
         pollJob(active.job_id);
       } else if (!state.activeJob || !RUN_LOADING_STATES.has(state.activeJob.status)) {
-        renderJob(state.activeJob);
+        renderJob(state.activeJob || jobs.find(job => job.job_id === sessionStorage.getItem(SAVED_JOB)));
       }
     } catch (error) {
       const box = $("phase2JobStatus");
@@ -240,7 +247,8 @@
   }
 
   async function startJob() {
-    if (!state.selectedRecordingId || !state.recordingValidation?.valid) return;
+    if (!state.selectedRecordingId || !state.recordingValidation?.valid ||
+        state.recordingValidation.recording_id !== state.selectedRecordingId) return;
     $("phase2ProcessBtn").disabled = true;
     try {
       const job = await requestJson("/api/phase2/jobs", {
@@ -252,6 +260,7 @@
           experimental_proposal: Boolean($("phase2ExperimentalProposal").checked),
         }),
       });
+      sessionStorage.setItem(SAVED_JOB, job.job_id);
       state.activeJob = job;
       renderJob(job);
       stopJobPolling();
@@ -306,7 +315,12 @@
     return ["passed_automatic_acceptance", "operator_confirmed"].includes(record?.validation_status);
   }
 
-  function reviewNeedsConfirmation(record, changed) {
+  function mandatoryConfirmations() {
+    return planning.getState().phase2.parameter_summary?.manual_confirmation_required || [];
+  }
+
+  function reviewNeedsConfirmation(record, changed, name) {
+    if (mandatoryConfirmations().some(item => item.item === name)) return true;
     const provenance = provenanceFor(record);
     return changed || ["assumed", "missing"].includes(provenance) ||
       (["detected", "inferred"].includes(provenance) && !isAutomaticAcceptance(record));
@@ -375,64 +389,88 @@
       }
       const confirm = $(`parameterConfirmed-${item.parameter}`);
       if (confirm) confirm.checked = false;
-      handleReviewChange();
+      updateReviewedParameter(item.parameter);
     }));
   }
 
   function renderParameters() {
     const container = $("surveyParamsList");
     const runState = window.GeoZigZagSurvey?.getState();
-    const summary = runState?.parameterSummary;
+    const { parameter_summary: summary, parameters } = planning.getState().phase2;
     if (!container) return;
-    renderProposalWarning(runState);
-    if (!runState?.currentRunId || !summary?.parameters) {
-      container.innerHTML = `<div class="empty-state">Open an experiment with a parameter summary. Missing mandatory values will stay empty until entered.</div>`;
-      state.loadedRunId = null;
-      state.inputOriginals = {};
-      updateReviewGate();
+    const confirmations = $("surveyConfirmations");
+    const extra = mandatoryConfirmations().filter(item => !FIELD_ORDER.some(field => field.name === item.item));
+    confirmations.classList.toggle("hidden", !extra.length);
+    confirmations.replaceChildren();
+    for (const item of extra) {
+      const label = document.createElement("label");
+      label.className = "parameter-confirm";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.surveyConfirmation = item.item;
+      const title = item.item === "row_endpoints" ? "Review the inferred row ends on the map" :
+        item.item === "excluded_obstacle_structures" ? "Review the excluded obstacles on the map" : item.action_required || item.item;
+      label.title = [item.reason, item.action_required].filter(Boolean).join(" ");
+      label.append(input, title);
+      input.addEventListener("change", () => {
+        planning.markEdited("phase2");
+        renderPendingMission();
+      });
+      confirmations.append(label);
+    }
+    if (!runState?.currentRunId && runState?.geometryModel?.walls?.length) {
+      container.innerHTML = '<label class="parameter-confirm"><input id="surveyConfirmLocalFile" type="checkbox">Confirm imported row ends, obstacles and headland for an offline plan</label>';
+      $("surveyConfirmLocalFile").addEventListener("change", () => {
+        planning.markEdited("phase2");
+        renderPendingMission();
+      });
+      $("surveyResetOverridesBtn").disabled = true;
       return;
     }
-    if (state.loadedRunId !== runState.currentRunId) {
-      state.loadedRunId = runState.currentRunId;
-      state.inputOriginals = {};
-      for (const field of FIELD_ORDER) {
-        const record = summary.parameters[field.name] || {};
-        state.inputOriginals[field.name] = record.final_value === undefined ? null : record.final_value;
-      }
+    if (!runState?.currentRunId || !summary?.parameters) {
+      container.innerHTML = `<div class="empty-state">Open an experiment with a parameter summary. Missing mandatory values will stay empty until entered.</div>`;
+      $("surveyResetOverridesBtn").disabled = true;
+      return;
     }
     const html = FIELD_ORDER.map(field => {
-      const record = summary.parameters[field.name] || {};
+      const record = parameters[field.name] || {};
       const provenance = provenanceFor(record);
       const automatic = record.automatic_estimate;
-      const current = record.final_value;
+      const saved = record.final_value;
+      const current = record.value;
       const uncertainty = record.automatic_uncertainty;
       const notes = [record.automatic_source, record.notes, record.assumption_record?.why_not_estimated_automatically].filter(Boolean).join(" · ");
       const validation = record.validation_status || "";
+      const automaticProvenance = record.automatic_provenance;
       const badge = `<span class="status-badge badge-${escapeHtml(provenance)}">${escapeHtml(provenance)}</span>`;
-      const originalLabel = current !== null && current !== undefined ? `Saved value: ${escapeHtml(JSON.stringify(current))} ${escapeHtml(field.units)}` : "No saved final value";
+      const originalLabel = saved !== null && saved !== undefined ? `Saved value: ${JSON.stringify(saved)} ${field.units}` : "No saved final value";
       const estimateLabel = automatic !== null && automatic !== undefined
-        ? `Automatic estimate: ${escapeHtml(JSON.stringify(automatic))}${uncertainty !== null && uncertainty !== undefined ? ` ± ${escapeHtml(JSON.stringify(uncertainty))}` : ""} ${escapeHtml(field.units)}`
+        ? `Automatic estimate: ${JSON.stringify(automatic)}${uncertainty !== null && uncertainty !== undefined ? ` ± ${JSON.stringify(uncertainty)}` : ""} ${field.units}`
         : "No automatic estimate";
       const valueInputs = field.coordinates
-        ? `<div class="parameter-inputs coordinates"><label for="parameterInput-${field.name}-x">X (odom m)<input id="parameterInput-${field.name}-x" type="number" step="0.01" value="${escapeHtml(fieldFromValue(current, true, "x"))}" aria-label="Lane 0 anchor X coordinate in odom metres" data-parameter="${field.name}" data-axis="x"></label>` +
-          `<label for="parameterInput-${field.name}-y">Y (odom m)<input id="parameterInput-${field.name}-y" type="number" step="0.01" value="${escapeHtml(fieldFromValue(current, true, "y"))}" aria-label="Lane 0 anchor Y coordinate in odom metres" data-parameter="${field.name}" data-axis="y"></label></div>`
+        ? `<div class="parameter-inputs coordinates"><label for="parameterInput-${field.name}-x">X (${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} m)<input id="parameterInput-${field.name}-x" type="number" step="0.01" value="${escapeHtml(fieldFromValue(current, true, "x"))}" aria-label="Lane 0 anchor X coordinate in odom metres" data-parameter="${field.name}" data-axis="x"></label>` +
+          `<label for="parameterInput-${field.name}-y">Y (${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} m)<input id="parameterInput-${field.name}-y" type="number" step="0.01" value="${escapeHtml(fieldFromValue(current, true, "y"))}" aria-label="Lane 0 anchor Y coordinate in odom metres" data-parameter="${field.name}" data-axis="y"></label></div>`
         : `<div class="parameter-inputs"><label for="parameterInput-${field.name}">${escapeHtml(field.label)} (${escapeHtml(field.units)})<input id="parameterInput-${field.name}" type="number" min="${field.min}" max="${field.max}" step="${field.step}" value="${escapeHtml(fieldFromValue(current, false))}" aria-label="${escapeHtml(field.label)} in ${escapeHtml(field.units)}" data-parameter="${field.name}"${field.integer ? " inputmode=\"numeric\"" : ""}></label></div>`;
-      const confirmationNeeded = reviewNeedsConfirmation(record, false);
-      const checked = confirmationNeeded ? "" : " checked";
-      const confirmLabel = confirmationNeeded ? "I confirm this inferred, assumed or entered value" : "I have reviewed this value";
+      const confirmationNeeded = reviewNeedsConfirmation(record, !valuesEqual(current ?? null, saved ?? null), field.name);
+      const checked = record.confirmed ? " checked" : "";
+      const confirmLabel = field.name === "headland_m" && confirmationNeeded
+        ? "Confirm free turning space for the entered depth"
+        : confirmationNeeded ? "Confirm this planning value" : "Reviewed";
       return `<article class="parameter-review-row" data-parameter="${field.name}" data-provenance="${escapeHtml(provenance)}">` +
         `<div class="parameter-review-head"><strong title="${escapeHtml(notes || field.label)}">${escapeHtml(field.label)}</strong>${badge}</div>` +
-        `<div class="parameter-review-meta"><span>${escapeHtml(originalLabel)}</span><br><span>${escapeHtml(estimateLabel)}</span><br>` +
-        `<span class="parameter-review-source">Source: ${escapeHtml(notes || "not recorded")} · ${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} · ${escapeHtml(validation || "validation status unavailable")}</span></div>` +
+        `<details class="parameter-review-meta"><summary>Estimate details</summary><span>${escapeHtml(originalLabel)}</span><br><span>${escapeHtml(estimateLabel)}${automaticProvenance ? ` · ${escapeHtml(automaticProvenance)}` : ""}</span><br>` +
+        `<span class="parameter-review-source">Source: ${escapeHtml(notes || "not recorded")} · ${escapeHtml(runState.geometryModel?.coordinate_frame || "odom")} · ${escapeHtml(validation || "validation status unavailable")}</span></details>` +
         valueInputs +
         `<label class="parameter-confirm" for="parameterConfirmed-${field.name}"><input id="parameterConfirmed-${field.name}" type="checkbox" data-confirm="${field.name}"${checked}><span>${confirmLabel}</span></label>` +
         `<p class="parameter-issue hidden" data-issue="${field.name}"></p></article>`;
     }).join("");
     container.innerHTML = html;
-    container.querySelectorAll("[data-parameter]").forEach(input => input.addEventListener("input", handleReviewChange));
-    container.querySelectorAll("[data-confirm]").forEach(input => input.addEventListener("change", handleReviewChange));
+    container.querySelectorAll("input[data-parameter]").forEach(input => input.addEventListener("input", () => updateReviewedParameter(input.dataset.parameter)));
+    container.querySelectorAll("input[data-confirm]").forEach(input => input.addEventListener("change", () => {
+      planning.updateParameter("phase2", input.dataset.confirm, { confirmed: input.checked });
+      renderPendingMission();
+    }));
     if ($("surveyResetOverridesBtn")) $("surveyResetOverridesBtn").disabled = false;
-    updateReviewGate();
   }
 
   function readParameterValue(field) {
@@ -465,17 +503,16 @@
   }
 
   function collectReview() {
-    const runState = window.GeoZigZagSurvey?.getState();
-    const records = runState?.parameterSummary?.parameters || {};
+    const { geometry, parameters: records } = planning.getState().phase2;
     const review = { parameters: {} };
     const blockers = [];
     for (const field of FIELD_ORDER) {
       const record = records[field.name] || {};
-      const value = readParameterValue(field);
+      const value = record.value ?? null;
       const original = record.final_value === undefined ? null : record.final_value;
       const changed = !valuesEqual(value, original);
-      const confirmationRequired = reviewNeedsConfirmation(record, changed);
-      const confirmed = Boolean($(`parameterConfirmed-${field.name}`)?.checked);
+      const confirmationRequired = reviewNeedsConfirmation(record, changed, field.name);
+      const confirmed = record.confirmed === true;
       const errors = [];
       const valueError = validateValue(field, value);
       if (valueError) errors.push(valueError);
@@ -488,87 +525,96 @@
         issue.classList.toggle("hidden", !errors.length);
       }
     }
-    const hasWalls = Array.isArray(runState?.geometryModel?.walls) && runState.geometryModel.walls.length > 0;
+    for (const checkbox of $("surveyConfirmations").querySelectorAll("input")) {
+      review.confirmations ??= {};
+      review.confirmations[checkbox.dataset.surveyConfirmation] = checkbox.checked;
+      if (!checkbox.checked) blockers.push({ name: checkbox.dataset.surveyConfirmation, errors: ["Review and confirm this item."] });
+    }
+    const hasWalls = Array.isArray(geometry?.walls) && geometry.walls.length > 0;
     if (!hasWalls) blockers.push({ name: "field_geometry", errors: ["The run has no accepted crop-wall geometry. Its experimental proposal can be inspected, but cannot be replanned as an accepted mission."] });
-    return { review, blockers, hasWalls };
+    return { review, blockers };
   }
 
   function updateReviewGate() {
-    const runState = window.GeoZigZagSurvey?.getState();
+    const runState = window.GeoZigZagSurvey.getState();
     const gate = $("phase2ReviewGate");
-    const button = $("surveyReplanBtn");
-    if (!gate || !button) return;
-    if (!runState?.currentRunId || !runState?.parameterSummary?.parameters) {
+    const localReview = $("surveyConfirmLocalFile");
+    if (localReview) {
+      state.lastGate = { ready: localReview.checked, blockers: [] };
+      gate.className = `review-gate ${localReview.checked ? "ready" : "blocked"}`;
+      gate.textContent = localReview.checked ? "Imported geometry ready for offline planning." :
+        "Review the imported field and headland before generating.";
+    } else if (!runState.currentRunId || !runState.parameterSummary?.parameters) {
       state.lastGate = { ready: false, blockers: ["Choose a processed run with a parameter summary."] };
       gate.className = "review-gate blocked";
       gate.textContent = state.lastGate.blockers[0];
-      button.disabled = true;
       updateStepRail("review", state.recordingValidation?.valid ? ["source", "process"] : []);
-      return;
-    }
-    const { blockers } = collectReview();
-    state.lastGate = { ready: blockers.length === 0, blockers };
-    if (blockers.length) {
-      gate.className = "review-gate blocked";
-      const fieldNames = blockers.map(item => item.name === "field_geometry" ? "accepted wall geometry" : item.name.replaceAll("_", " "));
-      gate.innerHTML = `<strong>Mission generation is blocked.</strong> ${fieldNames.map(escapeHtml).join(" · ")}`;
-      button.disabled = true;
-      updateStepRail("review", ["source", "process"]);
     } else {
-      gate.className = "review-gate ready";
-      gate.innerHTML = "<strong>Parameters ready.</strong> All six required values are complete and valid.";
-      button.disabled = false;
-      updateStepRail("mission", ["source", "process", "review"]);
+      const { blockers } = collectReview();
+      state.lastGate = { ready: blockers.length === 0, blockers };
+      if (blockers.length) {
+        gate.className = "review-gate blocked";
+        const fieldNames = blockers.map(item => item.name === "field_geometry" ? "accepted wall geometry" : item.name.replaceAll("_", " "));
+        gate.innerHTML = `<strong>Mission generation is blocked.</strong> ${fieldNames.map(escapeHtml).join(" · ")}`;
+        updateStepRail("review", ["source", "process"]);
+      } else {
+        gate.className = "review-gate ready";
+        gate.innerHTML = "<strong>Parameters ready.</strong> All six required values are complete and valid.";
+        updateStepRail("mission", ["source", "process", "review"]);
+      }
     }
+    window.dispatchEvent(new Event("geozigzag:phase2state"));
   }
 
-  function handleReviewChange() {
-    window.GeoZigZagSurvey?.clearMission({ render: false });
-    updateReviewGate();
-    renderCsvLink();
+  function renderPendingMission() {
+    window.GeoZigZagSurvey.markMissionPending();
+    renderWorkflowState();
   }
 
-  function collectOverrides() {
-    const number = id => {
-      const raw = $(id)?.value.trim() || "";
-      if (!raw || !Number.isFinite(Number(raw))) return undefined;
-      return Number(raw);
-    };
-    const overrides = {};
-    const clearance = number("surveyClearanceInput");
-    const pointSpacing = number("surveyStepInput");
-    if (clearance !== undefined) overrides.clearance_m = clearance;
-    if (pointSpacing !== undefined) overrides.point_spacing_m = pointSpacing;
-    if ($("surveyRobotKind")?.value) overrides.robot_kind = $("surveyRobotKind").value;
-    if ($("surveyStartCorner")?.value) overrides.start_corner = $("surveyStartCorner").value;
-    return overrides;
+  function updateReviewedParameter(name) {
+    const field = FIELD_ORDER.find(item => item.name === name);
+    if (!field) return;
+    const value = readParameterValue(field);
+    const checkbox = $(`parameterConfirmed-${name}`);
+    checkbox.checked = false;
+    checkbox.nextElementSibling.textContent = name === "headland_m" ? "Confirm free turning space for the entered depth" : "Confirm this planning value";
+    planning.updateParameter("phase2", name, { value, confirmed: false });
+    const record = planning.getState().phase2.parameters[name];
+    const badge = checkbox.closest("article").querySelector(".status-badge");
+    const provenance = valuesEqual(value, record.final_value) ? provenanceFor(record) : "manual";
+    badge.className = `status-badge badge-${provenance}`;
+    badge.textContent = provenance === "manual" ? "Edited" : provenance;
+    renderPendingMission();
   }
 
   async function generateMission() {
-    const ready = collectReview();
-    if (ready.blockers.length) {
+    if (state.planningBusy || !state.lastGate.ready) return;
+    const localGeometryConfirmed = $("surveyConfirmLocalFile")?.checked === true;
+    const { review, blockers } = localGeometryConfirmed ? { review: null, blockers: [] } : collectReview();
+    if (blockers.length) {
       updateReviewGate();
       return;
     }
-    const button = $("surveyReplanBtn");
-    button.disabled = true;
-    button.textContent = "Planning…";
+    state.planningBusy = true;
     updateStepRail("mission", ["source", "process", "review"]);
-    const result = await window.GeoZigZagSurvey.replanSurvey(ready.review);
-    button.textContent = "Generate mission";
-    updateReviewGate();
-    renderCsvLink();
-    if (result?.ok && ["PLANNED", "PLAN_READY_EXECUTION_DISABLED"].includes(result.data.status)) {
-      updateStepRail("export", ["source", "process", "review", "mission"]);
-    } else if (result?.details?.blocking_parameters?.length) {
+    let result;
+    try {
+      result = await window.GeoZigZagSurvey.replanSurvey(review, localGeometryConfirmed);
+    } finally {
+      state.planningBusy = false;
+      renderWorkflowState();
+    }
+    if (result?.details?.blocking_parameters?.length) {
       const gate = $("phase2ReviewGate");
       gate.className = "review-gate blocked";
       gate.textContent = `Server validation blocked: ${result.details.blocking_parameters.join(", ")}`;
-      button.disabled = true;
-    } else if (!result?.ok && result?.error) {
+      state.lastGate = { ready: false, blockers: result.details.blocking_parameters };
+      window.dispatchEvent(new Event("geozigzag:phase2state"));
+    } else if (result?.error) {
       $("phase2ReviewGate").className = "review-gate blocked";
       $("phase2ReviewGate").textContent = result.error;
     }
+    return result;
   }
 
   function csvEscape(value) {
@@ -581,7 +627,14 @@
     if (!link) return;
     const runState = window.GeoZigZagSurvey?.getState();
     const mission = window.GeoZigZagSurvey?.activeMissionCandidate();
-    if (!mission || !Array.isArray(mission.waypoints) || !mission.waypoints.length) {
+    if (link.dataset.blobUrl) {
+      URL.revokeObjectURL(link.dataset.blobUrl);
+      delete link.dataset.blobUrl;
+    }
+    const geographic = window.GeoZigZagSurvey.hasGeographicEvidence() && mission?.gnss_used === true &&
+      Array.isArray(mission.waypoints_wgs84) && mission.waypoints_wgs84.length > 0;
+    const waypoints = geographic ? mission.waypoints_wgs84 : mission?.waypoints;
+    if (runState.pending || !window.GeoZigZagSurvey.canExportMission() || !waypoints?.length) {
       link.removeAttribute("href");
       link.setAttribute("aria-disabled", "true");
       link.setAttribute("tabindex", "-1");
@@ -590,26 +643,29 @@
     const experimental = Boolean(runState.showExperimentalMission);
     const validationStatus = experimental ? "unvalidated_experimental_proposal" : (mission.validation_status || "reviewed_plan");
     const header = ["sequence", "x_m", "y_m", "yaw_rad", "action", "phase", "frame_id", "position_units", "yaw_units", "validation_status", "execution_authorized"];
-    const rows = mission.waypoints.map((point, index) => [
+    if (geographic) {
+      header.splice(1, 2, "latitude", "longitude");
+    }
+    const frame = geographic ? "WGS84" : mission.frame_id || "odom";
+    const rows = waypoints.map((point, index) => [
       point.sequence ?? index,
-      point.x_m,
-      point.y_m,
+      geographic ? point.latitude : point.x_m,
+      geographic ? point.longitude : point.y_m,
       point.yaw_rad,
       point.action || "drive",
       point.phase || "row",
-      "odom",
-      "m",
+      frame,
+      geographic ? "deg" : "m",
       "rad",
       validationStatus,
       "false",
     ]);
     const csv = [header, ...rows].map(row => row.map(csvEscape).join(",")).join("\n") + "\n";
-    if (link.dataset.blobUrl) URL.revokeObjectURL(link.dataset.blobUrl);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     link.dataset.blobUrl = url;
     link.href = url;
-    link.download = `geozigzag_local_waypoints_${runState.currentRunId || "custom"}.csv`;
+    link.download = `geozigzag_${geographic ? "wgs84" : "local"}_waypoints_${runState.currentRunId || "custom"}.csv`;
     link.setAttribute("aria-disabled", "false");
     link.removeAttribute("tabindex");
     updateStepRail("export", ["source", "process", "review", "mission"]);
@@ -618,16 +674,16 @@
   function resetParameters() {
     const runState = window.GeoZigZagSurvey?.getState();
     if (!runState?.parameterSummary?.parameters) return;
-    state.loadedRunId = null;
+    planning.resetPhase2Parameters();
+    window.GeoZigZagSurvey.populateOverrideInputs();
     renderParameters();
-    window.GeoZigZagSurvey?.clearMission();
-    updateReviewGate();
+    renderPendingMission();
   }
 
   function renderWorkflowState() {
-    renderProposalWarning(window.GeoZigZagSurvey?.getState());
-    renderCsvLink();
+    renderProposalWarning(window.GeoZigZagSurvey.getState());
     updateReviewGate();
+    renderCsvLink();
   }
 
   function bindEvents() {
@@ -639,13 +695,12 @@
       await Promise.all([loadRecordings(), loadRuns(), loadJobs()]);
     });
     $("surveyResetOverridesBtn")?.addEventListener("click", resetParameters);
-    $("surveyReplanBtn")?.addEventListener("click", generateMission);
-    window.addEventListener("geozigzag:runloaded", event => {
-      state.loadedRunId = null;
-      renderParameters();
-      renderWorkflowState();
-    });
-    window.addEventListener("geozigzag:planupdated", () => renderWorkflowState());
+    for (const id of ["surveyClearanceInput", "surveyStepInput", "surveyRobotKind", "surveyStartCorner"]) {
+      $(id).addEventListener("input", () => {
+        planning.markEdited("phase2");
+        renderPendingMission();
+      });
+    }
   }
 
   async function onActivate() {
@@ -657,6 +712,8 @@
 
   window.GeoZigZagPhase2Workflow = {
     onActivate,
+    generateMission,
+    getGenerationState: () => ({ busy: state.planningBusy, ready: state.lastGate.ready }),
     renderParameters,
     renderWorkflowState,
     loadRecordings,

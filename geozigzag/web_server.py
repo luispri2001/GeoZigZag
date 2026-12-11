@@ -1042,6 +1042,7 @@ def serve(
     phase2_runs_dir: str | Path | None = None,
     phase2_bag_roots: list[str | Path] | None = None,
     phase2_jobs_dir: str | Path | None = None,
+    host: str = "0.0.0.0",
 ) -> None:
     if phase2_runs_dir is not None:
         SemanticRequestHandler.phase2_runs_dir = Path(phase2_runs_dir).expanduser()
@@ -1085,7 +1086,7 @@ def serve(
     for offset in range(tries):
         selected_port = port + offset
         try:
-            server = ThreadingHTTPServer(("0.0.0.0", selected_port), handler)
+            server = ThreadingHTTPServer((host, selected_port), handler)
             break
         except OSError as exc:
             last_error = exc
@@ -1133,6 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Try the next port when busy (default: enabled).",
     )
+    parser.add_argument("--host", default="0.0.0.0", help="HTTP bind address.")
     parser.add_argument("--max-port-tries", type=int, default=20)
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -1178,6 +1180,7 @@ def main() -> None:
     args = build_parser().parse_args()
     serve(
         args.port,
+        host=args.host,
         auto_port=args.auto_port,
         max_port_tries=args.max_port_tries,
         terrain_world=args.terrain_world,

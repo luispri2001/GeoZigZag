@@ -18,6 +18,8 @@ def generate_field_evaluation_report(
     viz_paths: dict[str, Any],
     out_path: Path | None = None,
     odom_recon_comparison: dict[str, Any] | None = None,
+    gnss_quality: dict[str, Any] | None = None,
+    gnss_localization: dict[str, Any] | None = None,
 ) -> Path:
     """Write ``FIELD_EVALUATION_REPORT.md`` inside ``run_dir``."""
     target = out_path or (run_dir / "FIELD_EVALUATION_REPORT.md")
@@ -36,21 +38,80 @@ def generate_field_evaluation_report(
     counts = frame_data.get("counts", {})
     endpoint_classes = frame_data.get("endpoint_class_counts", {})
     status = field_result.get("status", "UNKNOWN")
+    gnss_used = bool((gnss_localization or {}).get("gnss_used", False))
+    strategy = str((gnss_localization or {}).get("selected_strategy", "local_odom_only"))
 
     lines: list[str] = [
         "# GeoZigZag Phase 2 — Informe de Evaluación de Campo (Jabalí 2)",
         "",
         f"- **Estado del pipeline:** `{status}`",
+        f"- **Estrategia de localización:** `{strategy}` (`gnss_used={str(gnss_used).lower()}`)",
         f"- **Directorio de ejecución:** `{run_dir}`",
         f"- **Rosbag fuente:** `{source_bag}`",
         f"- **DB3 SHA-256:** `{source_db3_sha256 or 'n/a'}`",
-        "- **Guardas de seguridad:** `physical_robot_accessed=false`, `gnss_used=false`, `ground_truth_used_as_reconstruction_or_planner_input=false`",
+        f"- **Guardas de seguridad:** `physical_robot_accessed=false`, `gnss_used={str(gnss_used).lower()}`, `ground_truth_used_as_reconstruction_or_planner_input=false`",
         "",
+    ]
+    if gnss_quality or gnss_localization:
+        gq = gnss_quality or {}
+        gl = gnss_localization or {}
+        tc = gq.get("tier_counts", {})
+        geo_ref = gl.get("geographic_reference") or {}
+        lines.extend([
+            "## 0. GNSS/RTK, calidad y georreferenciación WGS84/ENU",
+            "",
+            f"- **Disponibilidad GNSS:** `{gq.get('counts', {}).get('accepted_epochs', 0)}/{gq.get('counts', {}).get('total_epochs', 0)}` épocas aceptadas "
+            f"(`disponibilidad={gq.get('availability_fraction', 0.0):.1%}`, tier dominante=`{gq.get('dominant_usable_tier', 'n/a')}`)",
+            f"- **Desglose por calidad:** `rtk_fixed={tc.get('rtk_fixed', 0)}`, `rtk_float={tc.get('rtk_float', 0)}`, "
+            f"`standard_gnss={tc.get('standard_gnss', 0)}`, `invalid={tc.get('invalid', 0)}`, `unknown={tc.get('unknown', 0)}`, "
+            f"cortes (`outages`)={gq.get('counts', {}).get('outage_intervals', 0)} (`{gq.get('total_outage_s', 0.0):.2f} s`)",
+            f"- **Rechazos registrados:** `{gq.get('rejection_reasons', {})}`",
+        ])
+        if gl.get("fallback_reason"):
+            lines.append(f"- **Motivo de fallback local:** `{gl['fallback_reason']}`")
+        if geo_ref.get("valid"):
+            lines.extend([
+                f"- **Origen local ENU (WGS84):** `{geo_ref.get('origin_wgs84')}` (fuente odometría: `{gl.get('selected_odom_source')}`)",
+                f"- **Incertidumbre de alineación:** `Δψ = {geo_ref.get('yaw_offset_deg'):.3f}° ± {geo_ref.get('yaw_uncertainty_deg'):.3f}°`, "
+                f"`RMSE = {geo_ref.get('alignment_rmse_m'):.4f} m`, `σ_trans = {geo_ref.get('translation_uncertainty_m'):.4f} m`",
+                f"- **Lever arm antena (`base_link -> ublox`):** `{geo_ref.get('lever_arm_applied_xyz_m')}` (fuente: `{geo_ref.get('lever_arm_source')}`)",
+            ])
+        gnss_png_rel = _rel_asset("gnss_trajectory_png", "")
+        if gnss_png_rel:
+            lines.extend(["", f"![Alineación GNSS/RTK en ENU]({gnss_png_rel})"])
+        arb = gl.get("source_arbitration") or {}
+        arb_cands = arb.get("candidates") or {}
+        if arb_cands:
+            lines.extend([
+                "",
+                f"### 0.1 Arbitraje de fuentes de localización (`{arb.get('policy', 'evidence_based')}` -> `{arb.get('status')}`)",
+                "",
+                f"- **Motivo de selección/abstención:** {arb.get('selection_reason')}",
+                "",
+                "| Fuente | Creíble | Score | RMSE (m) | Cob. odom | Cob. GNSS | Tilt fail | Outage coast (m) | Geometría | Rechazos |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---|---|",
+            ])
+            for c_key in arb.get("ranking", list(arb_cands.keys())):
+                c = arb_cands.get(c_key, {})
+                m = c.get("metrics", {})
+                rmse_txt = f"{m['final_rmse_m']:.4f}" if isinstance(m.get("final_rmse_m"), (int, float)) else "-"
+                oa_txt = f"{m['odom_availability_fraction']:.2f}" if isinstance(m.get("odom_availability_fraction"), (int, float)) else "-"
+                gc_txt = f"{m['gnss_epoch_coverage_fraction']:.2f}" if isinstance(m.get("gnss_epoch_coverage_fraction"), (int, float)) else "-"
+                tf_txt = f"{m['attitude_failure_fraction']:.2f}" if isinstance(m.get("attitude_failure_fraction"), (int, float)) else "-"
+                uc_txt = f"{m['unbridged_outage_coast_m']:.2f}" if isinstance(m.get("unbridged_outage_coast_m"), (int, float)) else "-"
+                rej = ", ".join(c.get("rejection_reasons") or []) or "-"
+                lines.append(
+                    f"| `{c_key}` | {c.get('credible')} | {c.get('total_score', 0.0):.3f} | "
+                    f"{rmse_txt} | {oa_txt} | {gc_txt} | {tf_txt} | {uc_txt} | `{c.get('geometry_status')}` | `{rej}` |"
+                )
+        lines.append("")
+
+    lines.extend([
         "## 1. Trayectoria de las tres fuentes de odometría (base_link equivalente alineada en t0)",
         "",
         "| Fuente | Topic | Frame → Child nativo | Muestras | Frecuencia (Hz) | Longitud (m) | Desplazamiento neto (m) | ΔYaw final (°) |",
         "|---|---|---|---:|---:|---:|---:|---:|",
-    ]
+    ])
 
     for key, label in (
         ("primary_odom", "Principal (EKF)"),
@@ -117,6 +178,7 @@ def generate_field_evaluation_report(
             ("primary_odom", "Principal (EKF)"),
             ("wheel_odom", "Ruedas"),
             ("zed_odom", "Visual ZED"),
+            ("gnss_assisted", "Asistida por GNSS/RTK (ENU)"),
         ):
             s = recon_sources.get(key)
             if not s:

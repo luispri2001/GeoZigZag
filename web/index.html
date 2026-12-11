@@ -17,10 +17,6 @@
         <a class="mobile-jump" href="#planningSettings">Settings</a>
       </div>
       <p class="subtitle">Agricultural field planning · Local-first planning tools</p>
-      <div class="workspace-switcher" role="group" aria-label="Planning workspace">
-        <button id="geoWorkspaceTab" class="workspace-tab active" type="button" aria-controls="geoModeTabs" aria-pressed="true">Geographic planning</button>
-        <button id="surveyTab" class="workspace-tab" type="button" aria-controls="surveyPanel" aria-pressed="false">Field survey</button>
-      </div>
       <div id="geoModeTabs" class="tabs" role="group" aria-label="Geographic planning mode">
         <button id="coverageTab" class="tab active" type="button" aria-controls="coveragePanel" aria-pressed="true">Coverage</button>
         <button id="missionTab" class="tab" type="button" aria-controls="missionPanel" aria-pressed="false">Mission route</button>
@@ -30,6 +26,7 @@
     <main class="workspace" aria-label="Map and route">
       <div class="map-canvas" id="mapWorkspace" tabindex="-1">
         <div id="map" role="region" aria-label="Planning map"></div>
+        <p id="surveyGeoStatus" class="survey-geo-status hidden" role="status"></p>
         <div class="mapbar">
           <div class="layer-toggle" role="group" aria-label="Map view">
             <button id="gpsViewBtn" type="button" aria-label="GPS satellite view" aria-pressed="false">GPS</button>
@@ -111,10 +108,17 @@
         <section class="map-panel map-route-block" aria-label="Route generation">
           <div class="map-summary-card">
             <h2 class="map-panel-title">Route summary</h2>
-            <div class="map-stats">
+            <div id="manualRouteStats" class="map-stats">
               <div class="metric"><span>Points</span><strong id="statPoints">0</strong></div>
               <div class="metric"><span id="statDistanceLabel">Distance</span><strong id="statDistance">0 m</strong></div>
               <div class="metric"><span id="statRowsLabel">Rows</span><strong id="statRows">0</strong></div>
+            </div>
+            <div id="surveyRouteStats" class="metric-stats-row hidden">
+              <div class="metric"><span>Walls</span><strong id="surveyStatWalls">0</strong></div>
+              <div class="metric"><span>Lanes</span><strong id="surveyStatLanes">0</strong></div>
+              <div class="metric"><span>Waypoints</span><strong id="surveyStatWaypoints">0</strong></div>
+              <div class="metric"><span>Length</span><strong id="surveyStatLength">—</strong></div>
+              <div class="metric"><span>Min clr</span><strong id="surveyStatClearance">—</strong></div>
             </div>
           </div>
           <div class="map-action-card">
@@ -123,31 +127,37 @@
               <button id="fitBtn" class="secondary" type="button">Fit map</button>
               <button id="cancelGenerateBtn" class="secondary hidden" type="button">Cancel preview</button>
             </div>
-            <div class="downloads">
+            <div id="manualDownloads" class="downloads">
               <a id="downloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">CSV</a>
               <a id="downloadYaml" class="download" role="link" aria-disabled="true" tabindex="-1">YAML</a>
               <a id="downloadArduPilot" class="download" role="link" aria-disabled="true" tabindex="-1" aria-describedby="arduPilotNote">ArduPilot</a>
               <a id="downloadPlan" class="download" role="link" aria-disabled="true" tabindex="-1">Plan JSON</a>
             </div>
-            <details class="export-note">
+            <div id="surveyDownloads" class="downloads survey-downloads hidden">
+              <a id="surveyDownloadMission" class="download" role="link" aria-disabled="true" tabindex="-1">Mission JSON</a>
+              <a id="surveyDownloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">Waypoints CSV</a>
+            </div>
+            <details id="manualExportNote" class="export-note">
               <summary>ArduPilot export info</summary>
               <p id="arduPilotNote" class="compact-note">The .waypoints file contains positions at 0 m relative altitude. The vehicle controller handles turns. GeoZigZag headings and stationary rotations are omitted.</p>
             </details>
           </div>
           <div class="map-status-card">
-            <div id="runState" class="run-state idle"><div><strong>No route generated</strong><span>Set the field or mission and press Generate.</span></div></div>
-            <div id="timingState" class="timing-state">Processing time: —</div>
-            <div id="status" class="status" role="status">Ready.</div>
-            <details id="routeDetails" class="route-details hidden">
-              <summary>Route details</summary>
-              <div id="routeDetailsBody" class="route-details-body"></div>
-            </details>
+            <div id="runState" class="run-state idle" aria-live="polite"><div><strong>No route generated</strong><span>Set the field or mission and press Generate.</span></div></div>
+            <div id="manualRouteDetails">
+              <div id="timingState" class="timing-state">Processing time: —</div>
+              <div id="status" class="status" role="status">Ready.</div>
+              <details id="routeDetails" class="route-details hidden">
+                <summary>Route details</summary>
+                <div id="routeDetailsBody" class="route-details-body"></div>
+              </details>
+            </div>
           </div>
         </section>
       </div>
-      <section id="metricWorkspace" class="metric-workspace hidden" aria-label="Local metric field survey workspace">
+      <section id="metricWorkspace" class="metric-workspace hidden" aria-label="Local metric field survey">
         <div class="metric-topbar">
-          <span class="metric-badge">No GNSS · Local metric odom (m) · Planning only</span>
+          <span class="metric-badge">Local metric view · metres</span>
           <span id="metricMissionState" class="mission-state-badge">Select a Phase 2 experiment</span>
           <span id="metricScaleLabel" class="metric-scale">Frame: odom</span>
         </div>
@@ -163,19 +173,94 @@
           <span><span class="metric-leg-dot" style="background:#15803d"></span>GeoZigZag mission</span>
           <span><span class="metric-leg-dot anchor"></span><span id="surveyLegendAnchor">Lane 0 anchor</span></span>
         </div>
-        <div class="metric-stats-row">
-          <div class="metric"><span>Walls</span><strong id="surveyStatWalls">0</strong></div>
-          <div class="metric"><span>Lanes</span><strong id="surveyStatLanes">0</strong></div>
-          <div class="metric"><span>Waypoints</span><strong id="surveyStatWaypoints">0</strong></div>
-          <div class="metric"><span>Length</span><strong id="surveyStatLength">—</strong></div>
-          <div class="metric"><span>Min clr</span><strong id="surveyStatClearance">—</strong></div>
-        </div>
       </section>
     </main>
 
     <aside class="settings" id="planningSettings" aria-label="Planning settings" tabindex="-1">
       <div class="settings-jump"><a class="mobile-jump" href="#mapWorkspace">Back to map</a></div>
       <div class="scroll">
+        <section class="acquisition-source" aria-labelledby="acquisitionSourceLabel">
+          <h2 id="acquisitionSourceLabel" class="map-panel-title">Acquisition source</h2>
+          <div class="mode-tabs" role="group" aria-labelledby="acquisitionSourceLabel">
+            <button id="manualSourceBtn" class="mtab active" type="button" aria-pressed="true">Manual configuration</button>
+            <button id="surveyTab" class="mtab" type="button" aria-controls="surveyPanel" aria-pressed="false">Import rosbag</button>
+          </div>
+        </section>
+        <div id="surveyPanel" class="hidden survey-workflow" aria-label="Field survey workflow">
+          <ol class="workflow-steps" aria-label="Field survey steps">
+            <li class="active" data-workflow-step="source"><span>1</span><strong>Choose data</strong></li>
+            <li data-workflow-step="process"><span>2</span><strong>Process</strong></li>
+            <li data-workflow-step="review"><span>3</span><strong>Review parameters</strong></li>
+            <li data-workflow-step="mission"><span>4</span><strong>Generate mission</strong></li>
+            <li data-workflow-step="export"><span>5</span><strong>Export</strong></li>
+          </ol>
+
+          <section class="survey-step" aria-labelledby="phase2SourceTitle">
+            <div class="survey-step-head"><div><h3 id="phase2SourceTitle">Choose data</h3></div></div>
+            <div class="acquisition-cards">
+              <button id="phase2ImportMode" class="acquisition-card selected" type="button" aria-pressed="true"><strong>Import rosbag</strong><span>Existing recording</span></button>
+              <button id="phase2QuickCapture" class="acquisition-card future" type="button" disabled title="Quick stationary multisensor capture is planned for a future release"><strong>Quick capture</strong><span>Coming later</span></button>
+              <button id="phase2LiveSurvey" class="acquisition-card future" type="button" disabled title="Live manual survey recording is planned for a future release"><strong>Live survey</strong><span>Coming later</span></button>
+            </div>
+            <div class="field spaced-field">
+              <label for="phase2RecordingSelect">Available recordings</label>
+              <select id="phase2RecordingSelect" aria-label="Available server recordings"><option value="">Loading recordings…</option></select>
+            </div>
+            <div id="phase2RecordingMeta" class="recording-meta" aria-live="polite">Choose a recording to see its size, duration and sensors.</div>
+            <div class="survey-step-actions">
+              <button id="phase2ValidateRecordingBtn" class="secondary" type="button" disabled>Validate recording</button>
+              <span id="phase2ValidateStatus" class="inline-status" role="status">Validation required before processing.</span>
+            </div>
+            <details class="previous-runs">
+              <summary>Previously processed experiments</summary>
+              <div class="field">
+                <label for="surveyRunSelect">Open a Phase 2 run</label>
+                <select id="surveyRunSelect" aria-label="Previously processed Phase 2 run"><option value="">Loading experiments…</option></select>
+              </div>
+              <button id="surveyRefreshBtn" class="secondary" type="button">Refresh experiments</button>
+            </details>
+          </section>
+
+          <section class="survey-step" aria-labelledby="phase2ProcessTitle">
+            <div class="survey-step-head"><div><h3 id="phase2ProcessTitle">Process recording</h3></div></div>
+            <label class="check-row experimental-option" for="phase2ExperimentalProposal"><input id="phase2ExperimentalProposal" type="checkbox"><span>Also create an experimental proposal using assumed parameters</span></label>
+            <div class="survey-step-actions">
+              <button id="phase2ProcessBtn" class="primary" type="button" disabled>Start processing</button>
+              <button id="phase2CancelBtn" class="secondary danger" type="button" disabled>Cancel job</button>
+            </div>
+            <div id="phase2JobStatus" class="job-status" role="status" aria-live="polite">No processing job selected.</div>
+            <details id="phase2JobDiagnostics" class="hidden job-diagnostics">
+              <summary>Processing log</summary>
+              <pre id="phase2JobLog" class="job-log" aria-label="Recent processing output"></pre>
+            </details>
+          </section>
+
+          <section class="survey-step" aria-labelledby="phase2ReviewTitle">
+            <div class="survey-step-head"><div><h3 id="phase2ReviewTitle">Review parameters</h3></div></div>
+            <div id="surveyConfirmations" class="survey-confirmations hidden"></div>
+            <div id="phase2ProposalWarning" class="proposal-warning hidden" role="status"></div>
+            <div id="surveyParamsList" class="parameter-review-list"><div class="empty-state">Open an experiment to review its six mandatory planning parameters.</div></div>
+            <div id="phase2ReviewGate" class="review-gate" role="status">Choose an experiment to check parameter readiness.</div>
+            <button id="surveyResetOverridesBtn" class="secondary" type="button" disabled>Reset to saved values</button>
+          </section>
+
+          <details class="advanced-panel survey-advanced">
+            <summary>Advanced options and diagnostics</summary>
+            <div class="advanced-body">
+              <div class="grid2">
+                <div class="field"><label for="surveyClearanceInput">Robot clearance radius (m)</label><input id="surveyClearanceInput" type="number" min="0.1" max="50" step="0.05" value="0.3"></div>
+                <div class="field"><label for="surveyStepInput">Waypoint spacing (m)</label><input id="surveyStepInput" type="number" min="0.1" max="20" step="0.1" value="0.5"></div>
+              </div>
+              <div class="grid2">
+                <div class="field"><label for="surveyRobotKind">Robot type</label><select id="surveyRobotKind"><option value="differential">Differential</option><option value="skid_steer">Skid steer</option><option value="ackermann">Ackermann</option></select></div>
+                <div class="field"><label for="surveyStartCorner">Start corner</label><select id="surveyStartCorner"><option value="nw">North-west</option><option value="ne">North-east</option><option value="sw">South-west</option><option value="se" selected>South-east</option></select></div>
+              </div>
+              <div class="field spaced-field"><label for="surveyFileInput">Load local geometry JSON</label><input id="surveyFileInput" type="file" accept=".json,application/json" aria-label="Load local geometry JSON"></div>
+              <div class="field"><span class="field-label">Odometry and reconstruction diagnostics</span><div id="surveyContractDiagnostics"></div><div id="surveyOdomSummary"></div></div>
+              <div id="surveyAssets" class="downloads run-assets"></div>
+            </div>
+          </details>
+        </div>
         <div id="coveragePanel">
           <details class="panel-section" open>
             <summary>Field shape</summary>
@@ -487,96 +572,6 @@
 
         </div>
 
-        <div id="surveyPanel" class="hidden survey-workflow" aria-label="Field survey workflow">
-          <div class="survey-intro">
-            <div class="eyebrow">PHASE 2 · LOCAL FIELD SURVEY</div>
-            <h2>From recording to mission</h2>
-            <p>Review measurements in local <code>odom</code> metres. Planning only.</p>
-          </div>
-          <ol class="workflow-steps" aria-label="Field survey steps">
-            <li class="active" data-workflow-step="source"><span>1</span><strong>Choose data</strong></li>
-            <li data-workflow-step="process"><span>2</span><strong>Process</strong></li>
-            <li data-workflow-step="review"><span>3</span><strong>Review parameters</strong></li>
-            <li data-workflow-step="mission"><span>4</span><strong>Generate mission</strong></li>
-            <li data-workflow-step="export"><span>5</span><strong>Export</strong></li>
-          </ol>
-
-          <section class="survey-step" aria-labelledby="phase2SourceTitle">
-            <div class="survey-step-head"><span class="step-number">01</span><div><h3 id="phase2SourceTitle">Choose data</h3><p>Use a recording already stored on this server.</p></div></div>
-            <div class="acquisition-cards">
-              <button id="phase2ImportMode" class="acquisition-card selected" type="button" aria-pressed="true"><strong>Import rosbag</strong><span>Browse and validate an existing recording</span><b>Available now</b></button>
-              <button id="phase2QuickCapture" class="acquisition-card future" type="button" disabled title="Quick stationary multisensor capture is planned for a future release"><strong>Quick capture</strong><span>Stationary RGB-D and odometry capture</span><b>Coming later</b></button>
-              <button id="phase2LiveSurvey" class="acquisition-card future" type="button" disabled title="Live manual survey recording is planned for a future release"><strong>Live survey</strong><span>Record while manually driving the robot</span><b>Coming later</b></button>
-            </div>
-            <div class="field spaced-field">
-              <label for="phase2RecordingSelect">Available recordings</label>
-              <select id="phase2RecordingSelect" aria-label="Available server recordings"><option value="">Loading recordings…</option></select>
-            </div>
-            <div id="phase2RecordingMeta" class="recording-meta" aria-live="polite">Choose a recording to see its size, duration and sensors.</div>
-            <div class="survey-step-actions">
-              <button id="phase2ValidateRecordingBtn" class="secondary" type="button" disabled>Validate recording</button>
-              <span id="phase2ValidateStatus" class="inline-status" role="status">Validation required before processing.</span>
-            </div>
-            <details class="previous-runs">
-              <summary>Previously processed experiments</summary>
-              <div class="field">
-                <label for="surveyRunSelect">Open a Phase 2 run</label>
-                <select id="surveyRunSelect" aria-label="Previously processed Phase 2 run"><option value="">Loading experiments…</option></select>
-              </div>
-              <button id="surveyRefreshBtn" class="secondary" type="button">Refresh experiments</button>
-            </details>
-          </section>
-
-          <section class="survey-step" aria-labelledby="phase2ProcessTitle">
-            <div class="survey-step-head"><span class="step-number">02</span><div><h3 id="phase2ProcessTitle">Process recording</h3><p>The job continues if you refresh or close this page.</p></div></div>
-            <label class="check-row experimental-option" for="phase2ExperimentalProposal"><input id="phase2ExperimentalProposal" type="checkbox"><span>Also create an experimental proposal using assumed parameters</span></label>
-            <div class="survey-step-actions">
-              <button id="phase2ProcessBtn" class="primary" type="button" disabled>Start processing</button>
-              <button id="phase2CancelBtn" class="secondary danger" type="button" disabled>Cancel job</button>
-            </div>
-            <div id="phase2JobStatus" class="job-status" role="status" aria-live="polite">No processing job selected.</div>
-            <pre id="phase2JobLog" class="job-log hidden" aria-label="Recent processing output"></pre>
-          </section>
-
-          <section class="survey-step" aria-labelledby="phase2ReviewTitle">
-            <div class="survey-step-head"><span class="step-number">03</span><div><h3 id="phase2ReviewTitle">Review parameters</h3><p>Automatic estimates stay visible beside your corrections.</p></div></div>
-            <div id="phase2ProposalWarning" class="proposal-warning hidden" role="status"></div>
-            <div id="surveyParamsList" class="parameter-review-list"><div class="empty-state">Open an experiment to review its six mandatory planning parameters.</div></div>
-            <div id="phase2ReviewGate" class="review-gate" role="status">Choose an experiment to check parameter readiness.</div>
-            <button id="surveyResetOverridesBtn" class="secondary" type="button" disabled>Reset to saved values</button>
-          </section>
-
-          <section class="survey-step" aria-labelledby="phase2MissionTitle">
-            <div class="survey-step-head"><span class="step-number">04</span><div><h3 id="phase2MissionTitle">Generate mission</h3><p>Uses the existing GeoZigZag planner and wall-clearance checks.</p></div></div>
-            <button id="surveyReplanBtn" class="primary full-width" type="button" disabled>Generate mission</button>
-            <div id="surveyStatusCard" class="run-state idle"><div><strong>No experiment loaded</strong><span>Choose an existing run or process a recording.</span></div></div>
-          </section>
-
-          <section class="survey-step" aria-labelledby="phase2ExportTitle">
-            <div class="survey-step-head"><span class="step-number">05</span><div><h3 id="phase2ExportTitle">Export</h3><p>Files include the local frame and units.</p></div></div>
-            <div class="downloads survey-downloads">
-              <a id="surveyDownloadMission" class="download" role="link" aria-disabled="true" tabindex="-1">Mission JSON</a>
-              <a id="surveyDownloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">Waypoints CSV</a>
-            </div>
-            <div id="surveyAssets" class="downloads run-assets"></div>
-          </section>
-
-          <details class="advanced-panel survey-advanced">
-            <summary>Advanced options and diagnostics</summary>
-            <div class="advanced-body">
-              <div class="grid2">
-                <div class="field"><label for="surveyClearanceInput">Robot clearance radius (m)</label><input id="surveyClearanceInput" type="number" min="0.1" max="50" step="0.05" value="0.3"></div>
-                <div class="field"><label for="surveyStepInput">Waypoint spacing (m)</label><input id="surveyStepInput" type="number" min="0.1" max="20" step="0.1" value="0.5"></div>
-              </div>
-              <div class="grid2">
-                <div class="field"><label for="surveyRobotKind">Robot type</label><select id="surveyRobotKind"><option value="differential">Differential</option><option value="skid_steer">Skid steer</option><option value="ackermann">Ackermann</option></select></div>
-                <div class="field"><label for="surveyStartCorner">Start corner</label><select id="surveyStartCorner"><option value="nw">North-west</option><option value="ne">North-east</option><option value="sw">South-west</option><option value="se" selected>South-east</option></select></div>
-              </div>
-              <div class="field spaced-field"><label for="surveyFileInput">Load local geometry JSON</label><input id="surveyFileInput" type="file" accept=".json,application/json" aria-label="Load local geometry JSON"></div>
-              <div class="field"><span class="field-label">Odometry and reconstruction diagnostics</span><div id="surveyOdomSummary"></div></div>
-            </div>
-          </details>
-        </div>
       </div>
     </aside>
   </div>

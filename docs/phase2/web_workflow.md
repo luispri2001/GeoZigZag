@@ -1,28 +1,50 @@
 # Phase 2 Web Workflow
 
-This document describes the Phase 2 web workflow added on branch
-`phase2/survey-web`, based on stable backend tag
-`phase2-wildboar2-experimental-baseline-2026-12-10`.
+## Start the release candidate
 
-## Start the server
+The unified planner runs manual geographic planning and Phase 2 rosbag review
+in the same workspace. The backend is pinned to
+`93347f74bbfedc5b770944182ab45bb0ca88b1d4`
+(`phase2-wildboar2-robust-estimation-2026-12-10`).
 
-The web server only browses rosbag folders under configured server-side roots.
-By default, the allowed bag root is
-`~/.local/share/geozigzag/phase2/rosbags`; run artifacts are read from
-`~/.local/share/geozigzag/phase2/artifacts`; web job state/logs are stored in
-`~/.local/share/geozigzag/phase2/web_jobs`.
+Run from the root of `phase2/release-candidate` on the operator computer.
 
 ```bash
-python -m geozigzag \
-  --phase2-bag-root /data/rosbags \
-  --phase2-runs-dir ~/.local/share/geozigzag/phase2/artifacts \
-  --phase2-jobs-dir ~/.local/share/geozigzag/phase2/web_jobs
+source /opt/ros/humble/setup.bash
+export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=93
+phase2="$HOME/.local/share/geozigzag/phase2"
+mkdir -p "$phase2/web_release_candidate"
+python3 -m geozigzag.web_server \
+  --host 127.0.0.1 --port 8786 --no-auto-port \
+  --phase2-bag-root "$phase2/rosbags/wildboar2" \
+  --phase2-runs-dir "$phase2/artifacts" \
+  --phase2-jobs-dir "$phase2/web_release_candidate"
 ```
 
-Repeat `--phase2-bag-root` for each additional allowed location. When the
-installed Phase 2 pipeline needs ROS 2 Humble, source `/opt/ros/humble/setup.bash`
-in the server environment before launch. Open the printed local URL and choose
-**Field survey**. **Geographic planning** preserves the Phase 1 map workflows.
+Open [GeoZigZag Studio](http://127.0.0.1:8786/web/index.html).
+The job manager adds fresh runs under `artifacts/browser-imports` and keeps job
+metadata under the selected job directory. Existing run folders are read in
+place. For a test with no DEM or Cadastre requests, add
+`--no-dem --no-catastro` and use the query string `?terrain=off`.
+The Leaflet assets and basemap use existing external providers.
+
+### Manual acceptance check
+
+1. Choose **Manual configuration**. Draw a field or load the coverage demo.
+   Change row spacing, generate the route, and export a plan. The manual
+   mission tools remain available in the **Mission route** tab.
+2. Choose **Import rosbag**. Validate Roundtrip 1 (`125159`) and start
+   processing. Refresh while it runs and check that the stage and elapsed time
+   resume. The completed run should show the EKF selection, three walls, two
+   lanes, and the 71-waypoint proposal on the geographic map.
+3. Review the inferred row ends on the map. Edit or confirm headland clearance
+   using independently available information. Click **Generate mission** and
+   export JSON and CSV. JSON retains the metric frame and the WGS84 positions.
+   Geographic CSV labels its coordinates WGS84. Both are offline exports.
+4. Load the Roundtrip 1 `local_only` run and confirm the local metric display.
+   Open Full 2 and confirm the localization abstention and blocked generation.
+   Switch to **Manual configuration** and confirm the manual field and route are
+   still available.
 
 ## Rosbag import and processing
 
@@ -67,7 +89,10 @@ backend automatic-acceptance gate require an explicit confirmation. A blocked
 request identifies the values that still need correction or confirmation. The
 server validates the review against the immutable run summary, makes a planning
 copy of the geometry, and calls the existing planner. Existing clearance
-checks and abstention statuses remain in force.
+checks and abstention statuses remain in force. A reviewed grid spacing is
+checked alongside measured gaps. Direction edits reproject wall positions onto
+the revised axes. Fragmented coverage retains its original direction unless
+the operator defines a separate manual field.
 
 Partial geometry remains useful when the automatic planner abstains. The canvas
 can show observed RGB-D points, odometry trajectory, partial wall candidates,
@@ -77,19 +102,27 @@ accepted mission is labeled **ACCEPTED PLANNING RESULT · EXECUTION DISABLED**.
 
 ## Coordinate and safety contract
 
-All Phase 2 map geometry and exports use local XY in `odom`, with position in
-metres and yaw in radians. The UI does not convert the geometry to WGS84 or use
-GNSS. JSON and CSV exports include frame/unit metadata and the safety flags
-`gnss_used: false` and `execution_authorized: false`. Mission generation is a
-planning preview only. There are no physical execution controls or robot
-commands in this workflow.
+A run with a valid GNSS reference and `local_enu` geometry overlays the
+reconstructed rows, inferred or observed endpoints, supported extent, survey
+trajectory, obstacles and route on the main map. The working polygon marks the
+planner's safety inset. A run without valid georeferencing uses the central
+metric canvas. JSON preserves the local metric frame and carries WGS84 outputs
+when available. CSV uses WGS84 degrees for geographic waypoints and metric
+columns for local waypoints. The export sets `execution_authorized: false`.
+
+Backend confirmation items remain visible until the operator explicitly
+acknowledges them for the plan. Review keeps the original parameter value,
+provenance and uncertainty in the exported evidence. Turning space and inferred
+endpoints still require physical verification. The plans remain offline.
 
 ## API additions
 
-The additions are documented in the
-[backend handoff contract](contracts/WEB_UI_BACKEND_HANDOFF.md), under
-**Additive Web Acquisition and Job Routes**.
-The UI uses:
+The local JSON import accepts a reconstructed field for offline planning after
+explicit review. The standalone request sends `local_geometry_confirmed: true`
+and exports the operator acknowledgement with the offline plan. Geographic
+metadata in a standalone local upload is ignored.
+
+The UI uses the [backend handoff contract](contracts/WEB_UI_BACKEND_HANDOFF.md) and these web acquisition routes:
 
 - `GET /api/phase2/recordings` and `POST /api/phase2/recordings/validate` for
   server-rooted, read-only catalog and integrity checks.
@@ -99,12 +132,12 @@ The UI uses:
 - Existing `GET /api/phase2/runs`, `GET /api/phase2/runs/<run_id>`, asset routes,
   and `POST /api/phase2/plan` for prior-run review and planning.
 - `parameter_review` on `/api/phase2/plan` for six-value validation,
-  confirmation, and planning-copy adaptation.
+  confirmation, and planning-copy adaptation. The optional `confirmations` object records explicit acknowledgements of non-scalar items such as `row_endpoints`.
 
 No perception, odometry, wall association, geometric estimation, or planner
 algorithm was changed for this frontend integration.
 
-## Real experimental run review
+## Historical Segment A and B review
 
 The following existing artifacts were loaded through the browser against the
 stable baseline. Their source bags and run folders were read only; neither bag
@@ -148,6 +181,8 @@ STUDIO_URL=http://127.0.0.1:8000/web/index.html \
 CHROME_PATH=/usr/bin/google-chrome \
 node --test tests/browser/studio.cjs
 ```
+
+The opt-in `tests/browser/phase2-real.cjs` suite reads the ROBUST artifacts and starts a fresh offline Roundtrip 1 reconstruction through the web UI.
 
 The Phase 1 browser suite covers both geographic modes at 1440, 1024, 768, 390,
 and 320 px widths. Screenshot capture can be enabled by setting
