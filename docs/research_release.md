@@ -14,6 +14,7 @@ revision. Numerical evidence below identifies the commit actually measured.
 | Robust source arbitration and field geometry | [`93347f7`](https://github.com/luispri2001/GeoZigZag/tree/phase2-wildboar2-robust-estimation-2026-12-10) | [Comparative results archive](https://drive.google.com/drive/folders/1t3dU0BIMomt4PM1Hw7fG0WAARbs9OXvM) |
 | Integrated Studio with separate workspaces | [`082c907`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase2/release-candidate) | [Web release candidate evidence](https://drive.google.com/drive/folders/1cFeQO4cO5y65KP79fn6r_uHWNCV23c8Y) |
 | Resource audit and optimized replay | [`7708f9c`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase21/reconstruction-efficiency) | [Resource audit](https://drive.google.com/drive/folders/18rmhOkLFpC1aUPKnIno6YAuRYlbO9B8s), [optimization evidence, figures and scripts](https://drive.google.com/drive/folders/1ZV0BqzcMGEs_3N_XhLK_KafdxxMv7AEH) |
+| Phase 2.1 efficient sensor acquisition | [Measured revision `ee5c988`](https://github.com/luispri2001/GeoZigZag/commit/ee5c988e39465b0504d08eb63b40055310f10aa0) | [Scientific evidence index](https://docs.google.com/document/d/1ssYlssZCQNDPSVHNaHbJDqixqUv3rIZO/edit), [reproduction and future research](../experiments/phase21_sensor_acquisition/README.md#closed-experiment) |
 
 ## Archived Git references
 
