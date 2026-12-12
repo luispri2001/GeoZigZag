@@ -53,6 +53,17 @@ acceptance in the synthetic rectangles do not measure error in a real field.
 The archives retain unavailable windows, abstentions, unsuccessful
 configurations and generated routes that failed the synthetic checks.
 
+
+### Offline research closure
+
+[Phase 2.5 (PR #6)](https://github.com/luispri2001/GeoZigZag/pull/6) preserves
+lightweight localization experiments at measured revision
+[`24dd9b8`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase25/lightweight-localization).
+The [offline research handoff](phase2/offline_research_handoff.md) records the
+selected no-wheel recording profile, its dependencies, the pending JPEG Q90
+and Float32 Jetson validation, and the limitations of the unsuccessful pose
+alternatives. These findings do not change production defaults.
+
 ## Archived Git references
 
 The active branches are `main` for stable Studio and `develop` for the full research environment. The [branch workflow](../README.md#branch-workflow) describes how to promote validated changes. Archived experiment links resolve through annotated tags.
