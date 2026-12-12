@@ -4,7 +4,7 @@ This study reuses the causal extraction in Phase 2.3 and the full-data local com
 
 ## Reproduce the recording window comparison
 
-Use the repository's survey environment, ROS 2 Humble, SQLite3, NumPy, OpenCV, SciPy, Shapely and Matplotlib. The experiment branch starts at validated develop. The runner resolves and verifies the reviewed Phase 2.3 source blob by commit even though that branch is separate. If the commit is missing, fetch `phase23/minimum-acquisition` from the GeoZigZag remote. Verify each bag hash against the evidence manifest. From the repository root:
+Use the repository's survey environment, ROS 2 Humble, SQLite3, NumPy, OpenCV, SciPy, Shapely and Matplotlib. The experiment branch starts at validated develop. The runner resolves and verifies the measured Phase 2.3 source blob by commit. That commit is in the history of consolidated develop and is preserved at the annotated `archive/phase23/minimum-acquisition` tag. Use `git fetch origin tag archive/phase23/minimum-acquisition` if a shallow checkout lacks it. Verify each bag hash against the evidence manifest. From the repository root:
 
 ```bash
 study=experiments/phase24_sufficiency_frontier

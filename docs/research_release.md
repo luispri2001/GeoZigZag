@@ -16,6 +16,43 @@ revision. Numerical evidence below identifies the commit actually measured.
 | Resource audit and optimized replay | [`7708f9c`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase21/reconstruction-efficiency) | [Resource audit](https://drive.google.com/drive/folders/18rmhOkLFpC1aUPKnIno6YAuRYlbO9B8s), [optimization evidence, figures and scripts](https://drive.google.com/drive/folders/1ZV0BqzcMGEs_3N_XhLK_KafdxxMv7AEH) |
 | Phase 2.1 efficient sensor acquisition | [Measured revision `ee5c988`](https://github.com/luispri2001/GeoZigZag/commit/ee5c988e39465b0504d08eb63b40055310f10aa0) | [Scientific evidence index](https://docs.google.com/document/d/1ssYlssZCQNDPSVHNaHbJDqixqUv3rIZO/edit), [reproduction and future research](../experiments/phase21_sensor_acquisition/README.md#closed-experiment) |
 
+
+## Sensor and acquisition research follow-up
+
+The three studies below are integrated research tools. They use Straight and
+both Roundtrips as development recordings. The scored comparisons are to
+archived pipeline outputs and separately defined synthetic geometry.
+
+| Study | Measured revision | Reproduction and evidence |
+|---|---|---|
+| Sensor ablation ([PR #3](https://github.com/luispri2001/GeoZigZag/pull/3)) | [`30dd738`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase21/minimum-sensor-information) | [Instructions](../experiments/phase21_minimum_sensors/README.md), [scientific evidence](https://docs.google.com/document/d/1BhWQ5X8NliKJrdE9McEERUXBS1lP458h/edit) |
+| Minimum acquisition ([PR #4](https://github.com/luispri2001/GeoZigZag/pull/4)) | [`8c5c739`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase23/minimum-acquisition) | [Instructions](../experiments/phase23_minimum_acquisition/README.md), [scientific evidence](https://docs.google.com/document/d/1cLRN4gXqjtKSOUZvsJmqfffMvrENqtuO/edit) |
+| Sufficiency frontier ([PR #5](https://github.com/luispri2001/GeoZigZag/pull/5)) | [`e7324cb`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase24/sufficiency-frontier) | [Instructions](../experiments/phase24_sufficiency_frontier/README.md), [scientific evidence](https://docs.google.com/document/d/1eojvLYKSUgBpE7dAf6L-4lxxA4RWkwqU/edit) |
+
+Phase 2.2 uses the Phase 2.1 analysis helper and full-data outputs. Phase 2.3
+uses the Phase 2.2 full-acquisition local estimates for scoring after fitting.
+Phase 2.4 loads the hash-verified Phase 2.3 extractor from Git and also uses
+the Phase 2.2 references for scoring. The pinned extractor and comparison
+inputs are available in the evidence ZIPs. The replay dependencies are the
+existing survey requirements, ROS Humble message packages, and SQLite. The
+consolidation adds no production Python or ROS dependencies.
+
+The wheel-topic ablation reproduced the three reference plans. That result
+applies to replay with the recorded poses and does not establish hardware
+independence. The direct-depth adapter with RGB messages removed diverged on
+both Roundtrips in Phase 2.2. Phase 2.4 matched the same-pattern outputs across
+image modes within its separate causal height-band estimator.
+
+**No repeatable fixed minimum acquisition was established.** A nearly static
+five-pair estimate matched the local pattern at one Straight start; the
+result did not generalize across starts or field dimensions. This is separate
+from complete mission sufficiency, which also requires independent field
+geometry and verified clearance. **Geographic accuracy remains unvalidated
+against independent physical ground truth.** Exact replay agreement and
+acceptance in the synthetic rectangles do not measure error in a real field.
+The archives retain unavailable windows, abstentions, unsuccessful
+configurations and generated routes that failed the synthetic checks.
+
 ## Archived Git references
 
 The active branches are `main` for stable Studio and `develop` for the full research environment. The [branch workflow](../README.md#branch-workflow) describes how to promote validated changes. Archived experiment links resolve through annotated tags.
