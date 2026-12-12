@@ -5,7 +5,7 @@
   },
   "experiment": {
     "name": "phase2-wildboar2-real-survey",
-    "output_root": "/home/robotica/.local/share/geozigzag/phase2/artifacts/GZP2-P2-WILDBOAR2-SURVEY-001",
+    "output_root": "~/.local/share/geozigzag/phase2/artifacts/GZP2-P2-WILDBOAR2-SURVEY-001",
     "pipeline_mode": "field_survey",
     "task_id": "GZP2-P2-WILDBOAR2-SURVEY-001"
   },
@@ -63,7 +63,7 @@
     "classification": "recorded real Wildboar 2 RGB-D; manual survey",
     "kind": "real_robot",
     "label": "recorded_real_robot_rgbd",
-    "rosbag": "/home/robotica/.local/share/geozigzag/phase2/rosbags/wildboar2/geozigzag_survey_20261209_111319"
+    "rosbag": "~/.local/share/geozigzag/phase2/rosbags/wildboar2/geozigzag_survey_20261209_111319"
   },
   "topics": {
     "cmd_vel": "/wildboar2/cmd_vel",

@@ -6,7 +6,7 @@ const { test } = require("node:test");
 const { chromium } = require("playwright");
 
 const STUDIO_URL = process.env.STUDIO_URL || "http://127.0.0.1:8786/web/index.html?terrain=off";
-const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || "/home/robotica/.local/share/geozigzag/phase2/release-candidate/evidence";
+const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR;
 
 async function snap(page, name, fullPage = false) {
   if (!SCREENSHOT_DIR) return;
@@ -15,7 +15,7 @@ async function snap(page, name, fullPage = false) {
 }
 
 async function openApp(viewport = { width: 1440, height: 900 }) {
-  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || "/opt/google/chrome/chrome" });
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   const page = await browser.newPage({ viewport, reducedMotion: "reduce", ignoreHTTPSErrors: true });
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));

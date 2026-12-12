@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 config_path="$repo_root/configs/phase2_wildboar2_survey.json"
-local_bag_root="/home/robotica/.local/share/geozigzag/phase2/rosbags/wildboar2"
+local_bag_root="${GEOZIGZAG_WILDBOAR_BAG_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/geozigzag/phase2/rosbags/wildboar2}"
 jetson_host="${GEOZIGZAG_JETSON_HOST:-jetson@192.168.2.1}"
 
 pass_args=()
