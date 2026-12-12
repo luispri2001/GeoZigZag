@@ -86,6 +86,7 @@ def decode_image(msg):
 def encode_image(raw, kind, stats):
     msg = deserialize_message(raw, Image)
     start = time.perf_counter()
+    diagnostics_s = 0.0
     if kind == "depth-only":
         msg.encoding = "gz_exp_neutral"
         msg.data = array("B")
@@ -107,14 +108,15 @@ def encode_image(raw, kind, stats):
         depth = np.frombuffer(msg.data, dtype).reshape(msg.height, msg.step // 4)[:, :msg.width]
         valid = np.isfinite(depth) & (depth > 0)
         values = depth[valid].astype(np.float64)
+        mm = np.rint(values * 1000)
+        quantized = np.zeros(depth.shape, np.uint16)
+        quantized[valid] = np.clip(mm, 1, 65535).astype(np.uint16)
+        diagnostics_start = time.perf_counter()
         stats["nan_depth_pixels"] += int(np.isnan(depth).sum())
         stats["inf_depth_pixels"] += int(np.isinf(depth).sum())
         stats["finite_nonpositive_depth_pixels"] += int((np.isfinite(depth) & (depth <= 0)).sum())
-        mm = np.rint(values * 1000)
         stats["invalid_pixels"] += int(depth.size - values.size)
         stats["saturated_pixels"] += int(np.count_nonzero(mm > 65535))
-        quantized = np.zeros(depth.shape, np.uint16)
-        quantized[valid] = np.clip(mm, 1, 65535).astype(np.uint16)
         restored = quantized[valid] * 0.001
         errors = abs(restored - values)
         original_band = (values >= .25) & (values <= 6.0)
@@ -124,11 +126,13 @@ def encode_image(raw, kind, stats):
             stats["max_error_m"] = max(stats["max_error_m"], float(errors.max()))
             stats["sum_error_m"] += float(errors.sum())
             stats["valid_pixels"] += int(values.size)
+        diagnostics_s = time.perf_counter() - diagnostics_start
         ok, data = cv2.imencode(".png", quantized, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         assert ok
         msg.encoding = "gz_exp_png_mm"
         msg.data = array("B", data.tobytes())
-    stats[kind + "_encode_s"] += time.perf_counter() - start
+    stats[kind + "_encode_s"] += time.perf_counter() - start - diagnostics_s
+    stats[kind + "_diagnostics_s"] += diagnostics_s
     packed = serialize_message(msg)
     start = time.perf_counter()
     decode_image(msg)
