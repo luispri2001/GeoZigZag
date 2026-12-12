@@ -8,12 +8,35 @@ revision. Numerical evidence below identifies the commit actually measured.
 | Milestone | Git reference | Evidence |
 |---|---|---|
 | Geographic mission and coverage planner | [`f35b586`](https://github.com/luispri2001/GeoZigZag/commit/f35b586aabe8216ee7923d62f693b3ea46b4271d) | [Interface archive](https://drive.google.com/drive/folders/1LRie3BwSRil9r59OcgE-wGqpy26ZFGsO) |
-| Phase 2 Gazebo scenario and paired observations | [`efd82a3`](https://github.com/luispri2001/GeoZigZag/commit/efd82a3a23a9c07e5f8058c203731ac329f022d1) | [Simulation archive](https://drive.google.com/drive/folders/1JAHxlYIOPXM1q3Fr3GvDC6_BQgcVYZQL) |
+| Phase 2 Gazebo scenario and paired observations | [`efd82a3`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase2-gazebo-simulation) | [Simulation archive](https://drive.google.com/drive/folders/1JAHxlYIOPXM1q3Fr3GvDC6_BQgcVYZQL) |
 | Integrated RGB-D baseline | [`ed2dd2d`](https://github.com/luispri2001/GeoZigZag/tree/phase2-wildboar2-experimental-baseline-2026-12-10) | [Recorded field evidence](https://drive.google.com/drive/folders/1Rt1mKQYiyRLt12hGKBLRmSlTJtOd4SUE) |
 | Frozen GNSS baseline and frame correction | [`912200f`](https://github.com/luispri2001/GeoZigZag/tree/phase2-wildboar2-gnss-baseline-2026-12-10), [`09e291d`](https://github.com/luispri2001/GeoZigZag/tree/phase2-wildboar2-framefix-2026-12-10) | [Independent review and figure bundle](https://drive.google.com/drive/folders/1cvjHrG81eAfpLZ3yaTDlYtrW35jJg_lh) |
 | Robust source arbitration and field geometry | [`93347f7`](https://github.com/luispri2001/GeoZigZag/tree/phase2-wildboar2-robust-estimation-2026-12-10) | [Comparative results archive](https://drive.google.com/drive/folders/1t3dU0BIMomt4PM1Hw7fG0WAARbs9OXvM) |
-| Integrated Studio with separate workspaces | [`082c907`](https://github.com/luispri2001/GeoZigZag/commit/082c9078097e9765269ea08be29f5d61e380f716) | [Web release candidate evidence](https://drive.google.com/drive/folders/1cFeQO4cO5y65KP79fn6r_uHWNCV23c8Y) |
-| Resource audit and optimized replay | [`7708f9c`](https://github.com/luispri2001/GeoZigZag/commit/7708f9c415ac1a821c0aaf0bbd5cc4ebcc1297b7) | [Resource audit](https://drive.google.com/drive/folders/18rmhOkLFpC1aUPKnIno6YAuRYlbO9B8s), [optimization evidence, figures and scripts](https://drive.google.com/drive/folders/1ZV0BqzcMGEs_3N_XhLK_KafdxxMv7AEH) |
+| Integrated Studio with separate workspaces | [`082c907`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase2/release-candidate) | [Web release candidate evidence](https://drive.google.com/drive/folders/1cFeQO4cO5y65KP79fn6r_uHWNCV23c8Y) |
+| Resource audit and optimized replay | [`7708f9c`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase21/reconstruction-efficiency) | [Resource audit](https://drive.google.com/drive/folders/18rmhOkLFpC1aUPKnIno6YAuRYlbO9B8s), [optimization evidence, figures and scripts](https://drive.google.com/drive/folders/1ZV0BqzcMGEs_3N_XhLK_KafdxxMv7AEH) |
+
+## Archived Git references
+
+The active branches are `main` for the stable implementation and `develop` for future development. Archived experiment links resolve through annotated tags.
+
+| Former branch | Exact revision | Archival tag | Purpose |
+|---|---|---|---|
+| `perception/endpoint-integration` | `dc4cb9d` | [`archive/perception/endpoint-integration`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/perception/endpoint-integration) | Standalone RGB-D endpoint extraction and authoritative mask handling. The experimental branch stays outside the release. |
+| `perception/endpoint-support-gate` | `0969700` | [`archive/perception/endpoint-support-gate`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/perception/endpoint-support-gate) | Experimental endpoint support alignment gate. The experimental branch stays outside the release. |
+| `phase2-gazebo-simulation` | `efd82a3` | [`archive/phase2-gazebo-simulation`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase2-gazebo-simulation) | Gazebo scenario, paired sensor freshness and footprint clearance. |
+| `phase2/release-candidate` | `082c907` | [`archive/phase2/release-candidate`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase2/release-candidate) | Integrated Studio and separate planning workspaces. |
+| `phase2/reusable-pipeline` | `93347f7` | [`phase2-wildboar2-robust-estimation-2026-12-10`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/phase2-wildboar2-robust-estimation-2026-12-10) | Field reconstruction and robust source arbitration. |
+| `phase2/survey-web` | `9a1291b` | [`archive/phase2/survey-web`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase2/survey-web) | Shared geographic planning state and field-survey UI. |
+| `phase21/reconstruction-efficiency` | `7708f9c` | [`archive/phase21/reconstruction-efficiency`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/phase21/reconstruction-efficiency) | Validated offline replay optimizations. |
+| `research/v0.2.0` | `e267318` | [`v0.2.0-research`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/v0.2.0-research) | Frozen integrated research release validated and merged via PR #1. |
+| `semantic-waypoint-router` | `bf98a00` | [`archive/semantic-waypoint-router`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/semantic-waypoint-router) | Standalone Streamlit semantic waypoint and map prototype. The prototype stays outside the release. |
+| `sim-integration` | `8df8637` | [`archive/sim-integration`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/sim-integration) | Early simulation integration. |
+| `local:field-survey-perception` | `caf4504` | [`archive/local/field-survey-perception`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/local/field-survey-perception) | Pre-association RGB-D perception checkpoint. |
+| `local:perception/endpoint-mask-contract` | `aee97c8` | [`archive/local/endpoint-mask-contract`](https://github.com/luispri2001/GeoZigZag/tree/refs/tags/archive/local/endpoint-mask-contract) | Endpoint mask contract and wall association checkpoint. |
+
+Use `git fetch origin --tags` and `git rev-parse "<tag>^{commit}"` to verify
+an archived revision before creating a detached worktree. The experimental
+results and reproducibility bundles are indexed in the [scientific release archive](https://drive.google.com/drive/folders/1sSeIem-uzDG6FdrKg3p9cJwhfU9FWlmr).
 
 ## Reproduce
 
