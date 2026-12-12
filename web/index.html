@@ -16,16 +16,17 @@
         <h1>GeoZigZag Studio</h1>
         <a class="mobile-jump" href="#planningSettings">Settings</a>
       </div>
-      <p class="subtitle">Field coverage and mission routing · Planning only</p>
-      <div class="tabs" role="group" aria-label="Planning mode">
-        <button id="coverageTab" class="tab active" type="button" aria-controls="coveragePanel" aria-pressed="true">Coverage</button>
-        <button id="missionTab" class="tab" type="button" aria-controls="missionPanel" aria-pressed="false">Mission route</button>
+      <p class="subtitle">Agricultural field planning · Local-first planning tools</p>
+      <div id="geoModeTabs" class="tabs" role="group" aria-label="Workspace">
+        <button id="missionTab" class="tab active" type="button" aria-controls="missionPanel" aria-pressed="true">Mission route</button>
+        <button id="coverageTab" class="tab" type="button" aria-controls="coveragePanel" aria-pressed="false">Coverage</button>
       </div>
     </header>
 
     <main class="workspace" aria-label="Map and route">
       <div class="map-canvas" id="mapWorkspace" tabindex="-1">
         <div id="map" role="region" aria-label="Planning map"></div>
+        <p id="surveyGeoStatus" class="survey-geo-status hidden" role="status"></p>
         <div class="mapbar">
           <div class="layer-toggle" role="group" aria-label="Map view">
             <button id="gpsViewBtn" type="button" aria-label="GPS satellite view" aria-pressed="false">GPS</button>
@@ -75,7 +76,7 @@
             </section>
             <section class="drawer-section">
               <div class="modal-section-head">
-                <span>Available points</span>
+                <span>Available points</span><button id="addWaypointCoordinates" class="secondary" type="button">Enter coordinates</button>
               </div>
               <p class="drawer-hint">Choose a point below, or close this panel and click the map to create a named point.</p>
               <div id="poiGrid" class="poi-grid"></div>
@@ -107,10 +108,17 @@
         <section class="map-panel map-route-block" aria-label="Route generation">
           <div class="map-summary-card">
             <h2 class="map-panel-title">Route summary</h2>
-            <div class="map-stats">
+            <div id="manualRouteStats" class="map-stats">
               <div class="metric"><span>Points</span><strong id="statPoints">0</strong></div>
               <div class="metric"><span id="statDistanceLabel">Distance</span><strong id="statDistance">0 m</strong></div>
               <div class="metric"><span id="statRowsLabel">Rows</span><strong id="statRows">0</strong></div>
+            </div>
+            <div id="surveyRouteStats" class="metric-stats-row hidden">
+              <div class="metric"><span>Walls</span><strong id="surveyStatWalls">0</strong></div>
+              <div class="metric"><span>Lanes</span><strong id="surveyStatLanes">0</strong></div>
+              <div class="metric"><span>Waypoints</span><strong id="surveyStatWaypoints">0</strong></div>
+              <div class="metric"><span>Length</span><strong id="surveyStatLength">—</strong></div>
+              <div class="metric"><span>Min clr</span><strong id="surveyStatClearance">—</strong></div>
             </div>
           </div>
           <div class="map-action-card">
@@ -119,33 +127,158 @@
               <button id="fitBtn" class="secondary" type="button">Fit map</button>
               <button id="cancelGenerateBtn" class="secondary hidden" type="button">Cancel preview</button>
             </div>
-            <div class="downloads">
+            <div id="surveyBoundaryControls" class="hidden">
+              <div class="route-actions">
+                <button id="surveyEditBoundary" class="secondary" type="button" aria-pressed="false" aria-describedby="surveyBoundaryHelp">Edit field boundary</button>
+                <button id="surveyResetBoundary" class="secondary hidden" type="button">Restore boundary</button>
+              </div>
+              <p id="surveyBoundaryHelp" class="compact-note" role="status"></p>
+            </div>
+            <div id="manualDownloads" class="downloads">
               <a id="downloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">CSV</a>
               <a id="downloadYaml" class="download" role="link" aria-disabled="true" tabindex="-1">YAML</a>
               <a id="downloadArduPilot" class="download" role="link" aria-disabled="true" tabindex="-1" aria-describedby="arduPilotNote">ArduPilot</a>
               <a id="downloadPlan" class="download" role="link" aria-disabled="true" tabindex="-1">Plan JSON</a>
             </div>
-            <details class="export-note">
+            <div id="surveyDownloads" class="downloads survey-downloads hidden">
+              <a id="surveyDownloadMission" class="download" role="link" aria-disabled="true" tabindex="-1">Mission JSON</a>
+              <a id="surveyDownloadCsv" class="download" role="link" aria-disabled="true" tabindex="-1">Waypoints CSV</a>
+            </div>
+            <details id="manualExportNote" class="export-note">
               <summary>ArduPilot export info</summary>
               <p id="arduPilotNote" class="compact-note">The .waypoints file contains positions at 0 m relative altitude. The vehicle controller handles turns. GeoZigZag headings and stationary rotations are omitted.</p>
             </details>
           </div>
           <div class="map-status-card">
-            <div id="runState" class="run-state idle"><div><strong>No route generated</strong><span>Set the field or mission and press Generate.</span></div></div>
-            <div id="timingState" class="timing-state">Processing time: —</div>
-            <div id="status" class="status" role="status">Ready.</div>
-            <details id="routeDetails" class="route-details hidden">
-              <summary>Route details</summary>
-              <div id="routeDetailsBody" class="route-details-body"></div>
-            </details>
+            <div id="runState" class="run-state idle" aria-live="polite"><div><strong>No route generated</strong><span>Set the field or mission and press Generate.</span></div></div>
+            <div id="manualRouteDetails">
+              <div id="timingState" class="timing-state">Processing time: —</div>
+              <div id="status" class="status" role="status">Ready.</div>
+              <details id="routeDetails" class="route-details hidden">
+                <summary>Route details</summary>
+                <div id="routeDetailsBody" class="route-details-body"></div>
+              </details>
+            </div>
           </div>
         </section>
       </div>
+      <section id="metricWorkspace" class="metric-workspace hidden" aria-label="Local metric field survey">
+        <div class="metric-topbar">
+          <span class="metric-badge">Local metric view · metres</span>
+          <span id="metricMissionState" class="mission-state-badge">Select a Phase 2 experiment</span>
+          <button id="surveyEditMetricBoundary" class="secondary hidden" type="button" aria-pressed="false">Edit field boundary</button>
+          <button id="surveyResetMetricBoundary" class="secondary hidden" type="button">Restore boundary</button>
+          <span id="metricScaleLabel" class="metric-scale">Frame: odom</span>
+        </div>
+        <div class="metric-svg-wrap">
+          <svg id="metricSvg" class="metric-svg" viewBox="0 0 800 520" role="img" aria-label="Top-down local metric field reconstruction and mission"></svg>
+        </div>
+        <div class="metric-legend-row">
+          <span><span class="metric-leg-dot" style="background:#10b981"></span>RGB-D obs</span>
+          <span><span class="metric-leg-dot" style="background:#334155"></span>Odom trajectory</span>
+          <span><span class="metric-leg-dot" style="background:#b91c1c"></span><span id="surveyLegendWalls">Reconstructed walls</span></span>
+          <span><span class="metric-leg-dot" style="background:#0284c7"></span>Inferred lanes</span>
+          <span><span class="metric-leg-dot" style="background:#d97706"></span>Headland turns</span>
+          <span><span class="metric-leg-dot" style="background:#15803d"></span>GeoZigZag mission</span>
+          <span><span class="metric-leg-dot anchor"></span><span id="surveyLegendAnchor">Lane 0 anchor</span></span>
+        </div>
+      </section>
     </main>
 
     <aside class="settings" id="planningSettings" aria-label="Planning settings" tabindex="-1">
       <div class="settings-jump"><a class="mobile-jump" href="#mapWorkspace">Back to map</a></div>
       <div class="scroll">
+        <section id="acquisitionSourceSection" class="acquisition-source hidden" aria-labelledby="acquisitionSourceLabel">
+          <h2 id="acquisitionSourceLabel" class="map-panel-title">Coverage source</h2>
+          <div class="mode-tabs" role="group" aria-labelledby="acquisitionSourceLabel">
+            <button id="manualSourceBtn" class="mtab active" type="button" aria-pressed="true">Manual configuration</button>
+            <button id="surveyTab" class="mtab" type="button" aria-controls="surveyPanel" aria-pressed="false">Import rosbag</button>
+          </div>
+        </section>
+        <div id="surveyPanel" class="hidden survey-workflow" aria-label="Field survey workflow">
+          <ol class="workflow-steps" aria-label="Field survey steps">
+            <li class="active" data-workflow-step="source"><span>1</span><strong>Choose data</strong></li>
+            <li data-workflow-step="process"><span>2</span><strong>Process</strong></li>
+            <li data-workflow-step="review"><span>3</span><strong>Review parameters</strong></li>
+            <li data-workflow-step="mission"><span>4</span><strong>Generate mission</strong></li>
+            <li data-workflow-step="export"><span>5</span><strong>Export</strong></li>
+          </ol>
+
+          <section class="survey-step" aria-labelledby="phase2SourceTitle">
+            <div class="survey-step-head"><div><h3 id="phase2SourceTitle">Choose data</h3></div></div>
+            <div class="acquisition-cards">
+              <button id="phase2ImportMode" class="acquisition-card selected" type="button" aria-pressed="true"><strong>Import rosbag</strong><span>Existing recording</span></button>
+              <button id="phase2QuickCapture" class="acquisition-card future" type="button" disabled title="Quick stationary multisensor capture is planned for a future release"><strong>Quick capture</strong><span>Coming later</span></button>
+              <button id="phase2LiveSurvey" class="acquisition-card future" type="button" disabled title="Live manual survey recording is planned for a future release"><strong>Live survey</strong><span>Coming later</span></button>
+            </div>
+            <div class="field spaced-field">
+              <label for="phase2RecordingSelect">Available recordings</label>
+              <select id="phase2RecordingSelect" aria-label="Available server recordings"><option value="">Loading recordings…</option></select>
+            </div>
+            <div id="phase2RecordingMeta" class="recording-meta" aria-live="polite">Choose a recording to see its size, duration and sensors.</div>
+            <div class="survey-step-actions">
+              <button id="phase2ValidateRecordingBtn" class="secondary" type="button" disabled>Validate recording</button>
+              <span id="phase2ValidateStatus" class="inline-status" role="status">Validation required before processing.</span>
+            </div>
+            <details class="previous-runs">
+              <summary>Previously processed experiments</summary>
+              <div class="field">
+                <label for="surveyRunSelect">Open a Phase 2 run</label>
+                <select id="surveyRunSelect" aria-label="Previously processed Phase 2 run"><option value="">Loading experiments…</option></select>
+              </div>
+              <button id="surveyRefreshBtn" class="secondary" type="button">Refresh experiments</button>
+            </details>
+          </section>
+
+          <section class="survey-step" aria-labelledby="phase2ProcessTitle">
+            <div class="survey-step-head"><div><h3 id="phase2ProcessTitle">Process recording</h3></div></div>
+            <label class="check-row experimental-option" for="phase2ExperimentalProposal"><input id="phase2ExperimentalProposal" type="checkbox"><span>Also create an experimental proposal using assumed parameters</span></label>
+            <div class="survey-step-actions">
+              <button id="phase2ProcessBtn" class="primary" type="button" disabled>Start processing</button>
+              <button id="phase2CancelBtn" class="secondary danger" type="button" disabled>Cancel job</button>
+            </div>
+            <p id="phase2ProcessHint" class="inline-status process-hint" role="status">Select and validate a recording in Step 1 to enable processing.</p>
+            <div id="phase2JobStatus" class="job-status" role="status" aria-live="polite">No processing job selected.</div>
+            <details id="phase2JobDiagnostics" class="hidden job-diagnostics">
+              <summary>Processing log</summary>
+              <pre id="phase2JobLog" class="job-log" aria-label="Recent processing output"></pre>
+            </details>
+          </section>
+
+          <section class="survey-step" aria-labelledby="phase2ReviewTitle">
+            <div class="survey-step-head"><div><h3 id="phase2ReviewTitle">Review parameters</h3></div></div>
+            <div id="surveyConfirmations" class="survey-confirmations hidden"></div>
+            <div id="phase2ProposalWarning" class="proposal-warning hidden" role="status"></div>
+            <div id="surveyParamsList" class="parameter-review-list"><div class="empty-state">Open an experiment to review its six mandatory planning parameters.</div></div>
+            <div id="surveyManualExtent" class="survey-confirmations hidden">
+              <label class="parameter-confirm">
+                <input id="surveyConfirmFieldExtent" type="checkbox" aria-describedby="surveyManualExtentHelp">
+                Use reviewed dimensions for the whole field
+              </label>
+              <p id="surveyManualExtentHelp" class="compact-note">Confirm a rectangular field using the first lane midpoint, lane spacing, lane count, row length and free headland depth. The plan can extend beyond observed rows.</p>
+            </div>
+            <div id="surveyBoundaryCoordinates" class="hidden"></div>
+            <div id="phase2ReviewGate" class="review-gate" role="status">Choose an experiment to check parameter readiness.</div>
+            <button id="surveyResetOverridesBtn" class="secondary" type="button" disabled>Reset to saved values</button>
+          </section>
+
+          <details class="advanced-panel survey-advanced">
+            <summary>Advanced options and diagnostics</summary>
+            <div class="advanced-body">
+              <div class="grid2">
+                <div class="field"><label for="surveyClearanceInput">Robot clearance radius (m)</label><input id="surveyClearanceInput" type="number" min="0.1" max="50" step="0.05" value="0.3"></div>
+                <div class="field"><label for="surveyStepInput">Waypoint spacing (m)</label><input id="surveyStepInput" type="number" min="0.1" max="20" step="0.1" value="0.5"></div>
+              </div>
+              <div class="grid2">
+                <div class="field"><label for="surveyRobotKind">Robot type</label><select id="surveyRobotKind"><option value="differential">Differential</option><option value="skid_steer">Skid steer</option><option value="ackermann">Ackermann</option></select></div>
+                <div class="field"><label for="surveyStartCorner">Start corner</label><select id="surveyStartCorner"><option value="nw">North-west</option><option value="ne">North-east</option><option value="sw">South-west</option><option value="se" selected>South-east</option></select></div>
+              </div>
+              <div class="field spaced-field"><label for="surveyFileInput">Load local geometry JSON</label><input id="surveyFileInput" type="file" accept=".json,application/json" aria-label="Load local geometry JSON"></div>
+              <div class="field"><span class="field-label">Odometry and reconstruction diagnostics</span><div id="surveyContractDiagnostics"></div><div id="surveyOdomSummary"></div></div>
+              <div id="surveyAssets" class="downloads run-assets"></div>
+            </div>
+          </details>
+        </div>
         <div id="coveragePanel">
           <details class="panel-section" open>
             <summary>Field shape</summary>
@@ -168,16 +301,30 @@
                   <button class="secondary" id="perfectRectBtn" type="button">Make square</button>
                 </div>
                 <div class="corner-grid">
-                  <div class="corner-card active-corner" id="card-nw"><div class="corner-label"><span class="corner-dot"></span>NW</div><input id="nw_lat" type="text" aria-label="NW latitude" inputmode="decimal" value="42.614491711416974" placeholder="lat"><input id="nw_lon" type="text" aria-label="NW longitude" inputmode="decimal" value="-5.563585388952936" placeholder="lon"></div>
-                  <div class="corner-card" id="card-ne"><div class="corner-label"><span class="corner-dot"></span>NE</div><input id="ne_lat" type="text" aria-label="NE latitude" inputmode="decimal" value="42.61448202489248" placeholder="lat"><input id="ne_lon" type="text" aria-label="NE longitude" inputmode="decimal" value="-5.563453034080995" placeholder="lon"></div>
-                  <div class="corner-card" id="card-sw"><div class="corner-label"><span class="corner-dot"></span>SW</div><input id="sw_lat" type="text" aria-label="SW latitude" inputmode="decimal" value="42.61438408328242" placeholder="lat"><input id="sw_lon" type="text" aria-label="SW longitude" inputmode="decimal" value="-5.563612444921233" placeholder="lon"></div>
-                  <div class="corner-card" id="card-se"><div class="corner-label"><span class="corner-dot"></span>SE</div><input id="se_lat" type="text" aria-label="SE latitude" inputmode="decimal" value="42.61436524833972" placeholder="lat"><input id="se_lon" type="text" aria-label="SE longitude" inputmode="decimal" value="-5.563474971352587" placeholder="lon"></div>
+                  <div class="corner-card active-corner" id="card-nw"><div class="corner-label"><span class="corner-dot"></span>NW</div><input id="nw_lat" type="text" aria-label="NW latitude (WGS84 degrees)" inputmode="decimal" value="42.614491711416974" placeholder="lat"><input id="nw_lon" type="text" aria-label="NW longitude (WGS84 degrees)" inputmode="decimal" value="-5.563585388952936" placeholder="lon"></div>
+                  <div class="corner-card" id="card-ne"><div class="corner-label"><span class="corner-dot"></span>NE</div><input id="ne_lat" type="text" aria-label="NE latitude (WGS84 degrees)" inputmode="decimal" value="42.61448202489248" placeholder="lat"><input id="ne_lon" type="text" aria-label="NE longitude (WGS84 degrees)" inputmode="decimal" value="-5.563453034080995" placeholder="lon"></div>
+                  <div class="corner-card" id="card-sw"><div class="corner-label"><span class="corner-dot"></span>SW</div><input id="sw_lat" type="text" aria-label="SW latitude (WGS84 degrees)" inputmode="decimal" value="42.61438408328242" placeholder="lat"><input id="sw_lon" type="text" aria-label="SW longitude (WGS84 degrees)" inputmode="decimal" value="-5.563612444921233" placeholder="lon"></div>
+                  <div class="corner-card" id="card-se"><div class="corner-label"><span class="corner-dot"></span>SE</div><input id="se_lat" type="text" aria-label="SE latitude (WGS84 degrees)" inputmode="decimal" value="42.61436524833972" placeholder="lat"><input id="se_lon" type="text" aria-label="SE longitude (WGS84 degrees)" inputmode="decimal" value="-5.563474971352587" placeholder="lon"></div>
                 </div>
+                <p id="rectCornerStatus" class="compact-note coord-status hidden" role="status"></p>
+                <details id="rectCornersPanel" class="advanced-panel rect-bulk-panel">
+                  <summary>Corners bulk paste / restore</summary>
+                  <div class="advanced-body coord-bulk-body">
+                    <label for="rectBulkInput">Four rectangle corners (NW, NE, SE, SW)</label>
+                    <textarea id="rectBulkInput" rows="4" spellcheck="false" aria-label="Rectangle four corners WGS84 coordinates"></textarea>
+                    <div class="coord-bulk-actions">
+                      <button id="rectCopyCornersBtn" type="button" class="secondary coord-mini-btn">Copy corners</button>
+                      <button id="rectPasteCornersBtn" type="button" class="secondary coord-mini-btn">Paste &amp; apply</button>
+                      <button id="rectRestoreDefaultBtn" type="button" class="secondary coord-mini-btn">Restore default</button>
+                    </div>
+                    <p id="rectBulkStatus" class="compact-note coord-status" role="status"></p>
+                  </div>
+                </details>
                 <div class="rect-adjust-grid">
                   <div class="field"><label for="rectCenterNS">Center N-S</label><div class="slider-row"><input type="range" id="rectCenterNS" min="-50" max="50" step="0.1" value="0"><span class="slider-val" id="rectCenterNSLbl">0.0 m</span></div></div>
                   <div class="field"><label for="rectCenterEW">Center E-W</label><div class="slider-row"><input type="range" id="rectCenterEW" min="-50" max="50" step="0.1" value="0"><span class="slider-val" id="rectCenterEWLbl">0.0 m</span></div></div>
-                  <div class="field"><label for="rectHeight">Height</label><div class="slider-row"><input type="range" id="rectHeight" min="0.5" max="100" step="0.1" value="12"><span class="slider-val" id="rectHeightLbl">12.0 m</span></div></div>
-                  <div class="field"><label for="rectWidth">Width</label><div class="slider-row"><input type="range" id="rectWidth" min="0.5" max="100" step="0.1" value="12"><span class="slider-val" id="rectWidthLbl">12.0 m</span></div></div>
+                  <div class="field"><label for="rectHeight">Height</label><div class="slider-row"><input type="range" id="rectHeight" min="0.5" max="100" step="0.1" value="12"><input type="number" id="rectHeightNumber" min="0.5" max="5000" step="any" value="12" aria-label="Height (m)"></div></div>
+                  <div class="field"><label for="rectWidth">Width</label><div class="slider-row"><input type="range" id="rectWidth" min="0.5" max="100" step="0.1" value="12"><input type="number" id="rectWidthNumber" min="0.5" max="5000" step="any" value="12" aria-label="Width (m)"></div></div>
                 </div>
                 <details id="rectToolsPanel" class="advanced-panel">
                   <summary>Rectangle alignment</summary>
@@ -206,7 +353,7 @@
 
               <div id="polyFields" class="hidden">
                 <div class="poly-hint">Click map points, then close the polygon. Points remain draggable.</div>
-                <div id="polyVList">No vertices yet…</div>
+                <div id="manualFieldCoordinates"></div>
                 <div class="actions spaced-actions">
                   <button class="secondary danger" id="clearPolyBtn" type="button">Clear</button>
                   <button class="secondary" id="closePolyBtn" type="button">Close polygon</button>
@@ -296,6 +443,7 @@
                   <button id="cancelManualObstacleBtn" class="secondary" type="button">Cancel drawing</button>
                   <button id="clearManualObstacleBtn" class="secondary danger" type="button">Delete all zones</button>
                 </div>
+                <div id="manualZoneCoordinates" class="hidden"></div>
                 <div id="manualObstacleList" class="zone-list"></div>
               </div>
               <div id="publicSemanticTools" class="cache-tools">
@@ -456,11 +604,16 @@
           </details>
 
         </div>
+
       </div>
     </aside>
   </div>
 
 <script src="static/robot-coverage.js"></script>
+<script src="static/planning-state.js"></script>
+<script src="static/coordinate-editor.js"></script>
+<script src="static/phase2-survey.js"></script>
+<script src="static/phase2-workflow.js"></script>
 <script src="static/studio.js"></script>
 <script src="static/place-search.js"></script>
 </body>

@@ -1,0 +1,23 @@
+name: complete_headland
+# The four corner stations are 0.65 m inside the 16 x 6 m field on both
+# axes. Traversals cross the headlands at x = +/-7.35 m, and connect them
+# using the baseline interior lane at y = +0.50 m.
+initial_pose: {x_m: -7.35, y_m: -2.35, yaw_deg: 45.0}
+actions:
+  - {type: observe, label: corner_southwest, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: 90.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: drive_distance, distance_m: 4.7, speed_mps: 0.35, timeout_s: 30.0}
+  - {type: rotate_to, yaw_deg: -45.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: observe, label: corner_northwest, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: -90.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: drive_distance, distance_m: 1.85, speed_mps: 0.35, timeout_s: 16.0}
+  - {type: rotate_to, yaw_deg: 0.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: drive_distance, distance_m: 14.7, speed_mps: 0.4, timeout_s: 75.0}
+  - {type: rotate_to, yaw_deg: 90.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: drive_distance, distance_m: 1.85, speed_mps: 0.35, timeout_s: 16.0}
+  - {type: rotate_to, yaw_deg: -135.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: observe, label: corner_northeast, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: -90.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: drive_distance, distance_m: 4.7, speed_mps: 0.35, timeout_s: 30.0}
+  - {type: rotate_to, yaw_deg: 135.0, speed_rad_s: 0.7, timeout_s: 16.0}
+  - {type: observe, label: corner_southeast, duration_s: 2.0}

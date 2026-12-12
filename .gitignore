@@ -23,3 +23,18 @@ data/catastro_cache/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local browser test tools and evidence
+node_modules/
+.playwright-mcp/
+playwright-report/
+test-results/
+
+# Local ROS installation and recording artifacts
+/ros2/build/
+/ros2/install/
+/ros2/log/
+*.db3
+*.db3-wal
+*.db3-shm
+*.mcap

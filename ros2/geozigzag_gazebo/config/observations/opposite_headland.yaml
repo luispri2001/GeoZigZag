@@ -1,0 +1,5 @@
+name: opposite_headland
+# Look back along the baseline interior lane from the positive-x headland.
+initial_pose: {x_m: 6.5, y_m: 0.5, yaw_deg: 180.0}
+actions:
+  - {type: observe, label: opposite_headland, duration_s: 4.0}

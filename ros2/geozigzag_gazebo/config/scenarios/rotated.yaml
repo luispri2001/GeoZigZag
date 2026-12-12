@@ -1,0 +1,4 @@
+# Positive yaw is counter-clockwise from true east.
+name: rotated
+field:
+  heading_deg: 35.0

@@ -1,0 +1,43 @@
+name: baseline
+seed: 7
+
+field:
+  length_m: 16.0
+  width_m: 6.0
+  heading_deg: 0.0
+
+rows:
+  count: 3
+  length_m: 10.0
+  spacing_m: 1.0
+  height_m: 0.5
+  thickness_m: 0.05
+
+origin:
+  latitude_deg: 42.6
+  longitude_deg: -5.57
+  elevation_m: 840.0
+
+# Field-local position and yaw before rotation by the field heading.
+robot_pose:
+  x_m: -6.5
+  y_m: -0.5
+  z_m: 0.0
+  yaw_deg: 0.0
+
+camera:
+  width: 640
+  height: 480
+  update_rate_hz: 30.0
+  horizontal_fov_rad: 1.3962634016
+  near_clip_m: 0.15
+  far_clip_m: 15.0
+  height_m: 0.20
+
+noise:
+  gnss_position_stddev_m: 0.0
+  gnss_velocity_stddev_mps: 0.0
+  imu_angular_velocity_stddev_rad_s: 0.0
+  imu_linear_acceleration_stddev_mps2: 0.0
+  rgb_stddev: 0.0
+  depth_stddev_m: 0.0

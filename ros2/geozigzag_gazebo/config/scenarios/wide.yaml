@@ -1,0 +1,4 @@
+# Unspecified values use the scenario defaults.
+name: wide
+rows:
+  spacing_m: 1.5

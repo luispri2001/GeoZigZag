@@ -25,7 +25,41 @@ const poiGeojson = {
 };
 const landcoverCost = {road:1, track:1.5, pastizal:10, arbustivo:30, matorral:80, forest:80, scrub:45, water:1000};
 
-let appMode = "coverage";
+let appMode = null;
+const planningState = window.GeoZigZagPlanningState;
+let acquisitionSource = "manual";
+let coverageSource = "manual";
+let manualRunState = { type: "idle", title: "No route generated", detail: "" };
+let manualGenerationBusy = false;
+let lastStatus = { message: "Ready.", type: "" };
+let lastTiming = { type: "", text: "Processing time: —" };
+let lastRouteDetails = { lines: [], title: "Route details" };
+const workspaceInitialized = { mission: false, coverage: false };
+function createWorkspaceSnapshot() {
+  return {
+    waypoints: [],
+    plan: null,
+    bounds: null,
+    routeDirty: true,
+    runState: { type: "idle", title: "No route generated", detail: "" },
+    statusMessage: "Ready.",
+    statusType: "",
+    timingText: "Processing time: —",
+    timingType: "",
+    routeDetailsLines: [],
+    routeDetailsTitle: "Route details",
+    routeDetailsOpen: false,
+    stats: null,
+    mapView: null,
+  };
+}
+const workspaceSnapshots = {
+  mission: createWorkspaceSnapshot(),
+  coverage: createWorkspaceSnapshot(),
+};
+function isPhase2Active() {
+  return appMode === "coverage" && acquisitionSource === "phase2";
+}
 let fieldMode = "rect";
 let startCorner = "nw";
 let currentWaypoints = [];
@@ -111,15 +145,17 @@ function safeNum(id, fallback = 0) {
   return Number.isFinite(value) ? value : fallback;
 }
 function setStatus(message, type = "") {
+  lastStatus = { message, type };
   const el = $("status");
   el.className = "status" + (type ? " " + type : "");
   el.textContent = message;
 }
 function setRouteDetails(lines = [], title = "Route details") {
+  const clean = (Array.isArray(lines) ? lines : [lines]).map(v => String(v || "").trim()).filter(Boolean);
+  lastRouteDetails = { lines: clean, title };
   const panel = $("routeDetails");
   const body = $("routeDetailsBody");
   if (!panel || !body) return;
-  const clean = (Array.isArray(lines) ? lines : [lines]).map(v => String(v || "").trim()).filter(Boolean);
   panel.classList.toggle("hidden", clean.length === 0);
   panel.open = false;
   const summary = panel.querySelector("summary");
@@ -134,7 +170,25 @@ function updateLegend() {
   const body = $("legendBody");
   if (!legend || !body) return;
   const items = [];
-  if (appMode === "coverage") {
+  if (isPhase2Active()) {
+    const survey = window.GeoZigZagSurvey;
+    if (survey?.hasGeographicEvidence()) {
+      const { runData, geometryModel, editedBoundary, proposedBoundary } = survey.getState();
+      const mission = survey.activeMissionCandidate();
+      if (runData?.observed_extent_wgs84?.length) items.push(["phase2-observed", "Observed area"]);
+      if ((editedBoundary || proposedBoundary || mission?.polygon_wgs84 || []).length >= 3) {
+        items.push(["poly", editedBoundary ? "Field boundary (manual)" : "Field boundary"]);
+      }
+      if (geometryModel?.row_endpoints_wgs84?.length) items.push(["phase2-wall", "Crop walls"]);
+      if ((geometryModel?.excluded_obstacle_structures_wgs84 || runData?.excluded_obstacle_structures_wgs84 || []).length) {
+        items.push(["phase2-obstacle", "Excluded obstacles"]);
+      }
+      if (mission?.row_paths_wgs84?.length) items.push(["phase2-lane", "Navigable lanes"]);
+      if (mission?.headland_paths_wgs84?.length) items.push(["headland", "Headland turns"]);
+      if (survey.laneAnchorInfo()) items.push(["phase2-anchor", "First lane midpoint"]);
+      if (runData?.trajectory_wgs84?.length) items.push(["phase2-trajectory", "Survey trajectory"]);
+    }
+  } else if (appMode === "coverage") {
     if (currentCoveragePolygon()) items.push(["poly", "Field boundary"]);
     if (currentWaypoints.length) {
       items.push(["coverage", "Crop rows"]);
@@ -195,6 +249,7 @@ function formatProcessingTime(ms) {
   return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
 }
 function setTimingState(type, text) {
+  lastTiming = { type, text };
   const el = $("timingState");
   if (!el) return;
   el.className = "timing-state" + (type ? " " + type : "");
@@ -227,12 +282,15 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000, label = "R
     clearTimeout(timeout);
   }
 }
-function setRunState(type, title, detail = "") {
+function renderRunState({ type, title, detail }) {
   const box = $("runState");
-  if (box) {
-    box.className = "run-state " + type;
-    box.innerHTML = `<div><strong>${title}</strong><span>${detail}</span></div>`;
-  }
+  box.className = "run-state " + type;
+  box.querySelector("strong").textContent = title;
+  box.querySelector("span").textContent = detail;
+}
+function setRunState(type, title, detail = "") {
+  manualRunState = { type, title, detail };
+  if (!isPhase2Active()) renderRunState(manualRunState);
 }
 function setDownloadsEnabled(enabled) {
   for (const id of [
@@ -250,20 +308,419 @@ function setDownloadsEnabled(enabled) {
     }
   }
 }
-function setGenerateBusy(isBusy) {
+function renderGenerateControl() {
+  const phase2 = window.GeoZigZagPhase2Workflow.getGenerationState();
+  const manual = !isPhase2Active();
+  const busy = manual ? manualGenerationBusy : phase2.busy;
   const btn = $("generateBtn");
-  if (!btn) return;
   const cancel = $("cancelGenerateBtn");
-  const restoreFocus = !isBusy && document.activeElement === cancel;
-  btn.disabled = isBusy;
-  btn.classList.toggle("busy", isBusy);
-  btn.textContent = isBusy ? "Generating…" : "Generate route";
-  $("fitBtn").classList.toggle("hidden", isBusy);
-  cancel.classList.toggle("hidden", !isBusy);
-  if (restoreFocus) btn.focus();
+  const restoreFocus = document.activeElement === cancel && !(manual && busy);
+  btn.disabled = busy || (!manual && !phase2.ready);
+  btn.classList.toggle("busy", busy);
+  btn.textContent = busy ? "Generating…" : manual ? "Generate route" : "Generate mission";
+  btn.title = btn.disabled && !manual && !busy
+    ? "Complete and confirm required parameters in Review parameters to enable mission generation."
+    : "";
+  $("fitBtn").classList.toggle("hidden", manual && busy);
+  cancel.classList.toggle("hidden", !(manual && busy));
+  if (restoreFocus && !btn.disabled) btn.focus();
+}
+function setGenerateBusy(isBusy) {
+  manualGenerationBusy = isBusy;
+  renderGenerateControl();
+}
+const surveyMapLayer = L.featureGroup();
+const surveyHighlightLayer = L.layerGroup();
+const coverageMapLayers = [fieldLayer, resultLayer, markerLayer];
+const missionMapLayers = [missionLayer, resultLayer, manualObstacleLayer, publicSemanticLayer, terrainCostLayer];
+const manualMapLayers = [fieldLayer, resultLayer, missionLayer, publicSemanticLayer, manualObstacleLayer, terrainCostLayer, markerLayer];
+let surveyMapView = null;
+let surveyMapViewRunId = null;
+let fittedSurveyRun = null;
+let boundaryEditorRun = null;
+let editingSurveyBoundary = false;
+let surveyBoundaryMarkers = [];
+let surveyCurrentBoundary = [];
+let surveyCurrentAnchorLatLng = null;
+
+function setMapLayersActive(layers, active) {
+  for (const layer of layers) {
+    const present = map.hasLayer(layer);
+    if (active && !present) layer.addTo(map);
+    else if (!active && present) layer.remove();
+  }
+}
+
+function saveWorkspaceSnapshot(mode) {
+  if (mode !== "mission" && mode !== "coverage") return;
+  const detailsPanel = $("routeDetails");
+  workspaceSnapshots[mode] = {
+    waypoints: currentWaypoints.slice(),
+    plan: currentPlan,
+    bounds: currentBounds,
+    routeDirty,
+    runState: { ...manualRunState },
+    statusMessage: lastStatus.message,
+    statusType: lastStatus.type,
+    timingText: lastTiming.text,
+    timingType: lastTiming.type,
+    routeDetailsLines: [...lastRouteDetails.lines],
+    routeDetailsTitle: lastRouteDetails.title,
+    routeDetailsOpen: Boolean(detailsPanel?.open),
+    stats: {
+      points: $("statPoints").textContent,
+      distanceLabel: $("statDistanceLabel").textContent,
+      distance: $("statDistance").textContent,
+      rowsLabel: $("statRowsLabel").textContent,
+      rows: $("statRows").textContent,
+    },
+    mapView: !$("mapWorkspace").classList.contains("hidden")
+      ? { center: map.getCenter(), zoom: map.getZoom() }
+      : workspaceSnapshots[mode].mapView,
+  };
+}
+
+function drawResultOverlay(mode, result, waypoints) {
+  resultLayer.clearLayers();
+  if (!result || !waypoints.length) return;
+  const latlngs = waypoints.map(w => [w.latitude, w.longitude]);
+  if (mode === "coverage") {
+    renderCoverageField(result.polygon);
+    if (result.working_polygon) L.polygon(result.working_polygon, {color:"#3a7d44", weight:1, dashArray:"5 5", fill:false}).addTo(resultLayer);
+    (result.row_paths || [latlngs]).forEach(path => L.polyline(path, {color:"#3a7d44", weight:4, opacity:.95}).addTo(resultLayer));
+    (result.headland_paths || []).forEach(path => L.polyline(path, {color:"#d97706", weight:4, opacity:.95}).addTo(resultLayer));
+  } else {
+    L.polyline(latlngs, {color: routeColor(result.strategy), weight:4, opacity:.95}).addTo(resultLayer);
+  }
+  latlngs.filter((_, i) => waypoints[i].phase !== "headland" && i % Math.max(1, Math.floor(latlngs.length / 25)) === 0).forEach((p, idx) => {
+    const color = idx === 0 ? "#b65d13" : "#111";
+    L.circleMarker(p, {radius:2.8, color:"#fff", weight:1, fillColor:color, fillOpacity:1}).addTo(resultLayer);
+  });
+}
+
+function restoreWorkspaceSnapshot(mode) {
+  const snap = workspaceSnapshots[mode];
+  currentWaypoints = snap.waypoints.slice();
+  currentPlan = snap.plan;
+  currentBounds = snap.bounds;
+  routeDirty = snap.routeDirty;
+  manualRunState = { ...snap.runState };
+  renderRunState(manualRunState);
+  setStatus(snap.statusMessage, snap.statusType);
+  setTimingState(snap.timingType, snap.timingText);
+  setRouteDetails(snap.routeDetailsLines, snap.routeDetailsTitle);
+  const detailsPanel = $("routeDetails");
+  if (detailsPanel && snap.routeDetailsLines.length) detailsPanel.open = Boolean(snap.routeDetailsOpen);
+  if (snap.stats) {
+    $("statPoints").textContent = snap.stats.points;
+    $("statDistanceLabel").textContent = snap.stats.distanceLabel;
+    $("statDistance").textContent = snap.stats.distance;
+    $("statRowsLabel").textContent = snap.stats.rowsLabel;
+    $("statRows").textContent = snap.stats.rows;
+  }
+  drawResultOverlay(mode, currentPlan, currentWaypoints);
+  updateDownloads();
+  const restoreView = snap.mapView;
+  requestAnimationFrame(() => {
+    map.invalidateSize({ animate: false });
+    if (restoreView && !$("mapWorkspace").classList.contains("hidden")) {
+      map.setView(restoreView.center, restoreView.zoom, { animate: false });
+    } else {
+      fitMap();
+    }
+  });
+}
+
+function applySurveyHighlight(detail = null) {
+  surveyHighlightLayer.clearLayers();
+  if (!isPhase2Active()) return;
+  const survey = window.GeoZigZagSurvey;
+  if (!survey?.hasGeographicEvidence()) return;
+  const vertexIndex = detail ? detail.vertex : survey.getState().highlightedBoundaryVertex;
+  const anchorActive = detail ? detail.anchor : survey.getState().highlightedAnchor;
+  surveyBoundaryMarkers.forEach((marker, idx) => {
+    marker.getElement()?.classList.toggle("highlighted", idx === vertexIndex);
+  });
+  if (vertexIndex !== null && vertexIndex !== undefined && surveyCurrentBoundary[vertexIndex]) {
+    if (!editingSurveyBoundary) {
+      L.circleMarker(surveyCurrentBoundary[vertexIndex], {
+        className: "survey-boundary-highlight-pin",
+        radius: 12,
+        color: "#1764aa",
+        weight: 3,
+        fillColor: "#fde047",
+        fillOpacity: 0.75,
+        interactive: false,
+      }).addTo(surveyHighlightLayer);
+    }
+  }
+  if (anchorActive && surveyCurrentAnchorLatLng) {
+    L.circleMarker(surveyCurrentAnchorLatLng, {
+      className: "survey-anchor-highlight-ring",
+      radius: 11,
+      color: "#1764aa",
+      weight: 3,
+      dashArray: "4 3",
+      fill: false,
+      interactive: false,
+    }).addTo(surveyHighlightLayer);
+  }
+}
+
+function drawSurveyMap(survey) {
+  surveyMapLayer.clearLayers();
+  surveyHighlightLayer.clearLayers();
+  surveyBoundaryMarkers = [];
+  surveyCurrentBoundary = [];
+  surveyCurrentAnchorLatLng = null;
+  const { runData, geometryModel, proposedBoundary, editedBoundary, pending, problemHighlight } = survey.getState();
+  const geographic = survey.hasGeographicEvidence();
+  const editable = geographic && Boolean(runData.parameter_summary?.parameters);
+  const boundary = (editedBoundary || proposedBoundary || []).slice();
+  if (boundary.length > 3 && boundary[0][0] === boundary.at(-1)[0] && boundary[0][1] === boundary.at(-1)[1]) {
+    boundary.pop();
+  }
+  surveyCurrentBoundary = boundary;
+  if (boundaryEditorRun !== runData) {
+    boundaryEditorRun = runData;
+    editingSurveyBoundary = false;
+  }
+  const { busy } = window.GeoZigZagPhase2Workflow.getGenerationState();
+  $("surveyBoundaryControls").classList.toggle("hidden", !editable);
+  $("surveyEditBoundary").disabled = busy || boundary.length < 3;
+  $("surveyEditBoundary").setAttribute("aria-pressed", String(editingSurveyBoundary));
+  $("surveyEditBoundary").textContent = editingSurveyBoundary ? "Finish editing" : "Edit field boundary";
+  $("surveyResetBoundary").classList.toggle("hidden", !editedBoundary);
+  $("surveyResetBoundary").disabled = busy;
+  $("surveyBoundaryHelp").textContent = boundary.length < 3
+    ? "Generate a mission to see the proposed field boundary."
+    : editingSurveyBoundary ? "Drag the numbered yellow corners (or edit the vertex table), then generate again."
+    : editedBoundary ? "Manual field boundary." : "";
+  if (!geographic) {
+    surveyMapLayer.remove();
+    surveyHighlightLayer.remove();
+    fittedSurveyRun = null;
+    updateLegend();
+    return;
+  }
+  const anchor = survey.laneAnchorInfo();
+  if (anchor) {
+    const point = window.GeoZigZagCoordinates.unprojectWgs84(anchor.value, runData.geographic_reference.origin_wgs84);
+    surveyCurrentAnchorLatLng = point;
+    L.circleMarker(point, {
+      className: "survey-map-lane-anchor", radius: 5, color: "#422006",
+      fillColor: "#fde047", fillOpacity: 1, weight: 2,
+    }).bindTooltip("First lane midpoint").addTo(surveyMapLayer);
+  }
+  const candidate = survey.activeMissionCandidate();
+  const mission = !pending && candidate?.gnss_used === true ? candidate : null;
+  const validPoint = point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite) &&
+    Math.abs(point[0]) <= 90 && Math.abs(point[1]) <= 180;
+  const path = (points, name, color, options = {}, polygon = false) => {
+    if (!Array.isArray(points) || points.length < (polygon ? 3 : 2) || !points.every(validPoint)) return;
+    const style = { className: `survey-map-${name}`, color, weight: 3, interactive: false, ...options };
+    return (polygon ? L.polygon(points, style) : L.polyline(points, style)).addTo(surveyMapLayer);
+  };
+  for (const obsExtent of runData.observed_extent_wgs84 || []) {
+    path(obsExtent, "observed-extent", "#38bdf8", { fillOpacity: 0.18, dashArray: "5 4" }, true);
+  }
+  const activeBoundary = boundary.length ? boundary : mission?.polygon_wgs84;
+  if (problemHighlight && Array.isArray(activeBoundary) && activeBoundary.length >= 3 && activeBoundary.every(validPoint)) {
+    path(activeBoundary, "issue-halo", "#ea580c", { weight: 8, opacity: 0.55, dashArray: "8 5", fill: false }, true);
+  }
+  const outline = path(activeBoundary, "field-limit", "#fde047",
+    { fill: Boolean(editedBoundary || editingSurveyBoundary), fillOpacity: 0.1, dashArray: editedBoundary ? null : "7 5" }, true);
+  path(mission?.working_polygon_wgs84, "working-limit", "#c4b5fd", { fill: false, dashArray: "4 4" }, true);
+  path(runData.trajectory_wgs84, "trajectory", "#e2e8f0", { weight: 2, dashArray: "4 4" });
+  const rowEndpoints = geometryModel?.row_endpoints_wgs84 || [];
+  for (const [wallIdx, row] of rowEndpoints.entries()) {
+    path([row.start_wgs84, row.end_wgs84], "wall", "#f87171",
+      { dashArray: row.start_status === "observed" && row.end_status === "observed" ? null : "7 4" });
+    const nearProblemTurn = problemHighlight?.kind === "turn_wall" && problemHighlight.rowIndex &&
+      Math.abs(wallIdx - (problemHighlight.rowIndex - 1)) <= 1;
+    for (const side of ["start", "end"]) {
+      const point = row[`${side}_wgs84`];
+      if (!validPoint(point)) continue;
+      const observed = row[`${side}_status`] === "observed";
+      L.circleMarker(point, {
+        className: "survey-map-endpoint", radius: 4, color: "#f87171", weight: 2,
+        fillColor: observed ? "#f87171" : "#fff", fillOpacity: 1,
+      }).bindTooltip(observed ? "Observed row end" : "Inferred row end").addTo(surveyMapLayer);
+      if (nearProblemTurn) {
+        L.circleMarker(point, {
+          className: "survey-map-issue-turn", radius: 11, color: "#ea580c", weight: 2.5,
+          dashArray: "3 3", fillColor: "#fb923c", fillOpacity: 0.2,
+        }).bindTooltip(`Turn clearance constrained near lane ${problemHighlight.rowIndex}`).addTo(surveyMapLayer);
+      }
+    }
+  }
+  for (const obstacle of geometryModel?.excluded_obstacle_structures_wgs84 || runData.excluded_obstacle_structures_wgs84 || []) {
+    path(obstacle.endpoints_wgs84, "obstacle", "#fb923c", { weight: 5, dashArray: "4 3" });
+  }
+  for (const lane of mission?.row_paths_wgs84 || []) path(lane, "lane", "#4ade80", { weight: 4 });
+  for (const turn of mission?.headland_paths_wgs84 || []) path(turn, "headland", "#fbbf24", { weight: 4 });
+  const waypoints = (mission?.waypoints_wgs84 || []).map(point => [point.latitude, point.longitude]);
+  path(waypoints, "mission", "#bbf7d0", { weight: 1.5, opacity: 0.95 });
+  for (const [index, point] of waypoints.entries()) {
+    if (!validPoint(point)) continue;
+    L.circleMarker(point, {
+      className: "survey-map-waypoint", radius: index === 0 ? 5 : 2.5,
+      color: "#14532d", weight: 1.2, fillColor: "#dcfce7", fillOpacity: 1,
+    }).bindTooltip(`Waypoint ${index + 1}`).addTo(surveyMapLayer);
+  }
+  if (editable && editingSurveyBoundary && outline && !busy) {
+    for (const [index, point] of boundary.entries()) {
+      const marker = L.marker(point, {
+        draggable: true, autoPan: true, title: `Move field corner ${index + 1}`,
+        icon: L.divIcon({
+          className: "survey-boundary-handle",
+          html: `<span>${index + 1}</span>`,
+          iconSize: [22, 22],
+          iconAnchor: [11, 11],
+        }),
+      }).on("mouseover", () => survey.highlightBoundaryRow(index))
+        .on("mouseout", () => survey.highlightBoundaryRow(null))
+        .on("dragstart", () => survey.highlightBoundaryRow(index))
+        .on("drag", event => {
+          const { lat, lng } = event.target.getLatLng().wrap();
+          boundary[index] = [lat, lng];
+          outline.setLatLngs(boundary);
+        })
+        .on("dragend", () => {
+          survey.highlightBoundaryRow(null);
+          survey.setFieldBoundary(boundary);
+        })
+        .addTo(surveyMapLayer);
+      surveyBoundaryMarkers.push(marker);
+    }
+  }
+  if (!map.hasLayer(surveyMapLayer)) surveyMapLayer.addTo(map);
+  if (!map.hasLayer(surveyHighlightLayer)) surveyHighlightLayer.addTo(map);
+  applySurveyHighlight();
+  updateLegend();
+  const bounds = surveyMapLayer.getBounds();
+  if (fittedSurveyRun !== runData.run_id && bounds.isValid()) {
+    fittedSurveyRun = runData.run_id;
+    surveyMapView = null;
+    surveyMapViewRunId = runData.run_id;
+    requestAnimationFrame(() => { if (isPhase2Active()) fitMap(); });
+  }
+}
+
+function renderAcquisitionControls() {
+  const phase2 = isPhase2Active();
+  const manual = !phase2;
+  const survey = window.GeoZigZagSurvey;
+  const showLocal = phase2 && survey.hasLocalEvidence() && !survey.hasGeographicEvidence();
+  const local = $("metricWorkspace");
+  const visibilityChanged = local.classList.contains("hidden") === showLocal;
+  local.classList.toggle("hidden", !showLocal);
+  $("mapWorkspace").classList.toggle("hidden", showLocal);
+  if (phase2) drawSurveyMap(survey);
+  else {
+    $("surveyBoundaryControls").classList.add("hidden");
+    $("surveyGeoStatus").classList.add("hidden");
+    setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+  }
+  const geography = $("surveyGeoStatus");
+  geography.classList.toggle("hidden", manual || showLocal);
+  geography.textContent = survey.hasGeographicEvidence() ? "Georeferenced survey" : "Reference map · survey position pending";
+  if (visibilityChanged) requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+  renderRunState(manual ? manualRunState : survey.getRouteState());
+  renderGenerateControl();
+}
+function applyCoverageSourceUi(source, { saveOutgoing = true } = {}) {
+  if (source !== "manual" && source !== "phase2") return;
+  const previous = acquisitionSource;
+  if (saveOutgoing) {
+    if (previous === "manual" && source === "phase2" && workspaceInitialized.coverage) {
+      saveWorkspaceSnapshot("coverage");
+    } else if (previous === "phase2" && source === "manual") {
+      if (!$("mapWorkspace").classList.contains("hidden")) {
+        surveyMapView = {
+          center: map.getCenter(),
+          zoom: map.getZoom(),
+          runId: window.GeoZigZagSurvey?.getState().runData?.run_id || null,
+        };
+      }
+      window.GeoZigZagSurvey.cancelAnchorPick();
+    }
+  }
+  coverageSource = source;
+  planningState.setActiveSource(source);
+  acquisitionSource = source;
+  const manual = source === "manual";
+  setPressed("manualSourceBtn", manual);
+  setPressed("surveyTab", !manual);
+  $("drawerToggle").classList.add("hidden");
+  $("missionPanel").classList.add("hidden");
+  $("mapRoutingPanel").classList.add("hidden");
+  $("coveragePanel").classList.toggle("hidden", !manual);
+  for (const id of ["manualRouteStats", "manualDownloads", "manualExportNote", "manualRouteDetails"]) {
+    $(id).classList.toggle("hidden", !manual);
+  }
+  for (const id of ["surveyPanel", "surveyRouteStats", "surveyDownloads"]) {
+    $(id).classList.toggle("hidden", manual);
+  }
+  setMapLayersActive([missionLayer, manualObstacleLayer, publicSemanticLayer, terrainCostLayer], false);
+  if (manual) {
+    window.GeoZigZagSurvey.cancelAnchorPick();
+    setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+    setMapLayersActive(coverageMapLayers, true);
+    if (fieldMode === "rect") {
+      map.off("click", onPolyClick);
+      map.off("dblclick", onPolyDblClick);
+      updateRectFromInputs(false);
+    } else {
+      drawPolyDraft(polyVertices.length >= 3);
+      map.on("click", onPolyClick);
+      map.on("dblclick", onPolyDblClick);
+    }
+    if (!workspaceInitialized.coverage) {
+      workspaceInitialized.coverage = true;
+      currentWaypoints = [];
+      currentPlan = null;
+      updateLiveStats();
+      setInitialReadyState();
+      updateDownloads();
+      fitMap();
+    } else {
+      restoreWorkspaceSnapshot("coverage");
+    }
+    updateLegend();
+    renderAcquisitionControls();
+  } else {
+    if (isDrawingRect) cancelRectDraw(false);
+    map.off("click", onPolyClick);
+    map.off("dblclick", onPolyDblClick);
+    setMapLayersActive(manualMapLayers, false);
+    map.closePopup();
+    setDrawer(false);
+    workspaceInitialized.coverage = true;
+    window.GeoZigZagSurvey.onActivate();
+    renderAcquisitionControls();
+    updateLegend();
+    const activeRunId = window.GeoZigZagSurvey?.getState().runData?.run_id || null;
+    if (!$("mapWorkspace").classList.contains("hidden") && surveyMapView && surveyMapViewRunId === activeRunId && fittedSurveyRun === activeRunId) {
+      const savedView = surveyMapView;
+      requestAnimationFrame(() => {
+        map.invalidateSize({ animate: false });
+        if (isPhase2Active() && !$("mapWorkspace").classList.contains("hidden")) {
+          map.setView(savedView.center, savedView.zoom, { animate: false });
+        }
+      });
+    } else {
+      requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+    }
+  }
+}
+function setAcquisitionSource(source) {
+  if (appMode !== "coverage") return;
+  applyCoverageSourceUi(source, { saveOutgoing: true });
 }
 function markRoutePending(reason = "Pending changes.") {
   generationToken += 1;
+  planningState.markEdited("manual");
   setGenerateBusy(false);
   setLoadingVisible(false);
   resultLayer.clearLayers();
@@ -307,9 +764,16 @@ function failGenerationState(message) {
   else updateStats(0, 0, "Mode", "—");
   const elapsed = generationStartedAtMs ? performance.now() - generationStartedAtMs : lastProcessingMs;
   const suffix = elapsed ? ` · after ${formatProcessingTime(elapsed)}` : "";
-  setRunState("err", "Route could not be generated", `Check route details.${suffix}`);
+  const issue = appMode === "coverage" && window.GeoZigZagSurvey?.describePlanningIssue
+    ? window.GeoZigZagSurvey.describePlanningIssue("ABSTAINED_PLANNER_INFEASIBLE", message)
+    : null;
+  const title = issue ? issue.title : "Route could not be generated";
+  const detailText = issue && issue.guidance !== message
+    ? `${issue.guidance}${suffix}`
+    : `Check route details.${suffix}`;
+  setRunState("err", title, detailText);
   setStatus(`Route could not be generated. ${message}`, "err");
-  setRouteDetails([message], "Error details");
+  setRouteDetails(issue && issue.guidance !== message ? [issue.guidance, `Details: ${message}`] : [message], "Error details");
   $("routeDetails").open = true;
   if (elapsed) setTimingState("err", `Time to error: ${formatProcessingTime(elapsed)}`);
   updateLegend();
@@ -455,23 +919,92 @@ function syncBaseView() {
   setBaseView(modeBaseView[appMode], false);
 }
 
+const rectCornerExact = Object.fromEntries(
+  Object.entries(initialCorners).map(([k, pt]) => [k, [Number(pt[0]), Number(pt[1])]])
+);
+function formatCornerDisplay(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "";
+  return window.GeoZigZagCoordinates
+    ? window.GeoZigZagCoordinates.formatNumber(num, 6, false)
+    : num.toFixed(6);
+}
+function setRectCornerStatus(message = "", tone = "") {
+  const el = $("rectCornerStatus");
+  if (!el) return;
+  el.textContent = message;
+  el.classList.toggle("hidden", !message);
+  el.className = `compact-note coord-status ${tone}${message ? "" : " hidden"}`.trim();
+}
 function getCorner(k) {
-  const lat = Number($(k + "_lat").value);
-  const lon = Number($(k + "_lon").value);
-  return Number.isFinite(lat) && Number.isFinite(lon) ? [lat, lon] : null;
+  const latEl = $(k + "_lat");
+  const lonEl = $(k + "_lon");
+  const latRaw = latEl.value.trim();
+  const lonRaw = lonEl.value.trim();
+  const exact = rectCornerExact[k];
+  const parseAxis = (raw, idx, maxAbs, label) => {
+    if (exact && raw === formatCornerDisplay(exact[idx])) return exact[idx];
+    const parsed = window.GeoZigZagCoordinates
+      ? window.GeoZigZagCoordinates.parseNumber(raw, label)
+      : Number(raw);
+    if (!Number.isFinite(parsed) || Math.abs(parsed) > maxAbs) {
+      throw new Error(`${label} must be within ±${maxAbs}°.`);
+    }
+    return parsed;
+  };
+  let lat;
+  let lon;
+  let err = null;
+  try {
+    lat = parseAxis(latRaw, 0, 85, `${k.toUpperCase()} latitude`);
+    latEl.setAttribute("aria-invalid", "false");
+  } catch (error) {
+    latEl.setAttribute("aria-invalid", "true");
+    err = error.message;
+  }
+  try {
+    lon = parseAxis(lonRaw, 1, 180, `${k.toUpperCase()} longitude`);
+    lonEl.setAttribute("aria-invalid", "false");
+  } catch (error) {
+    lonEl.setAttribute("aria-invalid", "true");
+    err ??= error.message;
+  }
+  if (err) {
+    setRectCornerStatus(err, "err");
+    return null;
+  }
+  rectCornerExact[k] = [lat, lon];
+  return [lat, lon];
 }
 function getCorners() {
   const out = {};
   for (const k of ["nw", "ne", "sw", "se"]) {
     const p = getCorner(k);
-  if (!p) throw new Error(`Invalid coordinates in ${k.toUpperCase()}`);
+    if (!p) throw new Error(`Invalid coordinates in ${k.toUpperCase()}`);
     out[k] = p;
   }
+  setRectCornerStatus("");
   return out;
 }
 function setCorner(k, lat, lon) {
-  $(k + "_lat").value = Number(lat).toFixed(12);
-  $(k + "_lon").value = Number(lon).toFixed(12);
+  const latNum = Number(lat);
+  const lonNum = Number(lon);
+  rectCornerExact[k] = [latNum, lonNum];
+  const latEl = $(k + "_lat");
+  const lonEl = $(k + "_lon");
+  latEl.value = formatCornerDisplay(latNum);
+  lonEl.value = formatCornerDisplay(lonNum);
+  latEl.setAttribute("aria-invalid", "false");
+  lonEl.setAttribute("aria-invalid", "false");
+}
+function syncRectBulkBox() {
+  const box = $("rectBulkInput");
+  if (!box) return;
+  const order = ["nw", "ne", "se", "sw"];
+  box.value = order.map(k => {
+    const pt = rectCornerExact[k];
+    return pt ? `${pt[0]}, ${pt[1]}` : "";
+  }).join("\n");
 }
 function setCornerInputsFromBounds(bounds) {
   setCorner("nw", bounds.n, bounds.w);
@@ -522,7 +1055,12 @@ function setRectSlider(id, value, label) {
   if (value < Number(sl.min)) sl.min = Math.floor(value - Math.max(5, Math.abs(value) * .2));
   if (value > Number(sl.max)) sl.max = Math.ceil(value + Math.max(5, Math.abs(value) * .2));
   sl.value = value;
-  $(label).textContent = value.toFixed(1) + " m";
+  if ($(label)) $(label).textContent = value.toFixed(1) + " m";
+  if ($(id + "Number")) {
+    $(id + "Number").value = window.GeoZigZagCoordinates
+      ? window.GeoZigZagCoordinates.formatNumber(value, 1, true)
+      : value.toFixed(1);
+  }
 }
 function setRectBearingControl(value) {
   setAngleControls("rectBearing", "rectBearingNumber", "rectBearingLbl", value);
@@ -550,8 +1088,8 @@ function applyRectFromSliders() {
   setCornerInputsFromOrientedRect({
     centerLat,
     centerLon,
-    width: Number($("rectWidth").value),
-    height: Number($("rectHeight").value),
+    width: Number($("rectWidthNumber").value),
+    height: Number($("rectHeightNumber").value),
     bearing: safeNum("rectBearingNumber", safeNum("rectBearing", m.bearing))
   });
   updateRectFromInputs(false);
@@ -564,21 +1102,36 @@ function markerIcon(key) {
   const color = isStart ? "#b65d13" : "#3a7d44";
   return L.divIcon({
     className: "",
-    html: `<div style="width:18px;height:18px;border-radius:50%;background:${color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35)"></div>`,
+    html: `<div class="rect-corner-pin" data-corner="${key}" style="width:18px;height:18px;border-radius:50%;background:${color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35)"></div>`,
     iconSize: [18,18], iconAnchor: [9,9]
   });
+}
+function highlightRectCorner(cornerKey) {
+  for (const k of ["nw", "ne", "sw", "se"]) {
+    const active = k === cornerKey;
+    $("card-" + k)?.classList.toggle("card-highlighted", active);
+    const pin = rectMarkers[k]?.getElement()?.querySelector(".rect-corner-pin");
+    if (pin) pin.classList.toggle("highlighted", active);
+  }
 }
 function createRectMarkers() {
   for (const k of ["nw", "ne", "sw", "se"]) {
     const p = getCorner(k);
     rectMarkers[k] = L.marker(p, {draggable: true, icon: markerIcon(k)}).addTo(markerLayer);
     rectMarkers[k].bindTooltip(k.toUpperCase() + (k === startCorner ? " (start)" : ""), {direction:"right", permanent:false});
+    rectMarkers[k].on("mouseover", () => highlightRectCorner(k));
+    rectMarkers[k].on("mouseout", () => highlightRectCorner(null));
+    rectMarkers[k].on("dragstart", () => highlightRectCorner(k));
     rectMarkers[k].on("drag", e => {
       setCorner(k, e.latlng.lat, e.latlng.lng);
       updateRectFromInputs(false);
       updateLiveStats();
     });
-    rectMarkers[k].on("dragend", () => { syncRectSlidersFromInputs(true); markRoutePending("Rectangle corner moved."); });
+    rectMarkers[k].on("dragend", () => {
+      highlightRectCorner(null);
+      syncRectSlidersFromInputs(true);
+      markRoutePending("Rectangle corner moved.");
+    });
   }
 }
 function updateRectFromInputs(resetSliders = false) {
@@ -590,6 +1143,7 @@ function updateRectFromInputs(resetSliders = false) {
   fieldLayer.clearLayers();
   rectPolygon = L.polygon([c.nw, c.ne, c.se, c.sw], {color:"#f2c94c", weight:2, fillColor:"#f2c94c", fillOpacity:.12}).addTo(fieldLayer);
   currentBounds = L.latLngBounds([c.nw, c.ne, c.se, c.sw]);
+  syncRectBulkBox();
   if (resetSliders) syncRectSlidersFromInputs(true);
   syncFurrowControls();
   updateLegend();
@@ -696,7 +1250,7 @@ function eventLatLng(e) {
   return map.containerPointToLatLng(L.point(e.clientX - rect.left, e.clientY - rect.top));
 }
 function onRectDrawStart(e) {
-  if (!isDrawingRect) return;
+  if (acquisitionSource !== "manual" || !isDrawingRect) return;
   L.DomEvent.preventDefault(e.originalEvent);
   rectDrawStart = e.latlng;
   rectDrawMoved = false;
@@ -754,7 +1308,7 @@ function switchFieldMode(mode) {
   }
 }
 function onPolyClick(e) {
-  if (appMode !== "coverage" || fieldMode !== "poly") return;
+  if (acquisitionSource !== "manual" || appMode !== "coverage" || fieldMode !== "poly") return;
   polyVertices.push([e.latlng.lat, e.latlng.lng]);
   drawPolyDraft();
   updateLiveStats();
@@ -762,26 +1316,55 @@ function onPolyClick(e) {
   else markRoutePending(`Polygon has ${polyVertices.length} vertex/vertices: ${3 - polyVertices.length} more needed.`);
 }
 function onPolyDblClick(e) {
-  if (appMode !== "coverage" || fieldMode !== "poly") return;
+  if (acquisitionSource !== "manual" || appMode !== "coverage" || fieldMode !== "poly") return;
   e.originalEvent.preventDefault();
   closePoly();
 }
+let manualFieldEditor;
+let polyMarkers = [];
+let highlightedPolyIndex = null;
+function highlightPolyVertex(index) {
+  highlightedPolyIndex = index === null || index === undefined ? null : index;
+  polyMarkers.forEach((marker, idx) => {
+    marker.getElement()?.querySelector(".vertex-pin")?.classList.toggle("highlighted", idx === highlightedPolyIndex);
+  });
+}
 function drawPolyDraft(closed = false) {
+  manualFieldEditor ??= window.GeoZigZagCoordinates.mount($("manualFieldCoordinates"), points => {
+    polyVertices = points;
+    closePoly();
+  }, {
+    title: "Polygon vertices",
+    collapsible: false,
+    listId: "polyVList",
+    emptyMessage: "No vertices yet. Click the map or add a vertex.",
+    onHighlight: highlightPolyVertex,
+    onReset: () => clearPoly(),
+  });
   markerLayer.clearLayers();
   fieldLayer.clearLayers();
+  polyMarkers = [];
   polyVertices.forEach((v, i) => {
     const icon = L.divIcon({
       className: "",
-      html: `<div style="width:18px;height:18px;border-radius:50%;background:#087f7a;border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);color:#fff;font-size:10px;font-weight:900;display:flex;align-items:center;justify-content:center">${i+1}</div>`,
+      html: `<div class="vertex-pin${highlightedPolyIndex === i ? " highlighted" : ""}" style="width:18px;height:18px;border-radius:50%;background:#087f7a;border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);color:#fff;font-size:10px;font-weight:900;display:flex;align-items:center;justify-content:center">${i+1}</div>`,
       iconSize: [18,18], iconAnchor: [9,9]
     });
-    L.marker(v, {icon, draggable: true}).addTo(markerLayer).on("drag", ev => {
-      polyVertices[i] = [ev.latlng.lat, ev.latlng.lng];
-      drawPolyDraft(closed);
-      updateLiveStats();
-      if (polyVertices.length >= 3) markRoutePending("Polygon vertex moved.");
-      else markRoutePending("Polygon changed: more vertices are needed.");
-    });
+    const marker = L.marker(v, {icon, draggable: true}).addTo(markerLayer)
+      .on("mouseover", () => { highlightPolyVertex(i); manualFieldEditor.highlight(i); })
+      .on("mouseout", () => { highlightPolyVertex(null); manualFieldEditor.highlight(null); })
+      .on("dragstart", () => { highlightPolyVertex(i); manualFieldEditor.highlight(i); })
+      .on("drag", ev => {
+        polyVertices[i] = [ev.latlng.lat, ev.latlng.lng];
+        polyLayer?.setLatLngs(polyVertices);
+      }).on("dragend", () => {
+        highlightPolyVertex(null);
+        manualFieldEditor.highlight(null);
+        drawPolyDraft(closed);
+        updateLiveStats();
+        markRoutePending("Polygon vertex moved.");
+      });
+    polyMarkers.push(marker);
   });
   if (polyVertices.length >= 2) {
     polyLayer = closed && polyVertices.length >= 3
@@ -789,9 +1372,7 @@ function drawPolyDraft(closed = false) {
       : L.polyline(polyVertices, {color:"#087f7a", weight:2, dashArray:"5 4"}).addTo(fieldLayer);
   }
   if (polyVertices.length) currentBounds = L.latLngBounds(polyVertices);
-  $("polyVList").innerHTML = polyVertices.length
-    ? polyVertices.map((v,i) => `<div class="vrow"><span class="vrow-num">${i+1}</span><span>${v[0].toFixed(7)}, ${v[1].toFixed(7)}</span></div>`).join("")
-    : '<span style="color:var(--muted)">No vertices yet…</span>';
+  manualFieldEditor.sync(polyVertices, { canReset: polyVertices.length > 0 });
 }
 function clearPoly() {
   polyVertices = [];
@@ -800,8 +1381,9 @@ function clearPoly() {
   markRoutePending("Polygon cleared.");
 }
 function closePoly() {
-  if (polyVertices.length < 3) {
-    setStatus("Add at least 3 vertices to close the polygon.", "err");
+  try { window.GeoZigZagCoordinates.validatePolygon(polyVertices); }
+  catch (error) {
+    setStatus(error.message, "err");
     return;
   }
   drawPolyDraft(true);
@@ -953,7 +1535,47 @@ function loadManualObstacles() {
 function saveManualObstacles() {
   try { localStorage.setItem(MANUAL_OBSTACLE_STORAGE_KEY, JSON.stringify(manualObstacles)); } catch (_) {}
 }
+let manualZoneEditor;
+let manualZoneDraftRevision = 0;
+let zoneDraftMarkers = [];
+let highlightedZoneIndex = null;
+function highlightZoneVertex(index) {
+  highlightedZoneIndex = index === null || index === undefined ? null : index;
+  zoneDraftMarkers.forEach((marker, idx) => {
+    marker.getElement()?.querySelector(".vertex-pin")?.classList.toggle("highlighted", idx === highlightedZoneIndex);
+  });
+}
+function restoreManualZoneDraft() {
+  const snapshot = manualObstacleEditSnapshot?.obstacle;
+  if (!snapshot) return;
+  const ring = (snapshot.ring || []).map(p => [p[0], p[1]]);
+  const first = ring[0], last = ring[ring.length - 1];
+  if (first && last && Math.abs(first[0] - last[0]) < 1e-12 && Math.abs(first[1] - last[1]) < 1e-12) ring.pop();
+  manualObstacleDraft = ring;
+  manualZoneDraftRevision += 1;
+  drawManualObstacles();
+  updateManualObstacleStatus();
+}
 function updateManualObstacleStatus() {
+  const editor = $("manualZoneCoordinates");
+  editor.classList.toggle("hidden", !manualObstacleDrawMode);
+  if (manualObstacleDrawMode) {
+    manualZoneEditor ??= window.GeoZigZagCoordinates.mount(editor, points => {
+      manualObstacleDraft = points;
+      drawManualObstacles();
+      updateManualObstacleStatus();
+    }, {
+      title: "Zone vertices",
+      collapsible: false,
+      emptyMessage: "No vertices yet. Click the map or add a vertex.",
+      onHighlight: highlightZoneVertex,
+      onReset: restoreManualZoneDraft,
+    });
+    manualZoneEditor.sync(manualObstacleDraft, {
+      context: manualZoneDraftRevision,
+      canReset: Boolean(manualObstacleEditSnapshot),
+    });
+  }
   const el = $("manualObstacleStatus");
   if (el) {
     const count = manualObstacles.length;
@@ -971,7 +1593,7 @@ function updateManualObstacleStatus() {
     list.innerHTML = manualObstacles.length
       ? manualObstacles.map((zone, i) => {
           const style = SEMANTIC_ZONE_STYLE[zone.kind] || SEMANTIC_ZONE_STYLE.building;
-          return `<div class="zone-row"><span><strong>${style.label} ${i + 1}</strong><br>${Math.max(0, (zone.ring || []).length - 1)} points</span><span class="zone-actions"><button class="secondary" type="button" data-zone-edit="${i}">Edit</button><button class="secondary danger" type="button" data-zone-delete="${i}">Delete</button></span></div>`;
+          return `<div class="zone-row"><span><strong>${style.label} ${i + 1}</strong><br>${Math.max(0, (zone.ring || []).length - 1)} points</span><span class="zone-actions"><button class="secondary" type="button" data-zone-edit="${i}" ${manualObstacleDrawMode ? "disabled" : ""}>Edit</button><button class="secondary danger" type="button" data-zone-delete="${i}" ${manualObstacleDrawMode ? "disabled" : ""}>Delete</button></span></div>`;
         }).join("")
       : "";
   }
@@ -979,7 +1601,9 @@ function updateManualObstacleStatus() {
 function drawManualObstacles() {
   if (!manualObstacleLayer) return;
   manualObstacleLayer.clearLayers();
+  zoneDraftMarkers = [];
   for (const obstacle of manualObstacles) {
+    if (obstacle === manualObstacleEditSnapshot?.obstacle) continue;
     const style = SEMANTIC_ZONE_STYLE[obstacle.kind] || SEMANTIC_ZONE_STYLE.building;
     L.polygon(obstacle.ring, {
       color: style.color,
@@ -995,14 +1619,27 @@ function drawManualObstacles() {
   if (manualObstacleDraft.length) {
     const draftKind = safeVal("manualObstacleKind", "building");
     const draftStyle = SEMANTIC_ZONE_STYLE[draftKind] || SEMANTIC_ZONE_STYLE.building;
-    L.polyline(manualObstacleDraft, {color: draftStyle.color, weight: 3, dashArray: "4,4"}).addTo(manualObstacleLayer);
+    const draftPath = L.polyline(manualObstacleDraft, {color: draftStyle.color, weight: 3, dashArray: "4,4"}).addTo(manualObstacleLayer);
     manualObstacleDraft.forEach((p, i) => {
       const icon = L.divIcon({
         className: "",
-        html: `<div style="width:18px;height:18px;border-radius:50%;background:${draftStyle.color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);color:#fff;font-size:10px;font-weight:900;display:flex;align-items:center;justify-content:center">${i+1}</div>`,
+        html: `<div class="vertex-pin${highlightedZoneIndex === i ? " highlighted" : ""}" style="width:18px;height:18px;border-radius:50%;background:${draftStyle.color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);color:#fff;font-size:10px;font-weight:900;display:flex;align-items:center;justify-content:center">${i+1}</div>`,
         iconSize: [18,18], iconAnchor: [9,9]
       });
-      L.marker(p, {icon}).addTo(manualObstacleLayer);
+      const marker = L.marker(p, {icon, draggable: true}).addTo(manualObstacleLayer)
+        .on("mouseover", () => { highlightZoneVertex(i); manualZoneEditor?.highlight(i); })
+        .on("mouseout", () => { highlightZoneVertex(null); manualZoneEditor?.highlight(null); })
+        .on("dragstart", () => { highlightZoneVertex(i); manualZoneEditor?.highlight(i); })
+        .on("drag", event => {
+          manualObstacleDraft[i] = [event.latlng.lat, event.latlng.lng];
+          draftPath.setLatLngs(manualObstacleDraft);
+        })
+        .on("dragend", () => {
+          highlightZoneVertex(null);
+          manualZoneEditor?.highlight(null);
+          updateManualObstacleStatus();
+        });
+      zoneDraftMarkers.push(marker);
     });
   }
   updateLegend();
@@ -1010,6 +1647,7 @@ function drawManualObstacles() {
 function startManualObstacleDraw() {
   if (manualObstacleDrawMode) cancelManualObstacleDraw();
   if (appMode !== "mission") setMode("mission");
+  manualZoneDraftRevision += 1;
   manualObstacleDrawMode = true;
   manualObstacleDraft = [];
   manualObstacleEditSnapshot = null;
@@ -1022,8 +1660,9 @@ function startManualObstacleDraw() {
 }
 function finishManualObstacleDraw() {
   if (!manualObstacleDrawMode) return;
-  if (manualObstacleDraft.length < 3) {
-    setStatus("Invalid zone: add at least 3 points.", "err");
+  try { window.GeoZigZagCoordinates.validatePolygon(manualObstacleDraft); }
+  catch (error) {
+    setStatus(error.message, "err");
     return;
   }
   const ring = [...manualObstacleDraft];
@@ -1032,7 +1671,7 @@ function finishManualObstacleDraw() {
   const editing = manualObstacleEditSnapshot;
   const kind = safeVal("manualObstacleKind", editing?.obstacle?.kind || "building");
   const zone = manualObstacleToBuilding({id: editing?.obstacle?.id || `manual_${Date.now()}`, kind, ring});
-  if (editing) manualObstacles.splice(Math.min(editing.index, manualObstacles.length), 0, zone);
+  if (editing) manualObstacles.splice(manualObstacles.indexOf(editing.obstacle), 1, zone);
   else manualObstacles.push(zone);
   manualObstacleDraft = [];
   manualObstacleDrawMode = false;
@@ -1046,12 +1685,10 @@ function finishManualObstacleDraw() {
 }
 function cancelManualObstacleDraw() {
   const editing = manualObstacleEditSnapshot;
-  if (editing) manualObstacles.splice(Math.min(editing.index, manualObstacles.length), 0, editing.obstacle);
   manualObstacleDrawMode = false;
   manualObstacleDraft = [];
   manualObstacleEditSnapshot = null;
   map.getContainer().style.cursor = "";
-  if (editing) saveManualObstacles();
   drawManualObstacles();
   updateManualObstacleStatus();
   setStatus(editing ? "Zone edit cancelled." : "Zone drawing cancelled.", "info");
@@ -1081,16 +1718,16 @@ function editManualObstacle(index) {
   if (index < 0 || index >= manualObstacles.length) return;
   if (manualObstacleDrawMode) cancelManualObstacleDraw();
   if (appMode !== "mission") setMode("mission");
-  const obstacle = manualObstacles.splice(index, 1)[0];
+  const obstacle = manualObstacles[index];
   if ($("manualObstacleKind")) $("manualObstacleKind").value = obstacle.kind || "building";
   const ring = (obstacle.ring || []).map(p => [p[0], p[1]]);
   const first = ring[0], last = ring[ring.length - 1];
   if (first && last && Math.abs(first[0] - last[0]) < 1e-12 && Math.abs(first[1] - last[1]) < 1e-12) ring.pop();
-  manualObstacleEditSnapshot = {index, obstacle};
+  manualObstacleEditSnapshot = {obstacle};
   manualObstacleDraft = ring;
+  manualZoneDraftRevision += 1;
   manualObstacleDrawMode = true;
   map.getContainer().style.cursor = "crosshair";
-  saveManualObstacles();
   drawManualObstacles();
   updateManualObstacleStatus();
   setDrawer(false);
@@ -2578,6 +3215,18 @@ function renderPoiPicker() {
     </button>`;
   }).join("");
 }
+let missionMarkersById = new Map();
+function highlightMissionWaypoint(id = null) {
+  for (const [fid, marker] of missionMarkersById.entries()) {
+    const active = fid === id;
+    marker.setStyle?.({
+      radius: active ? 10 : 7,
+      weight: active ? 3 : 2,
+      color: active ? "#1764aa" : "#fff",
+    });
+    if (active) marker.bringToFront?.();
+  }
+}
 function renderMissionList() {
   const root = $("missionList");
   if (!missionStops.length) {
@@ -2586,10 +3235,13 @@ function renderMissionList() {
   }
   root.innerHTML = missionStops.map((id, i) => {
     const label = poiLabel(id);
-    return `<div class="mission-step">
+    const [lat, lon] = poiById(id);
+    const coordsText = `${formatCornerDisplay(lat)}, ${formatCornerDisplay(lon)}`;
+    return `<div class="mission-step" data-waypoint-id="${escapeHtml(id)}">
       <span class="mission-index">${i+1}</span>
-      <span><strong>${escapeHtml(label.id)}</strong><br><small style="color:var(--muted)">${escapeHtml(label.landcover)}</small></span>
+      <span><strong>${escapeHtml(label.id)}</strong><br><small style="color:var(--muted)">${escapeHtml(label.landcover)} · <span class="waypoint-coords">${coordsText}</span></small></span>
       <span class="mission-controls">
+        <button class="icon-btn" type="button" data-action="edit" data-id="${escapeHtml(id)}" data-index="${i}" aria-label="Edit waypoint ${i + 1} coordinates">✎</button>
         <button class="icon-btn" type="button" data-action="up" data-index="${i}" aria-label="Move waypoint ${i + 1} up" ${i === 0 ? "disabled" : ""}>↑</button>
         <button class="icon-btn" type="button" data-action="down" data-index="${i}" aria-label="Move waypoint ${i + 1} down" ${i === missionStops.length - 1 ? "disabled" : ""}>↓</button>
         <button class="icon-btn" type="button" data-action="remove" data-index="${i}" aria-label="Remove waypoint ${i + 1}">×</button>
@@ -2631,32 +3283,105 @@ function clearMissionStops() {
 }
 function openWaypointCreatePopup(latlng) {
   if (appMode !== "mission") return;
+  const exactLat = Number(latlng.lat);
+  const exactLon = Number(latlng.lng);
+  const dispLat = formatCornerDisplay(exactLat);
+  const dispLon = formatCornerDisplay(exactLon);
   const form = document.createElement("form");
   form.className = "waypoint-form";
   form.innerHTML = `<h3>New waypoint</h3>
     <label>Name<input name="name" type="text" placeholder="inspection_1" autocomplete="off" required></label>
     <label>Type<select name="landcover"><option value="pastizal">pastizal</option><option value="arbustivo">arbustivo</option><option value="matorral">matorral</option><option value="water">water</option><option value="custom">custom</option></select></label>
+    <label>Latitude (WGS84 °)<input name="latitude" type="text" inputmode="decimal" value="${dispLat}" required></label>
+    <label>Longitude (WGS84 °)<input name="longitude" type="text" inputmode="decimal" value="${dispLon}" required></label>
+    <p class="compact-note" role="status"></p>
     <label class="check-row"><input name="useNow" type="checkbox" checked>Use in route now</label>
     <button type="submit">Add waypoint</button>`;
   form.addEventListener("submit", event => {
     event.preventDefault();
     const data = new FormData(form);
-    const id = addCustomWaypoint(data.get("name"), data.get("landcover"), latlng.lat, latlng.lng);
+    const latRaw = String(data.get("latitude") ?? "").trim();
+    const lonRaw = String(data.get("longitude") ?? "").trim();
+    let point;
+    try {
+      const parsed = window.GeoZigZagCoordinates.parsePair(`${latRaw}, ${lonRaw}`, true);
+      point = [
+        latRaw === dispLat ? exactLat : parsed[0],
+        lonRaw === dispLon ? exactLon : parsed[1],
+      ];
+    } catch (error) {
+      form.querySelector("[role=status]").textContent = error.message;
+      return;
+    }
+    const id = addCustomWaypoint(data.get("name"), data.get("landcover"), ...point);
     renderPoiPicker();
+    renderMissionMarkers();
     if (data.get("useNow")) addMissionStop(id);
     map.closePopup();
   });
   L.popup({maxWidth:260}).setLatLng(latlng).setContent(form).openOn(map);
   setTimeout(() => form.elements.name.focus(), 60);
 }
+function openWaypointEditPopup(featureId) {
+  if (appMode !== "mission") return;
+  const feature = featureById(featureId);
+  const exactLat = Number(feature.geometry.coordinates[1]);
+  const exactLon = Number(feature.geometry.coordinates[0]);
+  const dispLat = formatCornerDisplay(exactLat);
+  const dispLon = formatCornerDisplay(exactLon);
+  const currentName = feature.properties.name || feature.id;
+  const currentType = feature.properties.landcover || "custom";
+  const form = document.createElement("form");
+  form.className = "waypoint-form";
+  form.innerHTML = `<h3>Edit waypoint</h3>
+    <label>Name<input name="name" type="text" value="${escapeHtml(currentName)}" autocomplete="off" required></label>
+    <label>Type<select name="landcover"><option value="pastizal">pastizal</option><option value="arbustivo">arbustivo</option><option value="matorral">matorral</option><option value="water">water</option><option value="custom">custom</option></select></label>
+    <label>Latitude (WGS84 °)<input name="latitude" type="text" inputmode="decimal" value="${dispLat}" required></label>
+    <label>Longitude (WGS84 °)<input name="longitude" type="text" inputmode="decimal" value="${dispLon}" required></label>
+    <p class="compact-note" role="status"></p>
+    <button type="submit">Save waypoint</button>`;
+  form.elements.landcover.value = ["pastizal", "arbustivo", "matorral", "water", "custom"].includes(currentType) ? currentType : "custom";
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const latRaw = String(data.get("latitude") ?? "").trim();
+    const lonRaw = String(data.get("longitude") ?? "").trim();
+    let point;
+    try {
+      const parsed = window.GeoZigZagCoordinates.parsePair(`${latRaw}, ${lonRaw}`, true);
+      point = [
+        latRaw === dispLat ? exactLat : parsed[0],
+        lonRaw === dispLon ? exactLon : parsed[1],
+      ];
+    } catch (error) {
+      form.querySelector("[role=status]").textContent = error.message;
+      return;
+    }
+    const nextName = String(data.get("name") || "").trim();
+    if (nextName) feature.properties.name = nextName;
+    feature.properties.landcover = String(data.get("landcover") || "custom");
+    feature.geometry.coordinates = [point[1], point[0]];
+    renderMissionMarkers();
+    renderPoiPicker();
+    renderMissionList();
+    markRoutePending("Waypoint coordinates updated.");
+    map.closePopup();
+  });
+  setDrawer(false);
+  map.panTo([exactLat, exactLon], { animate: false });
+  L.popup({maxWidth:260}).setLatLng([exactLat, exactLon]).setContent(form).openOn(map);
+  setTimeout(() => form.elements.latitude.focus(), 60);
+}
 function renderMissionMarkers() {
   missionLayer.clearLayers();
+  missionMarkersById = new Map();
   poiGeojson.features.forEach(f => {
     const type = f.properties.landcover || "unknown";
     const name = f.properties.name || f.id;
     const marker = L.circleMarker([f.geometry.coordinates[1], f.geometry.coordinates[0]], {
       radius: 7, color: "#fff", weight: 2, fillColor: landColor(type), fillOpacity: .95
     }).bindTooltip(`${escapeHtml(name)} - ${escapeHtml(type)}`).addTo(missionLayer);
+    missionMarkersById.set(f.id, marker);
     marker.on("click", event => {
       L.DomEvent.stopPropagation(event);
       addMissionStop(f.id);
@@ -2713,18 +3438,10 @@ function renderResult(result) {
     markerLayer.clearLayers();
     if (fieldMode === "rect") createRectMarkers();
     else drawPolyDraft(true);
-    renderCoverageField(result.polygon);
-    if (result.working_polygon) L.polygon(result.working_polygon, {color:"#3a7d44", weight:1, dashArray:"5 5", fill:false}).addTo(resultLayer);
-    (result.row_paths || [latlngs]).forEach(path => L.polyline(path, {color:"#3a7d44", weight:4, opacity:.95}).addTo(resultLayer));
-    (result.headland_paths || []).forEach(path => L.polyline(path, {color:"#d97706", weight:4, opacity:.95}).addTo(resultLayer));
   } else {
     renderMissionMarkers();
-    L.polyline(latlngs, {color: routeColor(result.strategy), weight:4, opacity:.95}).addTo(resultLayer);
   }
-  latlngs.filter((_,i)=>currentWaypoints[i].phase !== "headland" && i % Math.max(1, Math.floor(latlngs.length / 25)) === 0).forEach((p, idx) => {
-    const color = idx === 0 ? "#b65d13" : "#111";
-    L.circleMarker(p, {radius:2.8, color:"#fff", weight:1, fillColor:color, fillOpacity:1}).addTo(resultLayer);
-  });
+  drawResultOverlay(appMode, result, currentWaypoints);
   if (latlngs.length) {
     currentBounds = L.latLngBounds(latlngs.concat(appMode === "coverage" ? result.polygon : []));
     fitMap();
@@ -2739,6 +3456,7 @@ function renderResult(result) {
   updateDownloads();
   finishGenerationState(statusClass);
   updateLegend();
+  saveWorkspaceSnapshot(appMode);
 }
 function updateStats(points, measurement, label, rows, measurementLabel = "Distance") {
   $("statPoints").textContent = String(points);
@@ -2750,6 +3468,14 @@ function updateStats(points, measurement, label, rows, measurementLabel = "Dista
   $("statRows").textContent = String(rows);
 }
 function fitMap() {
+  if (isPhase2Active()) {
+    const bounds = surveyMapLayer.getBounds();
+    if (map.hasLayer(surveyMapLayer) && bounds.isValid()) {
+      map.invalidateSize(false);
+      map.fitBounds(bounds.pad(.18), { animate: false, maxZoom: 21 });
+    }
+    return;
+  }
   if (currentBounds && currentBounds.isValid()) {
     map.invalidateSize(false);
     map.fitBounds(currentBounds.pad(.18), {animate:false, maxZoom: appMode === "coverage" ? 21 : 17});
@@ -2800,28 +3526,34 @@ function updateDownloads() {
   setDownloadsEnabled(currentWaypoints.length > 0 && !routeDirty);
 }
 async function generate() {
+  if (isPhase2Active()) return window.GeoZigZagPhase2Workflow.generateMission();
+
+  const startedMode = appMode;
+  const revision = planningState.getState().manual.revision;
   const token = ++generationToken;
   setGenerateBusy(true);
   generationStartedAtMs = performance.now();
   lastProcessingMs = 0;
   loadingStartedAt = Date.now();
   setTimingState("busy", "Processing: 0 ms");
-  await loadingStep(appMode === "coverage" ? "Calculating furrows…" : "Calculating route…");
+  await loadingStep(startedMode === "coverage" ? "Calculating furrows…" : "Calculating route…");
   try {
+    if (token !== generationToken || appMode !== startedMode) return;
     let result;
-    if (appMode === "coverage") {
+    if (startedMode === "coverage") {
       result = await generateRobotCoverage();
     } else {
       result = await generateMissionRoute();
     }
-    if (token === generationToken) {
+    if (token === generationToken && appMode === startedMode && planningState.getState().manual.revision === revision) {
+      planningState.setMission("manual", result);
       lastProcessingMs = generationStartedAtMs ? performance.now() - generationStartedAtMs : 0;
       renderResult(result);
     }
   } catch (err) {
-    if (token !== generationToken) return;
+    if (token !== generationToken || appMode !== startedMode) return;
     const message = err && err.message ? err.message : String(err);
-    if (appMode === "mission") renderEmptyMission(message);
+    if (startedMode === "mission") renderEmptyMission(message);
     else failGenerationState(message);
   } finally {
     if (token === generationToken) {
@@ -2854,48 +3586,89 @@ function updateLiveStats() {
   } catch (e) {}
 }
 function setMode(mode) {
-  if (mode !== "coverage" && isDrawingRect) cancelRectDraw(false);
-  appMode = mode;
-  markRoutePending("Planning mode selected.");
-  setPressed("coverageTab", mode === "coverage");
-  setPressed("missionTab", mode === "mission");
-  $("coveragePanel").classList.toggle("hidden", mode !== "coverage");
-  $("missionPanel").classList.toggle("hidden", mode !== "mission");
-  updateVisibleMissionSettings();
-  resultLayer.clearLayers();
-  missionLayer.clearLayers();
-  markerLayer.clearLayers();
-  fieldLayer.clearLayers();
-  currentWaypoints = [];
-  syncBaseView();
-  syncMissionDrawer();
-  map.off("click", onPolyClick);
-  map.off("dblclick", onPolyDblClick);
-  if (mode === "coverage") {
-    if (fieldMode === "rect") updateRectFromInputs(false);
-    else {
-      drawPolyDraft(polyVertices.length >= 3);
-      map.on("click", onPolyClick);
-      map.on("dblclick", onPolyDblClick);
-    }
-    updateLiveStats();
-    if (fieldMode === "rect" && !isDrawingRect) startRectDraw();
-  } else {
-    renderMissionMarkers();
-    renderMissionList();
-    if (missionStops.length >= 2) {
-      currentWaypoints = [];
-      currentBounds = L.latLngBounds(missionStops.map(poiById));
-      updateStats(0, 0, "Stops", missionStops.length);
-      updateDownloads();
-      fitMap();
-      setTimeout(fitMap, 160);
-      markRoutePending("Mission route ready.");
-    } else {
-      renderEmptyMission("Add at least two waypoints.");
+  if (mode !== "coverage" && mode !== "mission") return;
+  if (mode === appMode && workspaceInitialized[mode]) return;
+  if (manualGenerationBusy) {
+    generationToken += 1;
+    setGenerateBusy(false);
+    setLoadingVisible(false);
+  }
+  if (appMode && workspaceInitialized[appMode]) {
+    if (appMode === "coverage") {
+      if (isDrawingRect) cancelRectDraw(false);
+      if (acquisitionSource === "phase2") {
+        if (!$("mapWorkspace").classList.contains("hidden")) {
+          surveyMapView = {
+            center: map.getCenter(),
+            zoom: map.getZoom(),
+            runId: window.GeoZigZagSurvey?.getState().runData?.run_id || null,
+          };
+        }
+        window.GeoZigZagSurvey.cancelAnchorPick();
+        setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+      } else {
+        saveWorkspaceSnapshot("coverage");
+      }
+    } else if (appMode === "mission") {
+      if (manualObstacleDrawMode) cancelManualObstacleDraw();
+      setDrawer(false);
+      saveWorkspaceSnapshot("mission");
     }
   }
-  updateLegend();
+
+  appMode = mode;
+  setPressed("coverageTab", mode === "coverage");
+  setPressed("missionTab", mode === "mission");
+  $("acquisitionSourceSection").classList.toggle("hidden", mode !== "coverage");
+  map.closePopup();
+  map.off("click", onPolyClick);
+  map.off("dblclick", onPolyDblClick);
+  syncBaseView();
+
+  if (mode === "mission") {
+    acquisitionSource = "manual";
+    planningState.setActiveSource("manual");
+    for (const id of ["coveragePanel", "surveyPanel", "surveyBoundaryControls", "surveyRouteStats", "surveyDownloads", "surveyGeoStatus", "metricWorkspace"]) {
+      $(id).classList.add("hidden");
+    }
+    for (const id of ["mapWorkspace", "missionPanel", "manualRouteStats", "manualDownloads", "manualExportNote", "manualRouteDetails"]) {
+      $(id).classList.remove("hidden");
+    }
+    setMapLayersActive([fieldLayer, markerLayer, surveyMapLayer, surveyHighlightLayer], false);
+    setMapLayersActive(missionMapLayers, true);
+    updateVisibleMissionSettings();
+    syncMissionDrawer();
+    renderMissionMarkers();
+    renderMissionList();
+    drawManualObstacles();
+    drawPublicSemanticZones();
+    if (!workspaceInitialized.mission) {
+      workspaceInitialized.mission = true;
+      currentWaypoints = [];
+      currentPlan = null;
+      if (missionStops.length >= 2) {
+        currentBounds = L.latLngBounds(missionStops.map(poiById));
+        updateStats(0, 0, "Stops", missionStops.length);
+        updateDownloads();
+        fitMap();
+        setTimeout(fitMap, 160);
+        markRoutePending("Mission route ready.");
+      } else {
+        renderEmptyMission("Add at least two waypoints.");
+      }
+    } else {
+      restoreWorkspaceSnapshot("mission");
+    }
+    renderRunState(manualRunState);
+    renderGenerateControl();
+    updateLegend();
+    requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+  } else {
+    $("missionPanel").classList.add("hidden");
+    updateVisibleMissionSettings();
+    syncMissionDrawer();
+    applyCoverageSourceUi(coverageSource, { saveOutgoing: false });
+  }
 }
 function setFieldVisible(inputId, visible) {
   const input = $(inputId);
@@ -3074,6 +3847,14 @@ function updateSpacingLabels() {
 function bindEvents() {
   $("coverageTab").addEventListener("click", () => setMode("coverage"));
   $("missionTab").addEventListener("click", () => setMode("mission"));
+  $("surveyTab").addEventListener("click", () => setAcquisitionSource("phase2"));
+  $("manualSourceBtn").addEventListener("click", () => setAcquisitionSource("manual"));
+  window.addEventListener("geozigzag:phase2state", () => {
+    if (isPhase2Active()) renderAcquisitionControls();
+  });
+  window.addEventListener("geozigzag:surveyhighlight", event => {
+    applySurveyHighlight(event.detail);
+  });
   $("gpsViewBtn").addEventListener("click", () => setBaseView("gps"));
   $("mapViewBtn").addEventListener("click", () => setBaseView("map"));
   $("generateBtn").addEventListener("click", () => generate());
@@ -3084,6 +3865,11 @@ function bindEvents() {
     markRoutePending("Preview cancelled.");
   });
   $("fitBtn").addEventListener("click", fitMap);
+  $("surveyEditBoundary").addEventListener("click", () => {
+    editingSurveyBoundary = !editingSurveyBoundary;
+    drawSurveyMap(window.GeoZigZagSurvey);
+  });
+  $("surveyResetBoundary").addEventListener("click", () => window.GeoZigZagSurvey.setFieldBoundary(null));
   $("fieldRectTab").addEventListener("click", () => switchFieldMode("rect"));
   $("fieldPolyTab").addEventListener("click", () => switchFieldMode("poly"));
   $("drawRectBtn").addEventListener("click", startRectDraw);
@@ -3112,14 +3898,75 @@ function bindEvents() {
     $("sc-" + k).addEventListener("click", () => setStartCorner(k));
     $(k + "_lat").addEventListener("change", () => { updateRectFromInputs(true); updateLiveStats(); if (appMode === "coverage") markRoutePending(`${k.toUpperCase()} coordinate changed.`); });
     $(k + "_lon").addEventListener("change", () => { updateRectFromInputs(true); updateLiveStats(); if (appMode === "coverage") markRoutePending(`${k.toUpperCase()} coordinate changed.`); });
+    const card = $("card-" + k);
+    card.addEventListener("mouseenter", () => highlightRectCorner(k));
+    card.addEventListener("mouseleave", event => {
+      if (!card.contains(event.relatedTarget) && !card.contains(document.activeElement)) highlightRectCorner(null);
+    });
+    card.addEventListener("focusin", () => highlightRectCorner(k));
+    card.addEventListener("focusout", event => {
+      if (!card.contains(event.relatedTarget)) highlightRectCorner(null);
+    });
+  });
+  $("rectCopyCornersBtn")?.addEventListener("click", async () => {
+    syncRectBulkBox();
+    const box = $("rectBulkInput");
+    const status = $("rectBulkStatus");
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(box.value);
+      else { box.select(); document.execCommand?.("copy"); }
+      if (status) { status.textContent = "Copied 4 corner pairs."; status.className = "compact-note coord-status ok"; }
+    } catch (_) {
+      box.select();
+      if (status) { status.textContent = "Selected corner coordinates for copying."; status.className = "compact-note coord-status ok"; }
+    }
+  });
+  $("rectPasteCornersBtn")?.addEventListener("click", () => {
+    const box = $("rectBulkInput");
+    const status = $("rectBulkStatus");
+    try {
+      const points = box.value.split(/\r?\n/).flatMap((line, index) => {
+        if (!line.trim()) return [];
+        try { return [window.GeoZigZagCoordinates.parsePair(line, true)]; }
+        catch (err) { throw new Error(`Line ${index + 1}. ${err.message}`); }
+      });
+      if (points.length !== 4) throw new Error("Enter exactly 4 corners in order: NW, NE, SE, SW.");
+      window.GeoZigZagCoordinates.validatePolygon(points);
+      const keys = ["nw", "ne", "se", "sw"];
+      keys.forEach((key, idx) => setCorner(key, points[idx][0], points[idx][1]));
+      updateRectFromInputs(true);
+      updateLiveStats();
+      if (appMode === "coverage") markRoutePending("Rectangle corners pasted.");
+      if (status) { status.textContent = "Corners applied."; status.className = "compact-note coord-status ok"; }
+    } catch (err) {
+      if (status) { status.textContent = err.message; status.className = "compact-note coord-status err"; }
+    }
+  });
+  $("rectRestoreDefaultBtn")?.addEventListener("click", () => {
+    restoreRectSnapshot(initialCorners);
+    if (appMode === "coverage") markRoutePending("Rectangle reset to default corners.");
+    const status = $("rectBulkStatus");
+    if (status) { status.textContent = "Default corners restored."; status.className = "compact-note coord-status ok"; }
   });
   ["rectCenterNS", "rectCenterEW", "rectHeight", "rectWidth"].forEach(id => {
     $(id).addEventListener("input", () => {
-      $(id + (id === "rectCenterNS" ? "Lbl" : id === "rectCenterEW" ? "Lbl" : "Lbl"));
-      $(id + "Lbl").textContent = Number($(id).value).toFixed(1) + " m";
+      setRectSlider(id, Number($(id).value), id + "Lbl");
       applyRectFromSliders();
     });
   });
+  for (const id of ["rectHeight", "rectWidth"]) {
+    const input = $(id + "Number");
+    input.addEventListener("change", () => {
+      if (!input.value || !input.reportValidity()) {
+        markRoutePending("Enter a valid field dimension before generating.");
+        return;
+      }
+      const value = Number(input.value);
+      if (value > Number($(id).max)) $(id).max = Math.ceil(value);
+      $(id).value = value;
+      applyRectFromSliders();
+    });
+  }
   ["rowSpacing", "pointSpacing"].forEach(id => {
     $(id).addEventListener("input", () => {
       updateSpacingLabels();
@@ -3194,6 +4041,10 @@ function bindEvents() {
   $("reverseMissionBtn").addEventListener("click", reverseMissionStops);
   $("clearMissionBtn").addEventListener("click", clearMissionStops);
   $("drawerToggle").addEventListener("click", () => setDrawer(!drawerOpen));
+  $("addWaypointCoordinates").addEventListener("click", () => {
+    setDrawer(false);
+    openWaypointCreatePopup(map.getCenter());
+  });
   $("drawerClose").addEventListener("click", () => setDrawer(false));
   $("waypointBackdrop").addEventListener("click", () => setDrawer(false));
   document.addEventListener("keydown", event => {
@@ -3207,11 +4058,27 @@ function bindEvents() {
     addMissionStop(card.dataset.id);
     $("poiGrid").querySelectorAll(".poi-card")[index]?.focus({preventScroll: true});
   });
+  $("missionList").addEventListener("mouseover", event => {
+    const step = event.target.closest(".mission-step[data-waypoint-id]");
+    highlightMissionWaypoint(step ? step.dataset.waypointId : null);
+  });
+  $("missionList").addEventListener("mouseleave", () => highlightMissionWaypoint(null));
+  $("missionList").addEventListener("focusin", event => {
+    const step = event.target.closest(".mission-step[data-waypoint-id]");
+    highlightMissionWaypoint(step ? step.dataset.waypointId : null);
+  });
+  $("missionList").addEventListener("focusout", event => {
+    if (!$("missionList").contains(event.relatedTarget)) highlightMissionWaypoint(null);
+  });
   $("missionList").addEventListener("click", event => {
     const button = event.target.closest("button[data-action]");
     if (!button) return;
-    const index = Number(button.dataset.index);
     const action = button.dataset.action;
+    if (action === "edit") {
+      openWaypointEditPopup(button.dataset.id);
+      return;
+    }
+    const index = Number(button.dataset.index);
     const delta = action === "up" ? -1 : 1;
     if (action === "remove") removeMissionStop(index);
     else moveMissionStop(index, delta);
@@ -3223,6 +4090,14 @@ function bindEvents() {
     nextControl.focus({preventScroll: true});
   });
   map.on("click", event => {
+    if (isPhase2Active()) {
+      const survey = window.GeoZigZagSurvey;
+      if (survey.isPickingAnchor() && survey.hasGeographicEvidence()) {
+        survey.pickGeographicAnchor([event.latlng.lat, event.latlng.lng]);
+      }
+      return;
+    }
+    if (appMode !== "mission") return;
     if (manualObstacleDrawMode) {
       onManualObstacleMapClick(event.latlng);
       return;
@@ -3247,15 +4122,20 @@ function init() {
   loadManualObstacles();
   loadSavedPublicSemanticZones();
   updateSpacingLabels();
+  Object.entries(initialCorners).forEach(([k, [lat, lon]]) => setCorner(k, lat, lon));
   updateRectFromInputs(true);
   syncFurrowControls();
   updateLiveStats();
   updateDownloads();
   setInitialReadyState();
-  if (params.get("mode") === "coverage") {
+  if (params.get("mode") === "coverage" || params.get("mode") === "survey") {
     setMode("coverage");
-    if (fieldMode === "rect") startRectDraw();
-  } else setMode("mission");
+    if (params.get("mode") === "survey" || params.get("source") === "phase2") {
+      setAcquisitionSource("phase2");
+    }
+  } else {
+    setMode("mission");
+  }
   if (params.get("generate") === "1") {
     window.setTimeout(() => generate(), 350);
   }

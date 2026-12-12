@@ -1,0 +1,4 @@
+# Unspecified values use the scenario defaults.
+name: extended
+rows:
+  count: 5

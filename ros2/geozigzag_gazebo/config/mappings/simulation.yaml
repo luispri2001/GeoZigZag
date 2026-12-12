@@ -1,0 +1,31 @@
+# Relative topics are resolved under the launch namespace (default: wildboar_sim).
+# Absolute topics are used verbatim. Keep clock and TF global within the simulation domain.
+topics:
+  rgb: camera/rgb/image_rect_color
+  depth: camera/depth/depth_registered
+  camera_info: camera/rgb/camera_info
+  depth_camera_info: camera/depth/camera_info
+  point_cloud: camera/points
+  gnss_fix: gnss/fix
+  gnss_velocity: gnss/velocity
+  imu: imu/data
+  odometry: odom
+  cmd_vel: cmd_vel
+  clock: /clock
+  tf: /tf
+  tf_static: /tf_static
+  events: observations/events
+
+frames:
+  base: base_link
+  odom: odom
+  gnss: ublox_rtk_base_link
+  imu: imu_link
+  camera_optical: zed_camera_depth_optical_frame
+
+# The stock Gazebo plugin publishes aligned RGB and float depth under the same
+# REP 103 optical frame (x right, y down, z forward) and pinhole calibration.
+encodings:
+  rgb: rgb8
+  depth: 32FC1
+  depth_units: m

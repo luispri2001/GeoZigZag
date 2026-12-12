@@ -1,0 +1,6 @@
+-r requirements.txt
+# Offline RGB-D reconstruction and plots. ROS message and bag libraries come from ROS 2.
+numpy>=1.24,<2
+scipy>=1.10,<2
+matplotlib>=3.7,<4
+opencv-python-headless>=4.8,<4.12

@@ -2,9 +2,9 @@
 
 import math
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 
-from .geometry import ll_to_xy, local_origin, normalize_angle, xy_to_ll
+from .geometry import ll_to_xy, local_origin, normalize_angle, xy_to_ll, yaw_to_quaternion
 from .headland import dubins_words, pivot_connection, sample_dubins
 from .robot import RobotProfile
 
@@ -12,13 +12,34 @@ MAX_WAYPOINTS = 100_000
 COVERAGE_TOLERANCE_M = 1e-6
 
 
-def generate_robot_coverage(
-    vertices,
-    row_spacing_m=0.75,
-    point_spacing_m=1.0,
-    row_direction_deg=None,
-    start_corner="nw",
-    robot=None,
+def _is_xy_point(point):
+    return (
+        isinstance(point, (list, tuple))
+        and len(point) == 2
+        and all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            for value in point
+        )
+    )
+
+
+def _is_wgs84_point(point):
+    return (
+        _is_xy_point(point)
+        and -85 <= point[0] <= 85
+        and -180 <= point[1] <= 180
+    )
+
+
+def _validate_common_options(
+    row_spacing_m,
+    point_spacing_m,
+    lane_count,
+    row_anchor,
+    start_corner,
+    robot,
 ):
     robot = robot or RobotProfile()
     for name, value in (
@@ -32,23 +53,107 @@ def generate_robot_coverage(
             or value < 0.1
         ):
             raise ValueError(f"{name} must be finite and at least 0.1 m.")
-    if not 3 <= len(vertices) <= 500:
-        raise ValueError("Supply 3–500 field vertices.")
-    if any(
-        len(p) != 2
-        or not all(
-            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-            for v in p
-        )
-        or not -85 <= p[0] <= 85
-        or not -180 <= p[1] <= 180
-        for p in vertices
+    if lane_count is not None and (
+        isinstance(lane_count, bool)
+        or not isinstance(lane_count, int)
+        or not 1 <= lane_count <= 2000
     ):
-        raise ValueError("Invalid WGS84 latitude/longitude pair.")
+        raise ValueError("Lane count must be an integer from 1 to 2,000.")
+    if row_anchor is None and lane_count is not None:
+        raise ValueError("Lane count requires row_anchor.")
     if start_corner not in {"nw", "ne", "sw", "se"}:
         raise ValueError("Start corner must be nw, ne, sw or se.")
-    origin = local_origin(vertices)
-    xy = [ll_to_xy(*p, *origin) for p in vertices]
+    return robot
+
+
+def _pivot_around_wall_end(start, goal, spacing, checked_headland, crop_wall_buffers):
+    """Try a three-leg pivot turn beyond a buffered wall end."""
+    if abs(abs(normalize_angle(goal[2] - start[2])) - math.pi) > 1e-6:
+        return None
+
+    forward = (math.cos(start[2]), math.sin(start[2]))
+    lateral = (-forward[1], forward[0])
+
+    def project(point, axis):
+        return point[0] * axis[0] + point[1] * axis[1]
+
+    start_s, goal_s = [project(pose, forward) for pose in (start, goal)]
+    low, high = sorted(project(pose, lateral) for pose in (start, goal))
+    reaches = set()
+    for wall in crop_wall_buffers:
+        crosswise = [project(point, lateral) for point in wall.exterior.coords]
+        if max(crosswise) < low or min(crosswise) > high:
+            continue
+        wall_end = max(project(point, forward) for point in wall.exterior.coords)
+        if wall_end >= max(start_s, goal_s) - COVERAGE_TOLERANCE_M:
+            reaches.add(wall_end + 0.001)
+
+    for reach in sorted(reaches):
+        outward_points = [
+            (pose[0] + (reach - offset) * forward[0], pose[1] + (reach - offset) * forward[1])
+            for pose, offset in ((start, start_s), (goal, goal_s))
+        ]
+        turn_line = LineString([start[:2], *outward_points, goal[:2]])
+        if not checked_headland.covers(turn_line) or any(
+            wall.intersects(turn_line) for wall in crop_wall_buffers
+        ):
+            continue
+        first, second = outward_points
+        cross_yaw = math.atan2(second[1] - first[1], second[0] - first[0])
+        first_pose, second_pose = (*first, cross_yaw), (*second, goal[2])
+        connection = [
+            *pivot_connection(start, first_pose, spacing),
+            *pivot_connection(first_pose, second_pose, spacing),
+            *pivot_connection(second_pose, goal, spacing),
+        ]
+        return connection, turn_line.length
+    return None
+
+
+def generate_local_robot_coverage(
+    vertices_xy,
+    row_spacing_m=0.75,
+    point_spacing_m=1.0,
+    row_direction_deg=None,
+    start_corner="nw",
+    robot=None,
+    row_anchor_xy=None,
+    lane_count=None,
+    crop_walls_xy=None,
+    frame_id="odom",
+):
+    """Plan headland-connected coverage directly in a local metric XY frame (no GNSS)."""
+    robot = _validate_common_options(
+        row_spacing_m=row_spacing_m,
+        point_spacing_m=point_spacing_m,
+        lane_count=lane_count,
+        row_anchor=row_anchor_xy,
+        start_corner=start_corner,
+        robot=robot,
+    )
+    if not isinstance(frame_id, str) or not frame_id.strip():
+        raise ValueError("frame_id must be a non-empty string.")
+    if not 3 <= len(vertices_xy) <= 500:
+        raise ValueError("Supply 3–500 field vertices.")
+    if any(not _is_xy_point(point) for point in vertices_xy):
+        raise ValueError("Invalid planar XY coordinate pair.")
+    if row_anchor_xy is not None and not _is_xy_point(row_anchor_xy):
+        raise ValueError("Row anchor must be a planar [x_m, y_m] point.")
+    if crop_walls_xy is None:
+        crop_walls_xy = []
+    if not isinstance(crop_walls_xy, (list, tuple)) or len(crop_walls_xy) > 500:
+        raise ValueError("Crop walls must be a list of at most 500 polylines.")
+    for wall in crop_walls_xy:
+        if (
+            not isinstance(wall, (list, tuple))
+            or not 2 <= len(wall) <= 500
+            or any(not _is_xy_point(point) for point in wall)
+        ):
+            raise ValueError(
+                "Each crop wall must be a polyline of 2–500 planar XY coordinate pairs."
+            )
+
+    xy = [(float(p[0]), float(p[1])) for p in vertices_xy]
     field = Polygon(xy)
     if (
         not field.is_valid
@@ -62,8 +167,10 @@ def generate_robot_coverage(
     if row_direction_deg is None:
         a, b = max(zip(xy, xy[1:] + xy[:1]), key=lambda edge: math.dist(*edge))
         row_direction_deg = math.degrees(math.atan2(b[0] - a[0], b[1] - a[1]))
-    if not isinstance(row_direction_deg, (int, float)) or not math.isfinite(
-        row_direction_deg
+    if (
+        isinstance(row_direction_deg, bool)
+        or not isinstance(row_direction_deg, (int, float))
+        or not math.isfinite(row_direction_deg)
     ):
         raise ValueError("Row direction must be finite.")
     angle = math.radians(row_direction_deg % 180)
@@ -76,17 +183,50 @@ def generate_robot_coverage(
         raise ValueError(
             "Headland/clearance leaves no connected working area. Reduce them or enlarge the field."
         )
+    crop_wall_lines = [
+        LineString([(float(point[0]), float(point[1])) for point in wall])
+        for wall in crop_walls_xy
+    ]
+    if any(wall.length <= 1e-3 for wall in crop_wall_lines):
+        raise ValueError("Each crop wall must have nonzero length.")
+    crop_wall_buffers = [wall.buffer(robot.clearance_m) for wall in crop_wall_lines]
+
     projected = [p[0] * v[0] + p[1] * v[1] for p in work.exterior.coords]
     low, high = min(projected), max(projected)
-    count = math.floor((high - low) / row_spacing_m) + 1
+    if row_anchor_xy is None:
+        count = math.floor((high - low) / row_spacing_m) + 1
+        # Preserve the legacy grid phase when no measured anchor is supplied.
+        offset = (low + high - (count - 1) * row_spacing_m) / 2
+        lane_offsets = [offset + i * row_spacing_m for i in range(count)]
+    else:
+        anchor_xy = (float(row_anchor_xy[0]), float(row_anchor_xy[1]))
+        if not work.buffer(COVERAGE_TOLERANCE_M).covers(Point(anchor_xy)):
+            raise ValueError("Row anchor must lie inside the working area.")
+        anchor_offset = anchor_xy[0] * v[0] + anchor_xy[1] * v[1]
+        if lane_count is None:
+            first_index = math.ceil((low - anchor_offset) / row_spacing_m - 1e-10)
+            last_index = math.floor((high - anchor_offset) / row_spacing_m + 1e-10)
+            lane_offsets = [
+                anchor_offset + index * row_spacing_m
+                for index in range(first_index, last_index + 1)
+            ]
+        else:
+            lane_offsets = [
+                anchor_offset + index * row_spacing_m
+                for index in range(lane_count)
+            ]
+            if lane_offsets[-1] > high + COVERAGE_TOLERANCE_M:
+                raise ValueError("Lane count extends beyond the working area.")
+            if lane_offsets[0] < low - COVERAGE_TOLERANCE_M:
+                raise ValueError("Lane count extends beyond the working area.")
+        count = len(lane_offsets)
     if count > 2000:
         raise ValueError("Too many rows (maximum 2,000). Increase row spacing.")
-    # Centre the sweep so the last gap is never a tiny extra row.
-    offset = (low + high - (count - 1) * row_spacing_m) / 2
+    if count == 0:
+        raise ValueError("No anchored navigation lanes intersect the working area.")
     rows = []
     extent = 10_000
-    for i in range(count):
-        s = offset + i * row_spacing_m
+    for i, s in enumerate(lane_offsets):
         line = LineString(
             [
                 (s * v[0] - extent * u[0], s * v[1] - extent * u[1]),
@@ -99,11 +239,22 @@ def generate_robot_coverage(
             if clipped.geom_type == "LineString"
             else list(getattr(clipped, "geoms", []))
         )
+        lane_parts = 0
         for part in parts:
             if part.geom_type == "LineString" and part.length > 0.1:
                 ends = [tuple(part.coords[0]), tuple(part.coords[-1])]
                 ends.sort(key=lambda p: p[0] * u[0] + p[1] * u[1])
+                row_line = LineString(ends)
+                if any(wall.intersects(row_line) for wall in crop_wall_buffers):
+                    raise ValueError(
+                        f"Navigation lane {i + 1} intersects crop wall clearance."
+                    )
                 rows.append(ends)
+                lane_parts += 1
+        if row_anchor_xy is not None and lane_count is not None and lane_parts == 0:
+            raise ValueError(
+                f"Anchored navigation lane {i + 1} misses the working area."
+            )
     if not rows:
         raise ValueError("No usable crop rows remain.")
     minx, miny, maxx, maxy = field.bounds
@@ -169,6 +320,7 @@ def generate_robot_coverage(
         start = (*a, yaw)
         if poses:
             previous = poses[-1][:3]
+            blocked_by_crop_wall = False
             if robot.kind == "ackermann":
                 candidates = sorted(
                     dubins_words(previous, start, robot.minimum_radius_m),
@@ -198,9 +350,16 @@ def generate_robot_coverage(
                     # Check the sampled centreline with a two-sagitta tolerance
                     # around that boundary, then check the entire chord envelope
                     # against the robot-clearance inset.
+                    clearance_path = chord_path.buffer(sagitta)
                     if headland.buffer(2 * sagitta + 1e-8).covers(
                         chord_path
-                    ) and allowed.covers(chord_path.buffer(sagitta)):
+                    ) and allowed.covers(clearance_path):
+                        if any(
+                            wall.intersects(clearance_path)
+                            for wall in crop_wall_buffers
+                        ):
+                            blocked_by_crop_wall = True
+                            continue
                         connection = sampled
                         distance = sum(lengths) * robot.minimum_radius_m
                         break
@@ -208,11 +367,25 @@ def generate_robot_coverage(
                 word = "pivot"
                 connection = pivot_connection(previous, start, spacing)
                 distance = math.dist(previous[:2], start[:2])
-                if not checked_headland.covers(
-                    LineString([p[:2] for p in connection])
+                connection_line = LineString([p[:2] for p in connection])
+                if not checked_headland.covers(connection_line):
+                    connection = None
+                elif any(
+                    wall.intersects(connection_line) for wall in crop_wall_buffers
                 ):
                     connection = None
+                    blocked_by_crop_wall = True
+                    detour = _pivot_around_wall_end(
+                        previous, start, spacing, checked_headland, crop_wall_buffers
+                    )
+                    if detour is not None:
+                        connection, distance = detour
             if connection is None:
+                if blocked_by_crop_wall:
+                    raise ValueError(
+                        f"No checked {robot.kind} turn avoids crop wall clearance "
+                        f"before row {i + 1}. No route exported."
+                    )
                 raise ValueError(
                     f"No checked {robot.kind} turn fits before row {i + 1}. Increase headland, change direction/spacing, or reduce robot radius. No route exported."
                 )
@@ -248,17 +421,26 @@ def generate_robot_coverage(
     sampling_difference = ideal_route_length - polyline_length
     waypoints = []
     for i, (x, y, yaw, phase) in enumerate(poses):
-        lat, lon = xy_to_ll(x, y, *origin)
         rotate = i > 0 and math.dist((x, y), poses[i - 1][:2]) < 1e-8
+        yaw_norm = normalize_angle(yaw)
+        qx, qy, qz, qw = yaw_to_quaternion(yaw_norm)
         waypoints.append(
             {
-                "latitude": lat,
-                "longitude": lon,
-                "yaw": normalize_angle(yaw),
+                "sequence": i,
+                "x_m": float(x),
+                "y_m": float(y),
+                "yaw_rad": float(yaw_norm),
+                "qx": float(qx),
+                "qy": float(qy),
+                "qz": float(qz),
+                "qw": float(qw),
                 "action": "rotate" if rotate else "drive",
                 "phase": phase,
             }
         )
+    route_geom = LineString([(w["x_m"], w["y_m"]) for w in waypoints]) if len(waypoints) >= 2 else Point(waypoints[0]["x_m"], waypoints[0]["y_m"])
+    wall_clearances_m = [float(wall.distance(route_geom)) for wall in crop_wall_lines]
+    minimum_wall_clearance_m = min(wall_clearances_m) if wall_clearances_m else None
     metrics = {
         "area_m2": field.area,
         "working_area_m2": work.area,
@@ -273,28 +455,32 @@ def generate_robot_coverage(
         "turn_sample_spacing_m": spacing,
         "row_direction_deg": row_direction_deg % 180,
         "start_corner": start_corner,
+        "row_anchor_xy": list(row_anchor_xy) if row_anchor_xy is not None else None,
+        "lane_count": lane_count,
+        "crop_wall_count": len(crop_wall_lines),
+        "minimum_wall_clearance_m": minimum_wall_clearance_m,
     }
-
-    def ll_line(points):
-        return [list(xy_to_ll(*p[:2], *origin)) for p in points]
-
     return {
+        "frame_id": frame_id.strip(),
+        "gnss_used": False,
         "waypoints": waypoints,
         "rows": len(rows),
-        "polygon": vertices,
-        "row_paths": [ll_line(r) for r in rows],
-        "headland_paths": [
+        "polygon_xy": [[float(x), float(y)] for x, y in xy],
+        "row_paths_xy": [[[float(p[0]), float(p[1])] for p in r] for r in rows],
+        "headland_paths_xy": [
             [
-                [w["latitude"], w["longitude"]]
+                [w["x_m"], w["y_m"]]
                 for w in waypoints[m["from_index"] : m["to_index"] + 1]
             ]
             for m in maneuvers
         ],
-        "working_polygon": ll_line(work.exterior.coords),
+        "working_polygon_xy": [[float(x), float(y)] for x, y in work.exterior.coords],
+        "crop_walls_xy": [[[float(p[0]), float(p[1])] for p in wall.coords] for wall in crop_wall_lines],
+        "wall_clearances_m": wall_clearances_m,
+        "minimum_wall_clearance_m": minimum_wall_clearance_m,
         "maneuvers": maneuvers,
         "metrics": metrics,
         "robot": robot.metadata(),
-        "origin_wgs84": origin,
         "distance_m": metrics["total_route_length_m"],
         "message": f"Generated {len(rows)} rows with {robot.kind} headland turns.",
         "details": [
@@ -308,6 +494,123 @@ def generate_robot_coverage(
     }
 
 
+def generate_robot_coverage(
+    vertices,
+    row_spacing_m=0.75,
+    point_spacing_m=1.0,
+    row_direction_deg=None,
+    start_corner="nw",
+    robot=None,
+    row_anchor=None,
+    lane_count=None,
+    crop_walls=None,
+):
+    robot = _validate_common_options(
+        row_spacing_m=row_spacing_m,
+        point_spacing_m=point_spacing_m,
+        lane_count=lane_count,
+        row_anchor=row_anchor,
+        start_corner=start_corner,
+        robot=robot,
+    )
+    if not 3 <= len(vertices) <= 500:
+        raise ValueError("Supply 3–500 field vertices.")
+    if any(not _is_wgs84_point(point) for point in vertices):
+        raise ValueError("Invalid WGS84 latitude/longitude pair.")
+    if row_anchor is not None and not _is_wgs84_point(row_anchor):
+        raise ValueError("Row anchor must be a WGS84 [latitude, longitude] point.")
+    if crop_walls is None:
+        crop_walls = []
+    if not isinstance(crop_walls, (list, tuple)) or len(crop_walls) > 500:
+        raise ValueError("Crop walls must be a list of at most 500 polylines.")
+    for wall in crop_walls:
+        if (
+            not isinstance(wall, (list, tuple))
+            or not 2 <= len(wall) <= 500
+            or any(not _is_wgs84_point(point) for point in wall)
+        ):
+            raise ValueError(
+                "Each crop wall must be a polyline of 2–500 WGS84 coordinate pairs."
+            )
+
+    origin = local_origin(vertices)
+    vertices_xy = [ll_to_xy(*p, *origin) for p in vertices]
+    row_anchor_xy = ll_to_xy(*row_anchor, *origin) if row_anchor is not None else None
+    crop_walls_xy = [
+        [ll_to_xy(*point, *origin) for point in wall]
+        for wall in crop_walls
+    ]
+    local_plan = generate_local_robot_coverage(
+        vertices_xy=vertices_xy,
+        row_spacing_m=row_spacing_m,
+        point_spacing_m=point_spacing_m,
+        row_direction_deg=row_direction_deg,
+        start_corner=start_corner,
+        robot=robot,
+        row_anchor_xy=row_anchor_xy,
+        lane_count=lane_count,
+        crop_walls_xy=crop_walls_xy,
+        frame_id="local_enu",
+    )
+
+    waypoints = []
+    for w in local_plan["waypoints"]:
+        lat, lon = xy_to_ll(w["x_m"], w["y_m"], *origin)
+        waypoints.append(
+            {
+                "latitude": lat,
+                "longitude": lon,
+                "yaw": w["yaw_rad"],
+                "action": w["action"],
+                "phase": w["phase"],
+            }
+        )
+
+    def ll_line(points):
+        return [list(xy_to_ll(*p[:2], *origin)) for p in points]
+
+    local_metrics = local_plan["metrics"]
+    metrics = {
+        "area_m2": local_metrics["area_m2"],
+        "working_area_m2": local_metrics["working_area_m2"],
+        "coverage_rows": local_metrics["coverage_rows"],
+        "waypoints": local_metrics["waypoints"],
+        "total_route_length_m": local_metrics["total_route_length_m"],
+        "waypoint_polyline_length_m": local_metrics["waypoint_polyline_length_m"],
+        "curve_sampling_difference_m": local_metrics["curve_sampling_difference_m"],
+        "average_row_length_m": local_metrics["average_row_length_m"],
+        "row_spacing_m": local_metrics["row_spacing_m"],
+        "waypoint_spacing_m": local_metrics["waypoint_spacing_m"],
+        "turn_sample_spacing_m": local_metrics["turn_sample_spacing_m"],
+        "row_direction_deg": local_metrics["row_direction_deg"],
+        "start_corner": local_metrics["start_corner"],
+        "row_anchor": list(row_anchor) if row_anchor is not None else None,
+        "lane_count": local_metrics["lane_count"],
+        "crop_wall_count": local_metrics["crop_wall_count"],
+    }
+    return {
+        "waypoints": waypoints,
+        "rows": local_plan["rows"],
+        "polygon": vertices,
+        "row_paths": [ll_line(r) for r in local_plan["row_paths_xy"]],
+        "headland_paths": [
+            [
+                [w["latitude"], w["longitude"]]
+                for w in waypoints[m["from_index"] : m["to_index"] + 1]
+            ]
+            for m in local_plan["maneuvers"]
+        ],
+        "working_polygon": ll_line(local_plan["working_polygon_xy"]),
+        "maneuvers": local_plan["maneuvers"],
+        "metrics": metrics,
+        "robot": local_plan["robot"],
+        "origin_wgs84": origin,
+        "distance_m": local_plan["distance_m"],
+        "message": local_plan["message"],
+        "details": local_plan["details"],
+    }
+
+
 def coverage_request(payload):
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object.")
@@ -318,9 +621,36 @@ def coverage_request(payload):
         "row_direction_deg",
         "start_corner",
         "robot",
+        "row_anchor",
+        "lane_count",
+        "crop_walls",
     }
     if set(payload) - allowed or "vertices" not in payload:
         raise ValueError("Supply vertices and supported coverage parameters only.")
     values = dict(payload)
-    values["robot"] = RobotProfile(**values.get("robot", {}))
+    values["robot"] = RobotProfile(**(values.get("robot") or {}))
     return generate_robot_coverage(**values)
+
+
+def local_coverage_request(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object.")
+    allowed = {
+        "vertices_xy",
+        "row_spacing_m",
+        "point_spacing_m",
+        "row_direction_deg",
+        "start_corner",
+        "robot",
+        "row_anchor_xy",
+        "lane_count",
+        "crop_walls_xy",
+        "frame_id",
+    }
+    if set(payload) - allowed or "vertices_xy" not in payload:
+        raise ValueError(
+            "Supply vertices_xy and supported local coverage parameters only."
+        )
+    values = dict(payload)
+    values["robot"] = RobotProfile(**(values.get("robot") or {}))
+    return generate_local_robot_coverage(**values)

@@ -1,0 +1,87 @@
+{
+  "scenario_metadata": {
+    "field_length_m": 16.0,
+    "field_width_m": 6.0,
+    "physical_end_headland_m": 3.0,
+    "crop_wall_count": 3,
+    "crop_wall_length_m": 10.0,
+    "crop_wall_thickness_m": 0.05,
+    "crop_wall_centerline_offsets_field_y_m": [
+      1.0,
+      0.0,
+      -1.0
+    ],
+    "row_spacing_m": 1.0,
+    "interior_navigation_lane_count": 2,
+    "wildboar_width_m_approx": 0.35,
+    "robot_clearance_assumption": "Illustrative only: replace with a measured complete-footprint envelope plus wall half-thickness and selected position/safety margins."
+  },
+  "planner_request": {
+    "vertices": [
+      [
+        42.599972993641,
+        -5.570097480251
+      ],
+      [
+        42.599972993641,
+        -5.569902519749
+      ],
+      [
+        42.600027006359,
+        -5.569902519749
+      ],
+      [
+        42.600027006359,
+        -5.570097480251
+      ]
+    ],
+    "row_spacing_m": 1.0,
+    "point_spacing_m": 1.0,
+    "row_direction_deg": 90.0,
+    "start_corner": "nw",
+    "row_anchor": [
+      42.60000450106,
+      -5.57
+    ],
+    "lane_count": 2,
+    "crop_walls": [
+      [
+        [
+          42.60000900212,
+          -5.570060925157
+        ],
+        [
+          42.60000900212,
+          -5.569939074843
+        ]
+      ],
+      [
+        [
+          42.6,
+          -5.570060925157
+        ],
+        [
+          42.6,
+          -5.569939074843
+        ]
+      ],
+      [
+        [
+          42.59999099788,
+          -5.570060925157
+        ],
+        [
+          42.59999099788,
+          -5.569939074843
+        ]
+      ]
+    ],
+    "robot": {
+      "kind": "differential",
+      "clearance_m": 0.4,
+      "headland_m": 2.0,
+      "wheelbase_m": 1.0,
+      "max_steering_deg": 35.0
+    }
+  }
+}
