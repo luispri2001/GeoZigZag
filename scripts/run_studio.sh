@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the offline-planning research application from any working directory.
+# Launch GeoZigZag Studio from any working directory.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

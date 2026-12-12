@@ -1,4 +1,0 @@
--r requirements.txt
-# Parse exported YAML in the offline test suite.
-PyYAML>=6,<7
-pytest>=7,<9

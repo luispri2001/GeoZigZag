@@ -1328,7 +1328,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--config", type=Path,
-        default=Path(__file__).resolve().parents[1] / "configs/phase2_nominal_mvp.json",
+        default=Path(__file__).resolve().parents[1] / "configs/phase2_wildboar2_survey.json",
     )
     parser.add_argument(
         "--out", type=Path,

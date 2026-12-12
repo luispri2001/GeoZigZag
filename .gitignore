@@ -10,9 +10,8 @@ __pycache__/
 .ruff_cache/
 *.log
 
-# Generated routes
-outputs/**
-!outputs/.gitkeep
+# Generated routes and application outputs
+/outputs/
 
 # Downloaded geospatial caches
 web/osm_semantic_cache/
