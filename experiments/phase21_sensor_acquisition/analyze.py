@@ -27,6 +27,7 @@ def extract(path):
     geom = read(plan / "field_geometry.json")
     mission = read(plan / "mission_candidate.json")
     exp = read(plan / "experimental_mission_candidate.json")
+    parameters = read(plan / "parameter_summary.json")
     timing = (path / "time.txt").read_text() if (path / "time.txt").exists() else ""
 
     def measure(label, converter=float):
@@ -43,6 +44,9 @@ def extract(path):
         "geometry_status": geom.get("status"), "experimental_status": exp.get("status"),
         "waypoints": mission.get("waypoint_count"), "clearance_m": mission.get("minimum_wall_clearance_m"),
         "execution_authorized": mission.get("execution_authorized"),
+        "raw_candidate_wall_count": parameters.get("raw_candidate_wall_count"),
+        "experimental_waypoints": exp.get("waypoint_count"),
+        "experimental_clearance_m": exp.get("minimum_wall_clearance_m"),
         "seconds": measure("Elapsed (wall clock) time (h:mm:ss or m:ss)", elapsed),
         "cpu_user_s": measure("User time (seconds)"),
         "cpu_system_s": measure("System time (seconds)"),
@@ -201,7 +205,7 @@ def pareto(rows, root):
         if not all(r["status"] == PASS and all(r.get(k) is not None for k in limits)
                    and r.get("db_bytes") and r.get("seconds") for r in primary):
             continue
-        score = max(r[k] / limit for r in primary for k, limit in limits.items())
+        score = max(round(r[k] / limit, 12) for r in primary for k, limit in limits.items())
         summary.append({"variant": variant, "total_primary_db_bytes": sum(r["db_bytes"] for r in primary),
                         "total_primary_wall_s": sum(r["seconds"] for r in primary),
                         "worst_normalized_geometric_deviation": score})
