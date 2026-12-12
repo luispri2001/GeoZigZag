@@ -1,250 +1,172 @@
-# GeoZigZag Studio — research milestone
+# GeoZigZag Studio
 
-A local web application for agricultural field coverage and geographic mission
-planning. Draw a field on the map, configure rows and robot kinematics, preview
-the route, and download waypoints and plan metadata. The research pipeline turns
-recorded RGB-D, pose and optional GNSS evidence into editable field coverage.
+GeoZigZag Studio is a local web application for planning agricultural field
+coverage and geographic missions. Draw a field or reconstruct one from an
+existing RGB-D recording, review the geometry and vehicle clearance, and export
+a plan for offline use.
 
-- **Geographic planning** provides map-based mission routing and manual coverage.
-- **Phase 2** connects Gazebo experiments, offline field reconstruction,
-  localization source arbitration and operator-reviewed coverage.
-- **Phase 2.1** reduces replay cost while preserving the Phase 2 outputs on the
-  archived regression cases.
+![Mission Route workspace showing a geographic plan](docs/images/studio-mission-route.png)
 
-This milestone supports offline research and plan export. Vehicle execution and
-field navigation validation are outside this release.
-[Research milestones and evidence](docs/research_release.md)
+![Coverage workspace showing field rows and headland turns](docs/images/studio-coverage.png)
 
-## Install and run
+## Install and start
 
-Requires Python 3.10 or newer.
+The standard web installation needs Python 3.10 or later, pip, Git, and a
+modern browser. On systems that package Python's virtual environment support
+separately, install it before running these commands.
 
 ```bash
-git clone --branch v0.2.0-research https://github.com/luispri2001/GeoZigZag.git
+git clone --branch main https://github.com/luispri2001/GeoZigZag.git
 cd GeoZigZag
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m geozigzag
+python -m geozigzag --host 127.0.0.1
 ```
 
-Open [localhost:8000](http://localhost:8000/). The server prints the actual port
-and tries the next one if the default is busy. `make serve` is equivalent.
-Do not use `file://` or a standalone static server: coverage and geospatial
-features require the included Python APIs.
+Open [Studio on localhost](http://127.0.0.1:8000/). Use the port printed by
+the server if 8000 is occupied. Start the Python server from the repository root
+so the browser and the local APIs are available together.
+
+The web installation supports manual planning, browsing server-side recording
+metadata, and reviewing existing survey runs. Creating a new reconstruction
+requires the [optional ROS runtime](#optional-ros-2-runtime-for-reconstruction).
+Maps and uncached data from external services require network access.
+
+## Mission Route
+
+1. Open **Mission route**. Find a place by name or enter decimal coordinates as
+   `latitude, longitude`.
+2. Add ordered targets from the waypoint drawer or directly on the map.
+3. Choose direct interpolation, local costmap A*, or the optional OSRM service.
+   Local A* can account for mapped buildings, water and vegetation, manual
+   semantic zones, and DEM slope. Review the layers and any service errors.
+4. Generate the route, inspect it on the map, then download the plan.
+
+Mission Route is for geographic route preparation. Use **Coverage** for turns
+constrained by the selected vehicle model.
+
+## Coverage
+
+1. Select **Coverage → Manual configuration**. Draw a field polygon or load
+   the built-in geometric demo.
+2. Enter bearing, row and waypoint spacing, start corner, and headland inset.
+   Choose differential, skid-steer, or Ackermann and supply the clearance and
+   steering parameters for the vehicle and implement.
+3. Generate the route. Inspect the work rows and turns before exporting. A
+   field that cannot accommodate a checked turn can require a larger headland,
+   a different row layout, or a correction to the field boundary.
+
+Use **Import rosbag** for semi-automatic coverage. You can start with partial
+observations and complete missing parameters during review. A boundary edited
+by the operator can extend the planned area beyond the observed rows.
+[Headland and clearance reference](docs/robot_headlands.md)
+
+## Optional ROS 2 runtime for reconstruction
+
+Use ROS 2 Humble and its system Python on Ubuntu 22.04. Install the Humble ROS
+base, ROS Python rosbag reader, SQLite storage plugin and standard message
+packages using the [official Humble installation guide](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html).
+With the ROS apt repository configured:
 
 ```bash
-python -m geozigzag --port 8080 --no-auto-port
-python -m geozigzag --help
-```
-
-Runtime dependencies include Shapely (field geometry), Pillow (DEM tiles),
-pyproj (Catastro coordinate transforms) and PyYAML (read-only rosbag metadata
-catalogue). Leaflet and map imagery load from public
-services. Uncached elevation, Catastro, OSM and optional OSRM requests require
-internet access; downloaded geospatial responses are cached locally.
-
-## Map navigation
-
-Use **Find a place** on the map to search by locality or postal code. Select
-a result to center the map, or enter decimal coordinates as `latitude, longitude`
-(for example, `42.93932, -6.31943`). **Fit map** returns to the planned field or
-mission. Coordinate entry does not make a geocoding request.
-
-Name lookup uses [GeoNames](https://www.geonames.org/) data through the
-[Open-Meteo Geocoding API](https://open-meteo.com/en/docs/geocoding-api) and
-requires internet access. The public API is available for
-[non-commercial use](https://open-meteo.com/en/terms).
-
-## Field coverage
-
-Open [Coverage](http://localhost:8000/?mode=coverage), draw a rectangle or polygon,
-then configure row spacing, waypoint spacing, bearing and start corner.
-
-The **Robot & headland turns** panel supports:
-
-- **Differential drive:** stop, rotate in place, move to the next row, rotate.
-- **Skid-steer / tracked:** the same ideal geometry; soil slip is not modelled.
-- **Ackermann:** forward Dubins turns; minimum radius comes from wheelbase and
-  maximum steering angle.
-
-Set the body clearance radius and headland inset. Clearance must enclose the
-complete robot and implement about the rotation centre, or rear axle for
-Ackermann. Press **Generate route**: working rows are green and turns orange.
-A turn that cannot fit inside the checked field/headland prevents export.
-Changing parameters invalidates downloads until regeneration.
-
-**Load reproducible field demo** provides a fixed geometric example. It is not a
-survey of real land use or obstacles at those coordinates. The same planner is
-available from the command line:
-
-```bash
-python -m geozigzag.coverage_cli
-python -m geozigzag.coverage_cli --robot differential
-python -m geozigzag.coverage_cli --config configs/robot_coverage_demo.json
-```
-
-Each run creates a new timestamped directory under `outputs/`. `--out outputs/my-new-run` selects an explicit directory; existing directories are
-rejected to prevent overwriting results.
-
-See [robot headland planning](docs/robot_headlands.md) for parameters, geometry,
-actions and limitations.
-
-## Phase 2 field survey
-
-Open **Coverage** and choose **Import rosbag**. Validate a server-side recording,
-process it, or open a saved run. Reconstruction compares EKF/TF, wheel and ZED
-odometry where available. With a valid GNSS alignment the map shows WGS84
-coordinates. Otherwise the application uses local metric XY.
-
-Review observed, inferred and configured values before export. The map and
-coordinate editor support correcting field vertices and the row anchor.
-A reviewed boundary can extend coverage beyond the surveyed rows. The
-planner checks lane and turn clearance and abstains when it cannot produce
-a supported plan.
-
-### Install the survey runtime
-
-Use ROS 2 Humble with the system-compatible Python interpreter and a virtual
-environment that can import the ROS Python packages:
-
-```bash
+sudo apt install ros-humble-ros-base ros-humble-rosbag2-py ros-humble-rosbag2-storage-default-plugins ros-humble-tf2-ros
 source /opt/ros/humble/setup.bash
 /usr/bin/python3 -m venv --system-site-packages .venv-survey
 source .venv-survey/bin/activate
 python -m pip install -r requirements-survey.txt
 python -c 'import rosbag2_py, rclpy, tf2_ros, cv2, scipy'
-GEOZIGZAG_BAG_ROOT=/path/to/recordings bash scripts/run_research_studio.sh
+GEOZIGZAG_BAG_ROOT=/absolute/path/to/recordings bash scripts/run_research_studio.sh
 ```
 
-Install the Humble SQLite rosbag storage plugin and standard message packages
-if missing. Source an overlay with the recording's matching `ublox_msgs` types
-to use full receiver telemetry. The optional GeoTIFF dependency is in
-`requirements-dem.txt`. A web-only installation can use `requirements.txt`
-and review saved results without ROS.
+The optional launcher opens [Studio on port 8788](http://127.0.0.1:8788/).
+The bag root must contain completed ROS 2 SQLite recordings with
+`metadata.yaml` and their referenced `.db3` files. It is a path on the
+computer running Studio. The launcher writes jobs and runs under
+`$GEOZIGZAG_STATE_ROOT`, which defaults to the `research-release` directory
+under the Studio Phase 2 data root. See the [survey workflow](docs/phase2/web_workflow.md)
+for paths, command-line use, and error recovery.
 
-The launcher defaults to [localhost:8788](http://127.0.0.1:8788/). Its data
-root defaults to `~/.local/share/geozigzag/phase2` when `XDG_DATA_HOME`
-is unset. It stores launches under `research-release/runs` and
-`research-release/jobs`. Set `GEOZIGZAG_PHASE2_ROOT`,
-`GEOZIGZAG_STATE_ROOT`, `GEOZIGZAG_BAG_ROOT`, `GEOZIGZAG_PORT`,
-or `GEOZIGZAG_PYTHON` to configure the launch. The module also accepts
-repeated `--phase2-bag-root` arguments.
+### Recording inputs
 
-### ROS inputs and offline replay
+Studio's bundled browser reconstruction profile uses the following Wildboar 2
+topic names. Preserve their timing, camera calibration, and transform frames.
 
-| Role | Wildboar 2 survey topics |
+| Role | Topics |
 |---|---|
-| Required image and calibration pairs | `/wildboar2/zed/rgb/color/rect/image`, `/wildboar2/zed/depth/depth_registered`, and their RGB and depth `camera_info` streams |
+| Required RGB-D and calibration | `/wildboar2/zed/rgb/color/rect/image`, `/wildboar2/zed/rgb/color/rect/camera_info`, `/wildboar2/zed/depth/depth_registered`, `/wildboar2/zed/depth/camera_info` |
 | Required pose and extrinsics | `/wildboar2/odom`, `/tf_static`, and `/tf` for the configured primary TF source |
-| Recommended for source arbitration | `/wildboar2/wheel/odometry`, `/wildboar2/zed/odom`, `/wildboar2/imu` |
-| Recommended for geographic operation | `/wildboar2/fix`, `/wildboar2/navpvt`, the antenna transform and configured GNSS diagnostics |
+| Recommended for localization comparison | `/wildboar2/wheel/odometry`, `/wildboar2/zed/odom`, and `/wildboar2/imu` |
+| Recommended for geographic operation | `/wildboar2/fix`, `/wildboar2/navpvt`, the antenna transform to `base_link`, and configured GNSS diagnostics |
 
-Use a closed SQLite rosbag directory whose metadata names the verified database.
-For a source or output elsewhere, pass paths explicitly:
+Source the overlay that supplies the matching `ublox_msgs` types when using
+receiver telemetry recorded with those types. Inspect the
+[profile](configs/phase2_wildboar2_survey.json) for exact topics, frames and
+sensor tolerances.
 
-```bash
-python -m geozigzag.phase2_pipeline --config configs/phase2_wildboar2_survey.json \
-  --bag /path/to/recording --out /path/to/new-run --gnss-mode auto
-```
+### From recording to plan
 
-Use `--gnss-mode disable` for local metric reconstruction. The [survey pipeline
-reference](docs/phase2/wildboar2_real_survey_pipeline.md) documents exact topic
-names and frame contracts. The [web workflow](docs/phase2/web_workflow.md)
-documents parameter editing, API routes and exports.
+1. Open **Coverage → Import rosbag**, choose a recording and validate it.
+2. Start processing or open a saved run. Reconstruction compares the available
+   primary EKF/TF, ZED and wheel odometry sources. Studio restores active job
+   status after a browser refresh.
+3. Inspect the observations and review the field geometry. Enter missing values,
+   edit the working boundary and anchor as needed, and confirm assumptions such
+   as inferred ends and headland space.
+4. Select **Generate mission**. Review the lane and turn clearance checks,
+   then export the plan if generation succeeds.
 
-## Mission routing
+A valid GNSS alignment places the metric reconstruction on the WGS84 map.
+When localization cannot establish geographic alignment, Studio shows the
+geometry in local metric XY. You can also load a local geometry JSON in
+Coverage and explicitly review it before generating a plan.
 
-The normal URL opens **Mission route**, with local semantic A* and the real DEM.
-Use the waypoint drawer or click the map to add ordered targets. Strategies are
-Direct interpolation, Local costmap A*, and optional OSRM paths.
+## Mission exports
 
-Local A* downloads a bounded corridor of public semantic data before generation.
-Spanish Cadastre supplies buildings where available; OSM adds buildings, water,
-forest and scrub. Buildings/water are blocked, forest/scrub add traversal cost,
-and DEM slope adds cost or blocks steep cells. Manual semantic zones are also
-supported. Missing mandatory data or invalid obstacle clearance produces a
-visible error. DEM failures never silently substitute synthetic or flat terrain.
+| Workflow | Formats |
+|---|---|
+| Geographic Mission Route and manual Coverage | CSV, YAML, Plan JSON, ArduPilot `.waypoints` |
+| Coverage from a reconstruction or local geometry | Mission JSON and waypoint CSV, with frame and review information |
+| Coverage CLI | Plan and request JSON, CSV, YAML, GeoJSON and ArduPilot `.waypoints` |
 
-This is geographic route preparation. Mission paths do not enforce the robot
-headland kinematics used in Coverage.
-
-### Elevation inputs
-
-The default real DEM uses public AWS Terrarium tiles, cached under
-`data/dem_cache/`. Alternative inputs:
-
-```bash
-# GeoTIFF support is optional.
-python -m pip install -r requirements-dem.txt
-python -m geozigzag --dem-geotiff /path/to/elevation.tif
-
-# Existing raw Terrain-RGB tiles with metadata.json and dem/.
-python -m geozigzag --terrain-world /path/to/terrain-directory
-```
-
-`--no-dem` disables server elevation; also select **Off** in the UI to plan
-without it. `--no-catastro` is available for locations outside its coverage or
-explicit diagnostics. Catastro caches use `data/catastro_cache/`, and OSM caches
-use `web/osm_semantic_cache/`. Caches and route outputs are not committed.
-
-## Exports
-
-Web downloads: CSV, YAML, Mission Planner/ArduPilot `.waypoints` and Plan JSON.
-Coverage CLI also exports GeoJSON and `.waypoints`.
-Coordinates are WGS84 latitude/longitude; yaw is in radians counterclockwise
-from east. Quaternions use the same planar ENU orientation.
-
-Coverage exports retain `action` (`drive` or `rotate`) and `phase` (`row` or
-`headland`). A stationary rotation intentionally repeats a position with a new
-yaw. Consumers must stop and execute that action rather than deduplicating it.
-The ArduPilot WPL export is a position-only mission at 0 m relative altitude:
-it removes consecutive duplicate positions and does not encode yaw or stationary
-`rotate` actions. ArduPilot's vehicle controller therefore determines how turns
-are driven. Plan JSON includes robot settings, route geometry and metrics. Survey exports carry their frame, provenance and execution-authorization
-metadata. The simulated pilot controller is documented separately.
-
-See [obstacle evaluation](docs/obstacle_evaluation.md) for the current planner
-scope and why obstacle count alone cannot define an optimality threshold.
-
-## Tests
-
-```bash
-python -m pip install -r requirements-dev.txt
-make test
-make test-integration
-```
-
-Tests cover coverage kinematics, containment, exports, DEM decoding, Catastro,
-OSM parsing/caches, web contracts, API/CLI consistency and output protection.
-Core planner and web API tests use fixtures. ROS-enabled survey tests require
-the survey dependencies. The optional GeoTIFF test needs rasterio. Legacy pilot
-replay tests that depend on external datasets document their inputs in the
-[research release guide](docs/research_release.md).
+Mission JSON and CSV keep frame and provenance information where supported.
+For local survey exports, coordinates are in metres. Geographic waypoints use
+WGS84. Coverage action-aware exports distinguish driving from stationary
+rotation. ArduPilot WPL contains positions at zero relative altitude and
+omits stationary rotations and headings.
 
 ## Repository layout
 
-```text
-web/                  Browser application and planning workspaces
-geozigzag/            Web APIs, routing, coverage, reconstruction and GNSS
-geozigzag/field_survey/  RGB-D observations and field geometry
-configs/              Demo, recorded-survey and historical simulation profiles
-scripts/              Studio launcher, offline replay and evaluation
-ros2/                 Gazebo package and simulation support
-tests/                Unit, HTTP/CLI and browser regression suites
-docs/                 Architecture, workflows, contracts and evidence index
-outputs/ and data/    Local route output and geospatial caches
-```
+| Path | Contents |
+|---|---|
+| `web/` | Browser interface, map tools and workflow state |
+| `geozigzag/` | Web APIs, coverage, geographic services, RGB-D geometry and GNSS alignment |
+| `configs/` | Recorded-survey profile, demo and planner compatibility fixtures |
+| `scripts/` | Optional ROS-enabled launch and offline reconstruction entry points |
+| `tests/` | Application, planner and browser regression tests |
+| `docs/` | User workflows, architecture and planning contracts |
 
-[Architecture and coordinates](docs/architecture.md)
+For developer setup, simulation and reproducibility, see the
+[research branch](https://github.com/luispri2001/GeoZigZag/tree/develop).
 
 ## Troubleshooting
 
-- **API unavailable:** start `python -m geozigzag` from the repository root and
-  use the port printed by the server.
-- **No turn fits:** increase headland, change row direction/spacing, or review
-  the vehicle dimensions and steering limits.
-- **DEM/semantic request fails:** check connectivity and the visible error.
-  Cached areas can be reused; uncached public data needs a working service.
-- **Stale downloads:** regenerate after changing the field, robot or routing
-  parameters.
+| Symptom | Check |
+|---|---|
+| Page loads but APIs fail | Run the Python server from the repository root. Open its printed localhost URL. |
+| Recording is missing or invalid | Set the allowed bag root, close the recording, and check its metadata and database files. |
+| Job reports a missing ROS import or topic | Source Humble and the required overlays in the launch shell. Verify the imports and the recording's topic names. |
+| Lane count extends beyond the working area | Check lane count, spacing, anchor and boundary together. Widen the boundary only where the physical field supports the added work. |
+| No checked turn fits | Verify clearance, steering limits, headland space and inferred row ends. Edit the parameters or boundary and regenerate. |
+| Downloads are unavailable after editing | Regenerate the plan using the revised inputs. |
+| Map, terrain or semantic data is unavailable | Check connectivity and provider errors. For planning without terrain, select **Off** and start the server with `--no-dem` if needed. |
+
+## Current limits
+
+Studio prepares offline plans. It does not command a robot or verify that the
+physical field is safe to traverse. Reconstruction assumes a dominant family of
+approximately parallel rows. Partial surveys, RTK outages and disagreement
+between odometry sources can limit what the application can infer. Review
+inferred field extent and turn clearance on site. External maps can omit real
+obstacles, and cached data can be out of date. Studio is intended for local use
+and has no hosted authentication.

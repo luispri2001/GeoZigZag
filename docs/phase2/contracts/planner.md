@@ -328,36 +328,14 @@ nonzero polylines of valid WGS84 points. The planner limits generated rows to
 2,000 and route waypoints to 100,000. Python callers receive the corresponding
 `ValueError` or `TypeError` instead of an HTTP response.
 
-## Gazebo compatibility status and integration risks
+## Reference geometry checks
 
-The contract was checked against Agent 3's baseline, `rotated` (35° yaw), and
-`narrow` (0.75 m spacing) scenario definitions and the pure-Python scenario
-transform. Added unit tests reproduce those local field geometries without
-launching ROS or Gazebo:
+The reference fixture and contract tests cover ENU-to-WGS84 conversion, lane
+ordering, slope-free local geometry, and crop-wall clearance. Provide the
+transformed field polygon, global row bearing, first lane-center anchor in
+positive-normal order, measured spacing and lane count, crop-wall centerlines,
+and the clearance for the vehicle footprint and measurement uncertainty.
+Retain planner errors as infeasibility evidence. A failed clearance check
+does not yield a partial route.
 
-- Baseline `heading_deg: 0` maps to planner bearing `90°`; its lane anchor is
-  the northern of the two interior lanes and lane count advances south.
-- Rotated `heading_deg: 35` maps to planner bearing `55°`; field corners,
-  walls, and anchor must all be transformed to WGS84 consistently.
-- The 0.75 m variant aligns when the anchor is recentered at half spacing and
-  the configured effective clearance is below 0.375 m. A 0.4 m clearance
-  intersects a lane's wall buffer and is rejected.
-- The physical 3 m end headlands cannot be copied directly to the planner's
-  `headland_m`, because that parameter insets all sides. The reference fixture
-  uses a documented 2 m planner inset; an exact anisotropic headland model is
-  still missing.
-- Crop walls are collision guards, not a route-around representation. Any
-  headland turn that crosses a wall buffer is rejected; no detour is searched.
-
-The scenario generator's `build_ground_truth` output was also converted into
-planner requests and checked for `baseline`, `rotated`, and `narrow`; it
-produced two lanes for each with the stated heading and clearance settings.
-The Gazebo world and sensors were not launched, so this verifies the shared
-configured geometry and coordinate transform, not live simulator behavior.
-
-The perception agent should therefore provide the transformed field polygon,
-measured global row bearing, first lane-center anchor in positive-normal
-order, measured lane spacing/count, complete crop-wall centerline polylines,
-and a footprint/uncertainty-derived `clearance_m`. It should treat a planner
-400 response as a route infeasibility result and retain the error for
-diagnostics rather than exporting a partial route.
+The research branch keeps the [simulation package and its compatibility tests](https://github.com/luispri2001/GeoZigZag/tree/develop/ros2/geozigzag_gazebo).

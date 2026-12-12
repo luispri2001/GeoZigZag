@@ -14,6 +14,10 @@ Browser: field / robot / mission targets / semantic zones
                        +-- GET /api/catastro/buildings: Spanish Cadastre
                        +-- GET /api/dem/status and /api/dem/grid: elevation
     |
+    +-- Import rosbag --> recording validation and persistent replay jobs
+    |                     RGB-D geometry and GNSS/odometry source arbitration
+    |                     operator review --> POST /api/phase2/plan
+    |
     +-- Preview and CSV / YAML / ArduPilot WPL / Plan JSON download
 ```
 
@@ -27,6 +31,14 @@ Python implementation of browser mission routing.
 Terrarium, optional GeoTIFF and raw Terrain-RGB data. `web_server.py` bounds
 public queries, parses/clips semantic polygons and manages on-demand caches.
 No fixed-area preload step is needed to start the application.
+
+The web server can inspect recording metadata and open saved survey artifacts
+with the ordinary web dependencies. New reconstruction jobs run in a
+ROS-enabled Python process. The survey pipeline uses measured RGB-D, pose and
+calibration data to propose field geometry and retain its provenance. Reviewed
+values and boundaries are passed to the existing planner on a planning copy.
+This preserves the original measurements and estimates. See the
+[survey workflow](phase2/web_workflow.md) for recording inputs and review.
 
 ## Coordinates and route contract
 

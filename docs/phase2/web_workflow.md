@@ -1,50 +1,28 @@
-# Phase 2 Web Workflow
+# Studio field survey workflow
 
-## Start the release candidate
-
-The unified planner runs manual geographic planning and Phase 2 rosbag review
-in the same workspace. The backend is pinned to
-`93347f74bbfedc5b770944182ab45bb0ca88b1d4`
-(`phase2-wildboar2-robust-estimation-2026-12-10`).
-
-Run from the root of `phase2/release-candidate` on the operator computer.
+Install the [optional ROS runtime](../../README.md#optional-ros-2-runtime-for-reconstruction)
+to process new recordings. From the repository root, with the survey environment active:
 
 ```bash
-source /opt/ros/humble/setup.bash
-export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=93
-phase2="$HOME/.local/share/geozigzag/phase2"
-mkdir -p "$phase2/web_release_candidate"
-python3 -m geozigzag.web_server \
-  --host 127.0.0.1 --port 8786 --no-auto-port \
-  --phase2-bag-root "$phase2/rosbags/wildboar2" \
-  --phase2-runs-dir "$phase2/artifacts" \
-  --phase2-jobs-dir "$phase2/web_release_candidate"
+export GEOZIGZAG_BAG_ROOT=/absolute/path/to/recordings
+bash scripts/run_research_studio.sh
 ```
 
-Open [GeoZigZag Studio](http://127.0.0.1:8786/web/index.html).
-The job manager adds fresh runs under `artifacts/browser-imports` and keeps job
-metadata under the selected job directory. Existing run folders are read in
-place. For a test with no DEM or Cadastre requests, add
-`--no-dem --no-catastro` and use the query string `?terrain=off`.
-The Leaflet assets and basemap use existing external providers.
+Open [Studio on localhost](http://127.0.0.1:8788/) and select **Coverage**.
+The launcher binds to loopback. Stable Studio uses closed recordings and
+existing survey artifacts.
 
-### Manual acceptance check
+| Setting | Purpose |
+|---|---|
+| `GEOZIGZAG_BAG_ROOT` | Allowlisted server directory containing recording folders |
+| `GEOZIGZAG_STATE_ROOT` | Parent of `runs/` and `jobs/` and defaults to `research-release` under the Phase 2 data root |
+| `GEOZIGZAG_PHASE2_ROOT` | Data root and defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/geozigzag/phase2` |
+| `GEOZIGZAG_PORT` | Loopback port and defaults to 8788 |
+| `GEOZIGZAG_PYTHON` | Python executable and defaults to `python3` from the active environment |
 
-1. Choose **Manual configuration**. Draw a field or load the coverage demo.
-   Change row spacing, generate the route, and export a plan. The manual
-   mission tools remain available in the **Mission route** tab.
-2. Choose **Import rosbag**. Validate Roundtrip 1 (`125159`) and start
-   processing. Refresh while it runs and check that the stage and elapsed time
-   resume. The completed run should show the EKF selection, three walls, two
-   lanes, and the 71-waypoint proposal on the geographic map.
-3. Review the inferred row ends on the map. Edit or confirm headland clearance
-   using independently available information. Click **Generate mission** and
-   export JSON and CSV. JSON retains the metric frame and the WGS84 positions.
-   Geographic CSV labels its coordinates WGS84. Both are offline exports.
-4. Load the Roundtrip 1 `local_only` run and confirm the local metric display.
-   Open Full 2 and confirm the localization abstention and blocked generation.
-   Switch to **Manual configuration** and confirm the manual field and route are
-   still available.
+The module takes repeated `--phase2-bag-root` arguments and can be pointed to a
+saved run collection using `--phase2-runs-dir`. New web replays are placed under
+that directory in `browser-imports/`, so choose a writable location for new jobs.
 
 ## Rosbag import and processing
 
@@ -61,7 +39,7 @@ The Leaflet assets and basemap use existing external providers.
    an argument list, and `shell=False`. Each job gets a unique output folder at
    `<phase2-runs-dir>/browser-imports/job_<job_id>`.
 4. The job continues if the browser refreshes or closes. On reopening the
-   Field survey workspace, the UI recovers active jobs from the server. It
+   Coverage workspace, the UI recovers active jobs from the server. It
    reports the actual stage, elapsed time, bounded log tail and errors; it does
    not synthesize a percentage. Cancellation requests a graceful interrupt and
    retains partial artifacts. If the web server restarts during a job, its
@@ -122,7 +100,7 @@ explicit review. The standalone request sends `local_geometry_confirmed: true`
 and exports the operator acknowledgement with the offline plan. Geographic
 metadata in a standalone local upload is ignored.
 
-The UI uses the [backend handoff contract](contracts/WEB_UI_BACKEND_HANDOFF.md) and these web acquisition routes:
+The UI uses these web acquisition routes:
 
 - `GET /api/phase2/recordings` and `POST /api/phase2/recordings/validate` for
   server-rooted, read-only catalog and integrity checks.
@@ -134,67 +112,16 @@ The UI uses the [backend handoff contract](contracts/WEB_UI_BACKEND_HANDOFF.md) 
 - `parameter_review` on `/api/phase2/plan` for six-value validation,
   confirmation, and planning-copy adaptation. The optional `confirmations` object records explicit acknowledgements of non-scalar items such as `row_endpoints`.
 
-No perception, odometry, wall association, geometric estimation, or planner
-algorithm was changed for this frontend integration.
+## Command-line replay
 
-## Historical Segment A and B review
-
-The following existing artifacts were loaded through the browser against the
-stable baseline. Their source bags and run folders were read only; neither bag
-was reprocessed for this review.
-
-| Segment | Existing result | Browser review |
-|---|---|---|
-| `segment_a_pre_spin_0_116s_wall_assoc_fix` | `ABSTAINED_SPACING_INCONSISTENT`; 7 wall candidates and 6 irregular navigable gaps; experimental proposal with 3 assumptions (101 waypoints, 33.42 m, minimum clearance 0.400 m) | Partial geometry and proposal are visible. The proposal is explicitly unvalidated; the automatic planner remains abstained. |
-| `segment_b_post_restart_174_211s_wall_assoc_fix` | `PLAN_READY_EXECUTION_DISABLED`; 2 walls, 1 navigable lane; accepted route with 25 waypoints, 11.68 m and minimum clearance 0.513 m | Accepted route is visible with execution disabled; the separate experimental alternative can also be inspected. Replanning returned `PLANNED` with GNSS and execution authorization false. |
-
-These are real experimental artifacts, not simulated measurements. Screenshots
-are in [`screenshots/phase2-survey-web/`](screenshots/phase2-survey-web/).
-`segment-a.png` and `segment-b.png` show the real run data. Filenames ending in
-`-fixture.png` are captured by deterministic browser tests with mocked API
-responses; they document loading, processing, review, and export states.
-
-## Tests and screenshots
-
-The Python integration tests cover the recording catalog, read-only validation,
-job lifecycle/API, parameter review, and existing server/planner contracts:
+Run from the root using the survey environment. The output path must be new.
 
 ```bash
-python3 -m pytest \
-  tests/test_phase2_recordings.py \
-  tests/test_phase2_jobs.py \
-  tests/test_phase2_local_planner_web.py \
-  tests/test_phase2_contract.py \
-  tests/test_web_server.py -q
+python -m geozigzag.phase2_pipeline --config configs/phase2_wildboar2_survey.json \
+  --bag /absolute/path/to/recording --out /absolute/path/to/new-run --gnss-mode auto
 ```
 
-Browser tests need Node.js 18 or newer, Playwright, and a Chrome/Chromium
-executable. Set `NODE_PATH` and `CHROME_PATH` to the local installations if they
-are not discoverable by Node/Playwright:
-
-```bash
-STUDIO_URL=http://127.0.0.1:8000/web/index.html \
-CHROME_PATH=/usr/bin/google-chrome \
-node --test tests/browser/phase2.cjs
-
-STUDIO_URL=http://127.0.0.1:8000/web/index.html \
-CHROME_PATH=/usr/bin/google-chrome \
-node --test tests/browser/studio.cjs
-```
-
-The opt-in `tests/browser/phase2-real.cjs` suite reads the ROBUST artifacts and starts a fresh offline Roundtrip 1 reconstruction through the web UI.
-
-The Phase 1 browser suite covers both geographic modes at 1440, 1024, 768, 390,
-and 320 px widths. Screenshot capture can be enabled by setting
-`SCREENSHOT_DIR` to a directory under `docs/phase2/screenshots/phase2-survey-web/`.
-
-## Integrating backend estimator changes
-
-Start integration from the consolidated `phase2/reusable-pipeline` baseline and
-carry the isolated `phase2/survey-web` frontend/integration changes forward.
-Preserve the run, parameter-summary, asset, and route field names in the handoff
-contract. Additive backend fields are safe for the UI; changes to mandatory
-parameter meanings, units, provenance, automatic-acceptance status, or abstention
-semantics need a coordinated contract update. Keep estimator and planner
-algorithm changes in the backend workstream, then rerun the documented API,
-browser, and real-artifact reviews against the combined branch.
+Use `--gnss-mode disable` to reconstruct in local metric coordinates. Inspect
+the [survey profile](../../configs/phase2_wildboar2_survey.json) for input names
+and synchronization tolerances. The [planning contract](contracts/planner.md)
+describes the separate coverage API and its geometry conventions.
