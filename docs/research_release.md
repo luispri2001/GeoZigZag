@@ -17,7 +17,7 @@ revision. Numerical evidence below identifies the commit actually measured.
 
 ## Archived Git references
 
-The active branches are `main` for the stable implementation and `develop` for future development. Archived experiment links resolve through annotated tags.
+The active branches are `main` for stable Studio and `develop` for the full research environment. The [branch workflow](../README.md#branch-workflow) describes how to promote validated changes. Archived experiment links resolve through annotated tags.
 
 | Former branch | Exact revision | Archival tag | Purpose |
 |---|---|---|---|
@@ -40,7 +40,7 @@ results and reproducibility bundles are indexed in the [scientific release archi
 
 ## Reproduce
 
-Use the [README](../README.md) to install and launch. The optimization bundle
+Use the [developer guide](../README.md#development-setup) to install and launch. The optimization bundle
 specifies the exact baseline, candidate and source bag hashes used by the
 benchmark. Use those revisions for the archived comparison. This consolidation
 changes the survey configuration's default filesystem paths to home-relative

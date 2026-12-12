@@ -1,5 +1,7 @@
 # GeoZigZag Studio Phase 2 Web Workflow Implementation Plan
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Deliver a browser-only Phase 2 rosbag-to-mission workflow in GeoZigZag Studio while preserving Phase 1 geographic planning.

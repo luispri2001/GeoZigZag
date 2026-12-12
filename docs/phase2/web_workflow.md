@@ -1,32 +1,20 @@
 # Phase 2 Web Workflow
 
-## Start the release candidate
+## Start Studio for development
 
-The unified planner runs manual geographic planning and Phase 2 rosbag review
-in the same workspace. The backend is pinned to
-`93347f74bbfedc5b770944182ab45bb0ca88b1d4`
-(`phase2-wildboar2-robust-estimation-2026-12-10`).
+Use the [development setup](../../README.md#development-setup) to activate the
+survey runtime and start the server with a local bag root and an isolated
+writable run directory. Open [Studio](http://127.0.0.1:8788/) and select
+**Coverage**. Existing run folders are read in place. Fresh browser runs are
+written below `browser-imports` in the configured run directory.
 
-Run from the root of `phase2/release-candidate` on the operator computer.
+For a test with no DEM or Cadastre requests, pass `--no-dem --no-catastro`
+to the launcher and open `?terrain=off`. Public Leaflet assets and basemaps
+can still use external services.
 
-```bash
-source /opt/ros/humble/setup.bash
-export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=93
-phase2="$HOME/.local/share/geozigzag/phase2"
-mkdir -p "$phase2/web_release_candidate"
-python3 -m geozigzag.web_server \
-  --host 127.0.0.1 --port 8786 --no-auto-port \
-  --phase2-bag-root "$phase2/rosbags/wildboar2" \
-  --phase2-runs-dir "$phase2/artifacts" \
-  --phase2-jobs-dir "$phase2/web_release_candidate"
-```
-
-Open [GeoZigZag Studio](http://127.0.0.1:8786/web/index.html).
-The job manager adds fresh runs under `artifacts/browser-imports` and keeps job
-metadata under the selected job directory. Existing run folders are read in
-place. For a test with no DEM or Cadastre requests, add
-`--no-dem --no-catastro` and use the query string `?terrain=off`.
-The Leaflet assets and basemap use existing external providers.
+The acceptance check below describes the archived release-candidate evidence.
+Its options and numerical expectations depend on the exact bag and run
+artifacts indexed in the [research release](../research_release.md).
 
 ### Manual acceptance check
 
@@ -190,11 +178,7 @@ and 320 px widths. Screenshot capture can be enabled by setting
 
 ## Integrating backend estimator changes
 
-Start integration from the consolidated `phase2/reusable-pipeline` baseline and
-carry the isolated `phase2/survey-web` frontend/integration changes forward.
-Preserve the run, parameter-summary, asset, and route field names in the handoff
-contract. Additive backend fields are safe for the UI; changes to mandatory
-parameter meanings, units, provenance, automatic-acceptance status, or abstention
-semantics need a coordinated contract update. Keep estimator and planner
-algorithm changes in the backend workstream, then rerun the documented API,
-browser, and real-artifact reviews against the combined branch.
+Follow the [branch workflow](../../README.md#branch-workflow). Revalidate
+recording, job, planning and export contracts before promoting an estimator
+change to stable Studio. The archived backend baseline corresponds to
+`phase2-wildboar2-robust-estimation-2026-12-10`.

@@ -1,5 +1,7 @@
 # Phase 2 Geometry Reconstruction and Planner Integration Plan
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 > **For agentic workers:** Follow the task ownership, dependencies, and acceptance gates below. Keep implementation changes in the assigned isolated worktrees; the orchestrator owns shared coordination documents.
 
 **Goal:** Reconstruct defensible local-metric field geometry from RGB-D, Odom, and TF evidence, integrate it with GeoZigZag, generate a mission, and validate/execute that mission in isolated Gazebo.

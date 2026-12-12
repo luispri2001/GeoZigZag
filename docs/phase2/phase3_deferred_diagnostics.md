@@ -1,7 +1,9 @@
 # Phase 3 Deferred Diagnostics & Excluded Stale Artifacts
 
+> Historical diagnostics. Local paths and worktree states below describe the laboratory at the time of those experiments.
+
 Date: 2026-12-09
-Branch: `phase2/reusable-pipeline`
+Former integration branch: archived as `phase2-wildboar2-robust-estimation-2026-12-10`.
 
 This document preserves diagnostic findings explicitly parked outside the active Phase 2 scope (reconstruction → automatic parameter extraction → GeoZigZag planner integration → visualization).
 

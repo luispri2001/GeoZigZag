@@ -1,8 +1,10 @@
 # GeoZigZag Studio Phase 2 Web Workflow Design
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 Date: 2026-12-10
-Branch: `phase2/survey-web`
-Baseline: `phase2/reusable-pipeline` at `ed2dd2d82c1c9c0c5abdae38f0f3a692e11afbe6`
+Archived integration: `archive/phase2/survey-web`
+Baseline: `ed2dd2d82c1c9c0c5abdae38f0f3a692e11afbe6` (tag `phase2-wildboar2-experimental-baseline-2026-12-10`)
 
 ## Intent
 

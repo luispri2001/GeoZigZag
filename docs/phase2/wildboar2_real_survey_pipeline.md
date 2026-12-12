@@ -1,7 +1,9 @@
 # GeoZigZag Phase 2 — Real Wildboar 2 (Jabalí 2) Field Survey Pipeline
 
+> Field survey experiment record. The [developer guide](../../README.md#development-setup) describes the current environment.
+
 Date: 2026-12-10
-Branch: `phase2/reusable-pipeline`
+Experiment source: `phase2-wildboar2-robust-estimation-2026-12-10` is the permanent tag for the former integration branch.
 Baseline Tag: `phase2-wildboar2-experimental-baseline-2026-12-10` (`73a40dd` algorithm baseline + consolidation docs)
 Worktree: `/home/robotica/.codex/worktrees/phase2-sensorless-execution/GeoZigZag`
 

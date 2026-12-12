@@ -1,5 +1,7 @@
 # Plan: Sensorless Mission Execution
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 1. Add a regression test asserting that the disabled-camera description removes
    camera/depth sensors but preserves the robot frames, drive, IMU and GNSS.
 2. Run the new test and confirm it fails against the current overlay.

@@ -1,5 +1,7 @@
 # GeoZigZag Studio — Unified Manual and Automatic Planning Design
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 ## Intent
 
 GeoZigZag Studio must retain the original map-centered manual planner while making Phase 2 rosbag estimation another source of field parameters in the same planning workspace. Operators need to define a field and plan without a rosbag, review and correct automatic estimates, and regenerate a mission without leaving the shared planning interface.

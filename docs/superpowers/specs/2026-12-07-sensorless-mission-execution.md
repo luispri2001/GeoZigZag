@@ -1,5 +1,7 @@
 # Sensorless Mission Execution
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 ## Context
 
 The Phase 2 RGB-D survey bag has already been acquired. Mission execution needs

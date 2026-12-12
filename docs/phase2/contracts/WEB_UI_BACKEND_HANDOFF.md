@@ -1,8 +1,10 @@
 # GeoZigZag Phase 2 — Backend & Perception to Web UI Handoff (Codex Frontend Contract)
 
+> Historical integration handoff. Current development starts with the [developer guide](../../../README.md).
+
 Date: 2026-12-10  
 Release launch and acceptance instructions: [Phase 2 Web Workflow](../web_workflow.md).
-Branch: `phase2/reusable-pipeline`  
+Archived integration baseline: `phase2-wildboar2-robust-estimation-2026-12-10`
 Baseline Tag: `phase2-wildboar2-experimental-baseline-2026-12-10`  
 Worktree: `/home/robotica/.codex/worktrees/phase2-sensorless-execution/GeoZigZag`  
 Artifacts root: `/home/robotica/.local/share/geozigzag/phase2/artifacts`  
@@ -12,7 +14,7 @@ Verified suites: `278` general/pipeline tests OK + `44` ROS 2 Gazebo package tes
 
 ## 1. Ownership Split
 
-- **Backend / Offline Perception / Odometry / Planner (consolidated on `phase2/reusable-pipeline`):** rosbag validation, variable `CameraInfo` association, `/tf` vs `/tf_static` conflict resolution, odometry validity & segmentation, 3-odometry comparison, geometrically coherent orientation-family scoring (`37ea151`), frame-deduplicated 1D KDE physical wall association with irregular-spacing preservation (`73a40dd`), autonomous parameter summary/completion, and HTTP API data exposure (`geozigzag/phase2_web_api.py`, `geozigzag/web_server.py`).
+- **Backend / Offline Perception / Odometry / Planner (archived at `phase2-wildboar2-robust-estimation-2026-12-10`):** rosbag validation, variable `CameraInfo` association, `/tf` vs `/tf_static` conflict resolution, odometry validity & segmentation, 3-odometry comparison, geometrically coherent orientation-family scoring (`37ea151`), frame-deduplicated 1D KDE physical wall association with irregular-spacing preservation (`73a40dd`), autonomous parameter summary/completion, and HTTP API data exposure (`geozigzag/phase2_web_api.py`, `geozigzag/web_server.py`).
 - **Frontend (`Codex` scope, `web/`):** rosbag selection UI, offline processing trigger UI (when wired), interactive parameter review/editing table (`detected` / `inferred` / `assumed` / `manual` / `missing` / `configured`), confirmation gating, and local-metric mission visualization. No `web/` files were modified in the consolidation updates (`c758d3c`–`73a40dd`).
 
 ---
@@ -137,7 +139,7 @@ Additional planner/robot settings included with `mandatory: false`, `final_prove
 | `POST /api/phase2/plan` | JSON `{run_id?, geometry_model?, config?, overrides?, parameter_review?}` (`overrides` allowed: `row_direction_deg`, `row_spacing_m`, `clearance_m`, `headland_m`, `point_spacing_m`, `lateral_field_margin_m`, `wheelbase_m`, `max_steering_deg`, `robot_kind`, `start_corner`) | `200`: `{gnss_used, physical_robot_accessed: false, execution_authorized: false, status ("PLANNED" \| "ABSTAINED_CLEARANCE_UNSAFE" \| "ABSTAINED_PLANNER_INFEASIBLE"), geometry_model, mission_candidate, parameters_by_status, geographic_planner_request?, geographic_planner_response?}` (populations include `excluded_obstacle_structures` clearance checks and updated `manual_confirmation_required` / `requires_operator_confirmation`; populates WGS84 `waypoints_wgs84`, `row_paths_wgs84`, and `excluded_obstacle_structures_wgs84` whenever `geometry_model.geographic_reference.valid` is true, or preserves local-only `gnss_used: false`); `400` bad input/missing geometry; `404` unknown `run_id` |
 | `POST /api/coverage/local` | JSON `{vertices_xy, row_spacing_m, point_spacing_m, row_direction_deg?, start_corner?, row_anchor_xy?, lane_count?, crop_walls_xy?, frame_id?, robot?}` | `200`: direct local metric plan (`frame_id: "odom"`, `gnss_used: false`, `waypoints[]`, `row_paths_xy[]`, `headland_paths_xy[]`, `minimum_wall_clearance_m`); `400` validation/infeasibility error |
 
-### Additive Web Acquisition and Job Routes (`phase2/survey-web`)
+### Additive Web Acquisition and Job Routes (archived at `archive/phase2/survey-web`)
 
 These routes are owned by `geozigzag/phase2_recordings.py`, `geozigzag/phase2_jobs.py`, and `geozigzag/web_server.py`. They accept opaque IDs only. Filesystem paths and shell fragments are never accepted from the browser.
 
@@ -187,9 +189,9 @@ The backend contract above (`run_id` artifacts + `parameter_summary.json` + oper
 
 ---
 
-## 8. Recommended Starting Point & Verification Runs for Codex
+## 8. Historical starting point and verification runs
 
-- **Git starting point:** branch from `phase2/reusable-pipeline` at tag `phase2-wildboar2-experimental-baseline-2026-12-10`. Do **not** merge into `main` or modify perception/planning modules without coordinating contract changes.
+- **Git starting point:** the original handoff used `phase2-wildboar2-experimental-baseline-2026-12-10`. Current development follows the [branch workflow](../../../README.md#branch-workflow).
 - **Launch local web backend against recorded Wildboar 2 artifacts:**
   ```bash
   python3 -m geozigzag.web_server --phase2-runs-dir ~/.local/share/geozigzag/phase2/artifacts

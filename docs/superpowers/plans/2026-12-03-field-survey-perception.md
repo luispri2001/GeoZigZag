@@ -1,5 +1,7 @@
 # GeoZigZag Field Survey Perception Implementation Plan
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build a ROS-independent geometric core that estimates three parallel wall rows from noisy RGB-D-derived ENU segments and emits a measured-lane planner payload.

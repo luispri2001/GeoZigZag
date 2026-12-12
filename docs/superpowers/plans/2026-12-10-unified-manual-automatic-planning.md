@@ -1,5 +1,7 @@
 # GeoZigZag Studio — Unified Planning Implementation Plan
 
+> Historical planning record. Use the [developer guide](../../../README.md) for current setup and Git workflow.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Keep the original map-based manual planner while making rosbag estimation another source for the same editable mission-planning workspace.
