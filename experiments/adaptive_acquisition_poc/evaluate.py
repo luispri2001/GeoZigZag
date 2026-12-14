@@ -415,8 +415,8 @@ def make_report(output_dir: Path, payload: dict[str, Any]) -> None:
         "",
         "This small-fixture trace shows the estimates available when each status was emitted. Rows after an experimental stop are not evaluated for that fixture.",
         "",
-        "| Recording | Prefix (requested / actual) | RGB-D pairs | Geometry | Walls / gaps | Direction | Spacing | Anchor in local odom | Supported span | Status |",
-        "|---|---:|---:|---|---:|---:|---:|---:|---:|---|",
+        "| Recording | Prefix (requested / actual) | RGB-D pairs | Geometry | Walls / gaps | Direction | Direction uncertainty | Spacing | Spacing MAD | Anchor in local odom | Supported span | Status |",
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ])
     for case in payload["recordings"]:
         item = next(
@@ -426,7 +426,11 @@ def make_report(output_dir: Path, payload: dict[str, Any]) -> None:
         for stage in item["decision_trace"]:
             requested = "complete" if stage["kind"] == "complete" else f"{stage['requested_budget']:g} / {stage['actual_distance_m']:.2f} m"
             direction = "—" if stage["row_direction_deg"] is None else f"{stage['row_direction_deg']:.1f}°"
+            direction_uncertainty = stage["direction_uncertainty_deg_descriptive"]
+            direction_uncertainty_text = "—" if direction_uncertainty is None else f"{direction_uncertainty:.2f}°"
             spacing = "—" if stage["row_spacing_m"] is None else f"{stage['row_spacing_m']:.3f} m"
+            spacing_mad = stage["spacing_mad_m_descriptive"]
+            spacing_mad_text = "—" if spacing_mad is None else f"{spacing_mad:.4f} m"
             anchor = stage["row_anchor_xy_odom_m"]
             anchor_text = "—" if anchor is None else f"({anchor[0]:.2f}, {anchor[1]:.2f}) m"
             span = stage["longest_contiguous_observed_span_m"]
@@ -434,17 +438,39 @@ def make_report(output_dir: Path, payload: dict[str, Any]) -> None:
             lines.append(
                 f"| {case['recording']} | {requested} | {stage['rgbd_pairs']} | {stage['geometry_status']} | "
                 f"{stage['wall_count'] if stage['wall_count'] is not None else '—'} / {stage['supported_gap_count']} | "
-                f"{direction} | {spacing} | {anchor_text} | {span_text} | {stage['status']} |"
+                f"{direction} | {direction_uncertainty_text} | {spacing} | {spacing_mad_text} | "
+                f"{anchor_text} | {span_text} | {stage['status']} |"
             )
 
     continuing = [case for case in payload["recordings"] if case["status"] == "CONTINUE"]
-    lines.extend(["", "## Why the conservative case status remains CONTINUE", ""])
+    lines.extend([
+        "",
+        "The reported direction uncertainty and spacing MAD are descriptive estimator outputs. The stop heuristic logs them but does not apply additional uncertainty gates; low change between windows is not evidence that the estimate itself has low uncertainty.",
+        "",
+        "### Why the conservative case status remains CONTINUE",
+        "",
+        "| Recording | Fixture (m) | Continue reason |",
+        "|---|---:|---|",
+    ])
     for case in continuing:
         ongoing = [item for item in case["field_size_status"] if item["status"] == "CONTINUE"]
-        reasons = sorted({reason for item in ongoing for reason in item["reasons"]})
-        lines.append(f"- **{case['recording']}**: {case['status_reasons'][0]}")
-        for reason in reasons[:2]:
-            lines.append(f"  - {reason}")
+        for item in ongoing:
+            width = item["field_fixture_m"]["width"]
+            length = item["field_fixture_m"]["length"]
+            reasons = "; ".join(item["reasons"])
+            lines.append(f"| {case['recording']} | {width} × {length} | {reasons} |")
+        if case["recording"] == "Roundtrip 2":
+            representative = next(
+                item for item in case["field_size_status"]
+                if item["field_fixture_m"] == {"width": 8, "length": 12}
+            )
+            distance_windows = [stage for stage in representative["decision_trace"] if stage["kind"] == "distance"]
+            qualified_distance_windows = [stage for stage in distance_windows if stage["eligible_pattern_evidence"]]
+            if not qualified_distance_windows:
+                lines.extend([
+                    "",
+                    "Roundtrip 2 note: none of its distance prefixes had three-wall, two-gap eligible evidence; the 5 m estimator abstained on inconsistent spacing. The terminal complete recording supplies one eligible result, which is not enough to compare two successive changes.",
+                ])
 
     lines.extend([
         "",
