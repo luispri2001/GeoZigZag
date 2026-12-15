@@ -18,6 +18,20 @@ and capture timing may contribute. A trusted independent base and camera pose
 stream would be required to isolate localization from projection. Viewpoint
 diversity improves observability and cannot repair a frame error on its own.
 
+## Heading cross-check
+
+The transverse IMU heading changed by +90.26° nominal and +89.93° rotated.
+Encoder yaw changed by +145.96° and +149.45°, respectively. Complementary runs
+also had net yaw differences of −23.86° and −28.80°. These estimates share a
+simulator but come from different streams. The result is consistent with a
+turn-specific encoder localization error. It does not isolate a particular
+wheel model, identify the instantaneous yaw error during the L motion or
+explain the original straight-run bias. Blue curves are encoder tracks with
+spawn registration. They are not independent world trajectories. The
+strategy comparisons therefore describe the camera and current pose stack
+jointly. Validating the effect of viewpoint alone requires independent
+per-frame pose or a validated transform source for turning maneuvers.
+
 ## Budgeted evidence
 
 The 2 m checkpoint uses encoder travel and causal TF for geometry. Fixed-time

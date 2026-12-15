@@ -284,8 +284,18 @@ def score(dataset, source, ax):
             )
             if w["method"] == "full":
                 ax.plot(*route.xy, color="#812f59", ls="--", label="Candidate route")
+    field = box(
+        -cfg["field"]["length_m"] / 2,
+        -cfg["field"]["width_m"] / 2,
+        cfg["field"]["length_m"] / 2,
+        cfg["field"]["width_m"] / 2,
+    )
+    ax.plot(*field.exterior.xy, color="#777777", lw=0.6)
     ax.set(
-        title=source.name.replace("_", " "), xlim=(-8, 8), ylim=(-3, 3), aspect="equal"
+        title=source.name.replace("_", " "),
+        xlabel="Field x (m)",
+        ylabel="Field y (m)",
+        aspect="equal",
     )
     return rows
 
@@ -315,7 +325,18 @@ if __name__ == "__main__":
             for dataset, ax in zip(a.datasets, axes.flat)
             for row in score(dataset, a.out / dataset.name, ax)
         ]
-        axes.flat[0].legend(loc="lower right", fontsize=7)
+        from matplotlib.lines import Line2D
+
+        handles, labels = axes.flat[0].get_legend_handles_labels()
+        handles.extend(
+            [Line2D([], [], color="#387650"), Line2D([], [], color="#e99428")]
+        )
+        axes.flat[0].legend(
+            handles,
+            labels + ["Simulated crop", "Reconstructed walls"],
+            loc="lower right",
+            fontsize=7,
+        )
         fig.savefig(a.out / "trajectories.png", dpi=160)
         dump(a.out / "scores.json", rows)
         with (a.out / "scores.csv").open("w") as stream:

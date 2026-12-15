@@ -19,6 +19,9 @@ python3 -m experiments.phase26.viewpoints.analyze fit /tmp/new-analysis /tmp/new
 python3 -m experiments.phase26.viewpoints.analyze score /tmp/new-analysis /tmp/new-viewpoints/{nominal,holdout}_{longitudinal,transverse,elbow,complement}
 ```
 
+Use `python3 -m experiments.phase26.viewpoints.heading CASE_DIR...` for the
+post-hoc odometry versus IMU heading cross-check.
+
 For archived datasets concatenate each named ZIP's .p00, .p01, etc. in order
 and unzip into the corresponding case directory. Verify checksums first.
 Case coverage is a sampled lane-axis proxy. Clearance is path centreline to
