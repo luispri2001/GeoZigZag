@@ -1,0 +1,4 @@
+name: holdout
+seed: 19
+field: {heading_deg: 35.0}
+rows: {gap_m: 0.8, offset_m: 0.04}

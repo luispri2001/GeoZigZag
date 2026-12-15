@@ -1,0 +1,11 @@
+name: headland_return
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: front, duration_s: 1.0}
+  - {type: rotate_to, yaw_deg: 90.0, speed_rad_s: 0.65, timeout_s: 10.0}
+  - {type: drive_distance, distance_m: 1.5, speed_mps: 0.3, timeout_s: 10.0}
+  - {type: rotate_to, yaw_deg: -25.0, speed_rad_s: 0.65, timeout_s: 10.0}
+  - {type: observe, label: lateral, duration_s: 1.0}
+  - {type: rotate_to, yaw_deg: -90.0, speed_rad_s: 0.65, timeout_s: 10.0}
+  - {type: drive_distance, distance_m: 1.5, speed_mps: 0.3, timeout_s: 10.0}
+  - {type: observe, label: returned, duration_s: 1.0}

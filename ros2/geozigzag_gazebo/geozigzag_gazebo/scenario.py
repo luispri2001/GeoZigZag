@@ -56,11 +56,19 @@ class RowsConfig:
     spacing_m: float = 1.0
     height_m: float = 0.5
     thickness_m: float = 0.05
+    gap_m: float = 0.0
+    offset_m: float = 0.0
 
     def __post_init__(self) -> None:
         _check_integer("rows.count", self.count, 2)
         for dimension in ("length_m", "spacing_m", "height_m", "thickness_m"):
             _check_positive(f"rows.{dimension}", getattr(self, dimension))
+        _check_finite("rows.gap_m", self.gap_m)
+        _check_finite("rows.offset_m", self.offset_m)
+        if self.count < 3 and self.offset_m:
+            raise ValueError("An offset requires an interior row")
+        if not 0 <= self.gap_m < self.length_m or not abs(self.offset_m) < (self.spacing_m-self.thickness_m)/2:
+            raise ValueError("Invalid central gap or middle row offset")
         if self.thickness_m >= self.spacing_m:
             raise ValueError("rows.thickness_m must be less than rows.spacing_m")
 
@@ -230,7 +238,7 @@ def transform_field_pose(
 
 
 def _row_offsets(rows: RowsConfig) -> list[float]:
-    return [(index - (rows.count - 1) / 2) * rows.spacing_m for index in range(rows.count)]
+    return [(index - (rows.count - 1) / 2) * rows.spacing_m + (rows.offset_m if index == rows.count//2 else 0) for index in range(rows.count)]
 
 
 def _ground_truth_point(config: ScenarioConfig, x: float, y: float, z: float = 0.0) -> dict:
@@ -310,13 +318,16 @@ def build_ground_truth(config: ScenarioConfig) -> dict[str, object]:
         "yaw_rad": field_yaw,
         "azimuth_deg": (90.0 - config.field.heading_deg) % 360.0,
         "row_count": config.rows.count,
-        "free_corridor_width_m": config.rows.spacing_m - config.rows.thickness_m,
+        "free_corridor_width_m": config.rows.spacing_m - abs(config.rows.offset_m) - config.rows.thickness_m,
         "origin": asdict(config.origin),
         "field": {
             "length_m": config.field.length_m,
             "width_m": config.field.width_m,
             "corners": _rectangle(config, -half_length, half_length, half_width),
         },
+        "missing_sections": [{"row": config.rows.count//2+1,
+                              "field_x_m": [-config.rows.gap_m/2, config.rows.gap_m/2]}]
+                            if config.rows.gap_m else [],
         "walls": {
             "length_m": config.rows.length_m,
             "height_m": config.rows.height_m,
@@ -395,14 +406,15 @@ def render_world_sdf(config: ScenarioConfig) -> str:
     )
     rows = config.rows
     for index, y in enumerate(_row_offsets(rows), start=1):
-        east, north, yaw = transform_field_pose(config, 0.0, y, 0.0)
-        _add_box(
-            world,
-            f"crop_wall_{index}",
-            (east, north, rows.height_m / 2, 0.0, 0.0, yaw),
-            (rows.length_m, rows.thickness_m, rows.height_m),
-            "1.0 0.36 0.03 1",
-        )
+        gap = rows.gap_m if index == rows.count//2+1 else 0
+        length = (rows.length_m-gap)/2 if gap else rows.length_m
+        for sign in (-1, 1) if gap else (0,):
+            x = sign*(length+gap)/2
+            east, north, yaw = transform_field_pose(config, x, y, 0.0)
+            suffix = f"_{sign}" if gap else ""
+            _add_box(world, f"crop_wall_{index}{suffix}",
+                     (east, north, rows.height_m / 2, 0.0, 0.0, yaw),
+                     (length, rows.thickness_m, rows.height_m), "1.0 0.36 0.03 1")
     ET.indent(sdf, space="  ")
     return ET.tostring(sdf, encoding="unicode", xml_declaration=True) + "\n"
 

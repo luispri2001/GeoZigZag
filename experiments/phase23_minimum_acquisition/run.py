@@ -79,19 +79,18 @@ def earlier(entries, t, received):
     return None
 
 
-def build_index(db):
+def build_index(db, topics=TOPICS, body_edge=("odom", "base_footprint")):
     ids = dict(db.execute("select name,id from topics"))
 
     def messages(topic, query="data"):
         return db.execute(f"select id,timestamp,{query} from messages where topic_id=? order by timestamp,id",
-                          (ids[TOPICS[topic]],))
+                          (ids[topics[topic]],))
 
     images = {}
     for topic in ("rgb", "depth", "rgb_info", "depth_info"):
         rows = list(messages(topic, "substr(data,1,12)"))
         images[topic] = {cdr_stamp(raw): (ident, received) for ident, received, raw in rows}
         assert len(rows) == len(images[topic]), f"Duplicate stamp: {topic}"
-    body_edge = ("odom", "base_footprint")
     camera_edge = ("zed_camera_center", "zed_left_camera_frame")
     static = defaultdict(list)
     dynamic = defaultdict(list)
@@ -115,7 +114,9 @@ def build_index(db):
     return images, static, dynamic, imu
 
 
-def frame(db, t, captures, static, dynamic, imu):
+def frame(db, t, captures, static, dynamic, imu, *,
+          required_edges=("odom->base_footprint", "zed_camera_center->zed_left_camera_frame"),
+          compressed=False):
     start = time.perf_counter()
     # Pose cutoff uses only packet times associated with the exposure. Future
     # calibration arrival cannot expand the pose horizon.
@@ -139,8 +140,7 @@ def frame(db, t, captures, static, dynamic, imu):
             buf.set_transform_static(value[2], "causal-hold")
             dynamic_used["->".join(edge)] = list(value[:2])
     result["dynamic_samples_ns"] = dynamic_used
-    if "odom->base_footprint" not in dynamic_used or (
-            "zed_camera_center->zed_left_camera_frame" not in dynamic_used):
+    if not all(edge in dynamic_used for edge in required_edges):
         return finish("causal_pose_unavailable")
     body = buf.lookup_transform("odom", "base_link", Time())
     result["pose"] = dict(zip(("x_m", "y_m"), xy(body)))
@@ -168,7 +168,12 @@ def frame(db, t, captures, static, dynamic, imu):
         imu_tilt = tilt(rotation(msg) @ rotation(mount.transform).T)
     if max(body_tilt, imu_tilt or 0) > recon.MAX_ATTITUDE_TILT_DEG:
         return finish("attitude_rejected")
-    rgb = get("rgb", Image)
+    if compressed:
+        from sensor_msgs.msg import CompressedImage
+        from geozigzag.survey_images import raw_rgb
+        rgb = raw_rgb(get("rgb", CompressedImage))
+    else:
+        rgb = get("rgb", Image)
     depth = get("depth", Image)
     # The frozen extractor maps frame_index to a seed. Supplying the immutable
     # header stamp makes the stream independent of the retained indices.

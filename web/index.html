@@ -221,6 +221,21 @@
               <span id="phase2ValidateStatus" class="inline-status" role="status">Validation required before processing.</span>
             </div>
             <details class="previous-runs">
+              <summary>Acquisition review · experimental</summary>
+              <label for="shadowFile">Load a recorded or simulated survey trace (.trace.json)</label>
+              <input id="shadowFile" type="file" accept=".json">
+              <p id="shadowHealth" role="status"></p>
+              <div id="shadowReview" hidden>
+                <label for="shadowSize">Reference field · width × length</label>
+                <select id="shadowSize"></select>
+                <label for="shadowStage">Observation window</label>
+                <input type="range" min="0" step="1" id="shadowStage">
+                <p id="shadowEvidence"></p>
+                <strong id="shadowAdvice" aria-live="polite"></strong>
+                <p>Review only. Confirm the boundary, row ends and clear headlands before planning.</p>
+              </div>
+            </details>
+            <details class="previous-runs">
               <summary>Previously processed experiments</summary>
               <div class="field">
                 <label for="surveyRunSelect">Open a Phase 2 run</label>
@@ -614,6 +629,7 @@
 <script src="static/coordinate-editor.js"></script>
 <script src="static/phase2-survey.js"></script>
 <script src="static/phase2-workflow.js"></script>
+<script src="static/survey-shadow.js"></script>
 <script src="static/studio.js"></script>
 <script src="static/place-search.js"></script>
 </body>

@@ -331,6 +331,8 @@ def render_sample_rgbd_panels(
 
     reader = _open_reader()
     types = {item.name: item.type for item in reader.get_all_topics_and_types()}
+    from .survey_images import raw_rgb, select_rgb
+    rgb_topic = select_rgb(types, rgb_topic)
     if rgb_topic not in types or depth_topic not in types:
         return None
 
@@ -472,6 +474,7 @@ def render_sample_rgbd_panels(
     rows = []
     info_stamps = sorted(info_by_ns)
     for idx, t, r_msg, d_msg in pairs:
+        r_msg = raw_rgb(r_msg)
         enc = str(r_msg.encoding).lower()
         if enc in ("rgb8", "bgr8"):
             raw_img = np.frombuffer(r_msg.data, dtype=np.uint8).reshape(r_msg.height, r_msg.step)[:, :r_msg.width * 3].reshape(r_msg.height, r_msg.width, 3)

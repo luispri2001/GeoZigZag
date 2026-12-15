@@ -933,7 +933,9 @@ def main():
     # First offline pass: load only recorded TF and odometry into a local buffer.
     reader = make_reader(bag_storage_uri)
     topic_types = {item.name: item.type for item in reader.get_all_topics_and_types()}
-    required = [TF_STATIC_TOPIC, ODOM_TOPIC, RGB_INFO_TOPIC, DEPTH_INFO_TOPIC, RGB_TOPIC, DEPTH_TOPIC]
+    from geozigzag.survey_images import raw_rgb, select_rgb
+    rgb_topic = select_rgb(topic_types, RGB_TOPIC)
+    required = [TF_STATIC_TOPIC, ODOM_TOPIC, RGB_INFO_TOPIC, DEPTH_INFO_TOPIC, rgb_topic, DEPTH_TOPIC]
     if ODOM_SOURCE == "tf":
         required.insert(0, TF_TOPIC)
     for required_topic in required:
@@ -1215,8 +1217,8 @@ def main():
 
     # Second offline pass: pair only RGB/depth messages and process their recorded pixels.
     reader = make_reader(bag_storage_uri)
-    filter_reader_topics(reader, topic_types, [RGB_TOPIC, DEPTH_TOPIC])
-    rgb_type = get_message(topic_types[RGB_TOPIC])
+    filter_reader_topics(reader, topic_types, [rgb_topic, DEPTH_TOPIC])
+    rgb_type = get_message(topic_types[rgb_topic])
     depth_type = get_message(topic_types[DEPTH_TOPIC])
     pending = {}
     rgb_buffer = []
@@ -1424,8 +1426,8 @@ def main():
 
     while reader.has_next():
         topic, raw, bag_time = reader.read_next()
-        if topic == RGB_TOPIC:
-            msg = deserialize_message(raw, rgb_type)
+        if topic == rgb_topic:
+            msg = raw_rgb(deserialize_message(raw, rgb_type))
             idx = rgb_index
             rgb_index += 1
             t = header_ns(msg.header)
