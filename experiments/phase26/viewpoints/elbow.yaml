@@ -1,0 +1,9 @@
+name: elbow
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: initial, duration_s: 1.0}
+  - {type: rotate_to, yaw_deg: 90, speed_rad_s: 0.65, timeout_s: 13.0}
+  - {type: drive_distance, distance_m: 1, speed_mps: 0.35, timeout_s: 22.0}
+  - {type: rotate_to, yaw_deg: 0, speed_rad_s: 0.65, timeout_s: 13.0}
+  - {type: drive_distance, distance_m: 2.2, speed_mps: 0.35, timeout_s: 22.0}
+  - {type: observe, label: finish, duration_s: 1.0}

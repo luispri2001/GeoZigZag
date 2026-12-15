@@ -14,9 +14,17 @@ export AMENT_PREFIX_PATH="$HOME/easynav_sim_ws/install:/tmp/gzzbuild/install/geo
 export ROS_LOG_DIR="$2/log"
 mkdir -p "$ROS_LOG_DIR"
 case "$1" in
-launch) exec xvfb-run -a ros2 launch geozigzag_gazebo phase2.launch.py scenario:="$3" output_dir:="$2/world" ros_domain_id:=221 namespace:=wildboar_sim ;;
+launch)
+  display_runner=(xvfb-run -a)
+  if [[ -n "${DISPLAY:-}" ]]; then display_runner=(); fi
+  exec "${display_runner[@]}" ros2 launch geozigzag_gazebo phase2.launch.py scenario:="$3" output_dir:="$2/world" ros_domain_id:=221 namespace:=wildboar_sim ;;
 drive)
-  [[ "$(ros2 topic list --no-daemon | grep -Fx /wildboar_sim/odom)" == /wildboar_sim/odom ]]
+  found=false
+  for attempt in 1 2 3 4 5; do
+    if ros2 topic list --no-daemon | grep -Fx /wildboar_sim/odom; then found=true; break; fi
+    sleep 1
+  done
+  if [[ "$found" != true ]]; then echo "Missing isolated simulation odometry" >&2; exit 1; fi
   exec timeout -s INT 65 ros2 run geozigzag_gazebo observation_runner --ros-args -r __ns:=/wildboar_sim -p use_sim_time:=true -p profile_path:="$4" -p scenario_path:="$3" -p mapping_path:="$PWD/ros2/geozigzag_gazebo/config/mappings/simulation.yaml" -p initial_world_yaw_rad:="$5" ;;
 record) exec python3 -m experiments.phase26.session record "$2/bag" "${@:4}" ;;
 topics) exec ros2 topic list -t --no-daemon ;;

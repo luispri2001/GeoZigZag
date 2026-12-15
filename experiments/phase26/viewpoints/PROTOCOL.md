@@ -1,0 +1,7 @@
+# GZZ-P26-VIEWPOINTS
+
+Paired deterministic scene configurations, one recording per trajectory and scene. Nominal seed 7 and rotated/irregular seed 19 are development worlds already examined in PR #8. All start at the same field-local pose. Planned travel 3.2 m. Compare causal prefixes at 2 m, 10 s from first moving encoder sample and 80 paired frames after that sample, keeping the initial stationary evidence only for full and distance analyses. Acquired observations remain available through each cutoff only. Preserve shortfall if unavailable. Hold-out expansion requires repeatable improvement in both worlds and adequate route clearance.
+
+Hypothesis: cross-row views reduce lane phase ambiguity and increase the number of geometrically distinct gaps for equal budgets. Full-path evaluation uses independent simulated walls and lane axes with known spawn registration. Compare against original cumulative rule and separate blocks without changing thresholds. New guidance diagnoses missing types of evidence only. Keep route clearance (0.30 m) separate from the inherited synthetic transfer screen (0.20 m). Use absolute lane identity and distinguish whole-lane misassociation from phase error. Treat one run per cell, shared localization, ideal walls and differing camera rates as limitations.
+
+ROS localhost domain 221 and dedicated Gazebo port 11566. No physical network. Record native raw RGB and Float32 depth. Track recorder subscriptions, runner result, sensor rates, bags, simulator shutdown and processing overhead.
