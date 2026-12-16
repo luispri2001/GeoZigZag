@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GeoZigZag survey guidance for Neon",
+  "type": "object",
+  "required": ["schema_version", "kind", "shadow", "mission_approved", "status", "geometry_status", "reason", "evidence", "observation"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "kind": {"const": "geozigzag.survey_guidance"},
+    "shadow": {"const": true},
+    "mission_approved": {"const": false},
+    "status": {"enum": ["MORE_LONGITUDINAL_EVIDENCE", "REVIEW_MISSION_CONSTRAINTS", "CHECK_SENSOR_INPUTS", "REVIEW_GEOMETRIC_EVIDENCE"]},
+    "geometry_status": {"type": "string"},
+    "reason": {"type": ["string", "null"]},
+    "observation": {
+      "type": "object",
+      "required": ["view", "objective"],
+      "properties": {
+        "view": {"enum": ["along_row", null]},
+        "objective": {"type": "string"},
+        "operator_hint": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "valid_pairs": {"type": ["integer", "null"]},
+        "pairs": {"type": ["integer", "null"]},
+        "last_exposure_ns": {"type": ["integer", "null"]},
+        "common_span_m": {"type": ["number", "null"]},
+        "contiguous_span_m": {"type": ["number", "null"]},
+        "minimum_common_span_m": {"type": ["number", "null"]},
+        "minimum_contiguous_span_m": {"type": ["number", "null"]},
+        "common_span_deficit_m": {"type": ["number", "null"]},
+        "contiguous_span_deficit_m": {"type": ["number", "null"]},
+        "wall_support": {"type": "array", "items": {"type": "object"}},
+        "common_intervals_m": {"type": "array"},
+        "limiting_walls": {"type": "object"},
+        "rows": {"type": ["integer", "null"]}
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -163,6 +163,7 @@ class ObservationRunner(Node):
         if step.label is not None:
             event = observation_event(step.label, now_ns, self._topics, self._frames)
             self._event_pub.publish(String(data=event))
+            self.get_logger().info(f"Observation marker {now_ns} {step.label}")
         if step.done:
             self.get_logger().info("Observation profile completed")
             self.done = True
