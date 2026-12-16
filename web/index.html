@@ -26,6 +26,7 @@
     <main class="workspace" aria-label="Map and route">
       <div class="map-canvas" id="mapWorkspace" tabindex="-1">
         <div id="map" role="region" aria-label="Planning map"></div>
+        <div id="liveGeoBanner" class="live-map-banner hidden" role="status" aria-live="polite"></div>
         <p id="surveyGeoStatus" class="survey-geo-status hidden" role="status"></p>
         <div class="mapbar">
           <div class="layer-toggle" role="group" aria-label="Map view">
@@ -170,6 +171,7 @@
           <button id="surveyResetMetricBoundary" class="secondary hidden" type="button">Restore boundary</button>
           <span id="metricScaleLabel" class="metric-scale">Frame: odom</span>
         </div>
+        <div id="liveMetricBanner" class="live-metric-banner hidden" role="status" aria-live="polite"></div>
         <div class="metric-svg-wrap">
           <svg id="metricSvg" class="metric-svg" viewBox="0 0 800 520" role="img" aria-label="Top-down local metric field reconstruction and mission"></svg>
         </div>
@@ -196,7 +198,7 @@
           </div>
         </section>
         <div id="surveyPanel" class="hidden survey-workflow" aria-label="Field survey workflow">
-          <ol class="workflow-steps" aria-label="Field survey steps">
+          <ol id="phase2WorkflowRail" class="workflow-steps" aria-label="Field survey steps">
             <li class="active" data-workflow-step="source"><span>1</span><strong>Choose data</strong></li>
             <li data-workflow-step="process"><span>2</span><strong>Process</strong></li>
             <li data-workflow-step="review"><span>3</span><strong>Review parameters</strong></li>
@@ -211,6 +213,7 @@
               <button id="phase2QuickCapture" class="acquisition-card future" type="button" disabled title="Quick stationary multisensor capture is planned for a future release"><strong>Quick capture</strong><span>Coming later</span></button>
               <button id="phase2LiveSurvey" class="acquisition-card future" type="button" disabled title="Live manual survey recording is planned for a future release"><strong>Live survey</strong><span>Coming later</span></button>
             </div>
+            <div id="phase2ImportSourceBody">
             <div class="field spaced-field">
               <label for="phase2RecordingSelect">Available recordings</label>
               <select id="phase2RecordingSelect" aria-label="Available server recordings"><option value="">Loading recordings…</option></select>
@@ -220,7 +223,7 @@
               <button id="phase2ValidateRecordingBtn" class="secondary" type="button" disabled>Validate recording</button>
               <span id="phase2ValidateStatus" class="inline-status" role="status">Validation required before processing.</span>
             </div>
-            <details class="previous-runs">
+            <details class="shadow-review-details">
               <summary>Acquisition review · experimental</summary>
               <label for="shadowFile">Load a recorded or simulated survey trace (.trace.json)</label>
               <input id="shadowFile" type="file" accept=".json">
@@ -243,8 +246,112 @@
               </div>
               <button id="surveyRefreshBtn" class="secondary" type="button">Refresh experiments</button>
             </details>
+            </div>
           </section>
 
+          <div id="liveAcquisitionPanel" class="live-acq-panel hidden" aria-label="Live guided field acquisition">
+            <div class="live-shadow-pill">Experimental shadow mode · Recommendations only · No auto-approval or robot commands</div>
+
+            <section id="liveGuidanceCard" class="survey-step live-guidance-card waiting" aria-live="polite">
+              <div class="live-guidance-head">
+                <span id="liveGuidanceBadge" class="live-action-pill waiting">WAITING</span>
+                <span id="liveGuidanceCode" class="live-guidance-code">Start a live stream or 1x replay</span>
+              </div>
+              <strong id="liveGuidanceHeadline" class="live-guidance-headline">Ready for live guided field survey</strong>
+              <p id="liveGuidanceDetail" class="live-guidance-detail">Choose 1× archived replay or live ROS 2 topics, then press Start live. Geometry recommendations never approve missions or move the robot.</p>
+              <div id="liveGuidanceDeficits" class="live-deficits"></div>
+              <div id="liveChecklist" class="live-checklist" aria-label="Field parameter readiness"></div>
+            </section>
+
+            <section class="survey-step" aria-label="Sensor and latency health">
+              <div class="survey-step-head"><div><h3>Sensor &amp; localization health</h3></div></div>
+              <div id="liveHealthLights" class="live-health-grid">
+                <div class="live-light idle"><span>RGB-D Sync</span><strong>—</strong></div>
+                <div class="live-light idle"><span>Robot Pose</span><strong>—</strong></div>
+                <div class="live-light idle"><span>GNSS / RTK</span><strong>—</strong></div>
+                <div class="live-light idle"><span>Latency</span><strong>—</strong></div>
+              </div>
+              <div id="liveAlertsBox" class="live-alerts-box hidden" role="status"></div>
+            </section>
+
+            <section class="survey-step" aria-labelledby="liveControlsTitle">
+              <div class="survey-step-head"><div><h3 id="liveControlsTitle">Live stream controls</h3></div></div>
+              <div class="mode-tabs live-source-tabs" role="group" aria-label="Live input source">
+                <button id="liveSourceReplayBtn" class="mtab active" type="button" aria-pressed="true">Rosbag replay (1×)</button>
+                <button id="liveSourceRos2Btn" class="mtab" type="button" aria-pressed="false">Live ROS 2</button>
+              </div>
+              <div id="liveReplayFields" class="spaced-field">
+                <div class="field">
+                  <label for="liveRecordingSelect">Archived recording</label>
+                  <select id="liveRecordingSelect" aria-label="Archived recording for live replay"><option value="">Loading recordings…</option></select>
+                </div>
+                <div class="grid2">
+                  <div class="field">
+                    <label for="livePlaybackRate">Playback speed</label>
+                    <select id="livePlaybackRate">
+                      <option value="1.0" selected>1.0× (Real-time)</option>
+                      <option value="0.5">0.5× (Slow)</option>
+                      <option value="2.0">2.0× (Fast preview)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="liveUpdateInterval">Update cadence</label>
+                    <select id="liveUpdateInterval">
+                      <option value="1.5" selected>1.5 s</option>
+                      <option value="1.0">1.0 s</option>
+                      <option value="2.0">2.0 s</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div id="liveRos2Fields" class="spaced-field hidden">
+                <label class="check-row experimental-option" for="liveRecordBagCheck">
+                  <input id="liveRecordBagCheck" type="checkbox">
+                  <span>Record ROS 2 bag manually during session (stop explicitly)</span>
+                </label>
+                <div class="field">
+                  <label for="liveRecordNameInput">Recording name (optional)</label>
+                  <input id="liveRecordNameInput" type="text" placeholder="live_capture_auto" maxlength="64">
+                </div>
+                <div id="liveRecordState" class="inline-status" role="status">Manual bag recording inactive.</div>
+              </div>
+              <div class="field spaced-field">
+                <label for="livePoseSourceSelect">Pose / odometry source</label>
+                <select id="livePoseSourceSelect"><option value="auto">Auto (TF / primary odom)</option></select>
+              </div>
+              <div class="survey-step-actions">
+                <button id="liveStartBtn" class="primary" type="button">Start live</button>
+                <button id="livePauseBtn" class="secondary" type="button" disabled>Pause</button>
+                <button id="liveStopBtn" class="secondary danger" type="button" disabled>Stop</button>
+                <button id="liveStopRecBtn" class="secondary hidden" type="button" disabled>Stop rec</button>
+              </div>
+              <p id="liveSessionStatus" class="inline-status process-hint" role="status">No live session running.</p>
+              <button id="liveRefreshRecsBtn" class="secondary hidden" type="button">Refresh Phase 2 recordings</button>
+            </section>
+
+            <details class="live-meta-details">
+              <summary>Recording metadata</summary>
+              <div class="grid2">
+                <div class="field"><label for="liveMetaField">Field name</label><input id="liveMetaField" type="text" placeholder="Parcel A" maxlength="80"></div>
+                <div class="field"><label for="liveMetaCrop">Crop</label><input id="liveMetaCrop" type="text" placeholder="Vineyard / orchard" maxlength="60"></div>
+              </div>
+              <div class="field"><label for="liveMetaOperator">Operator</label><input id="liveMetaOperator" type="text" placeholder="Operator name" maxlength="60"></div>
+              <div class="field"><label for="liveMetaNotes">Field notes</label><input id="liveMetaNotes" type="text" placeholder="Row entry, slope, headland notes" maxlength="160"></div>
+              <div class="survey-step-actions">
+                <button id="liveSaveMetaBtn" class="secondary" type="button">Save metadata</button>
+                <span id="liveMetaStatus" class="inline-status" role="status">Metadata saved with session trace.</span>
+              </div>
+            </details>
+
+            <details class="advanced-panel live-tech-details">
+              <summary>Live technical telemetry &amp; Phase 2.9</summary>
+              <div class="advanced-body">
+                <div id="liveTelemetryStats" class="recording-meta">Start a session to inspect rates, latency percentiles, drops, RSS and Phase 2.9 state.</div>
+              </div>
+            </details>
+          </div>
+
+          <div id="phase2ImportWorkflow">
           <section class="survey-step" aria-labelledby="phase2ProcessTitle">
             <div class="survey-step-head"><div><h3 id="phase2ProcessTitle">Process recording</h3></div></div>
             <label class="check-row experimental-option" for="phase2ExperimentalProposal"><input id="phase2ExperimentalProposal" type="checkbox"><span>Also create an experimental proposal using assumed parameters</span></label>
@@ -293,6 +400,7 @@
               <div id="surveyAssets" class="downloads run-assets"></div>
             </div>
           </details>
+          </div>
         </div>
         <div id="coveragePanel">
           <details class="panel-section" open>
@@ -629,6 +737,7 @@
 <script src="static/coordinate-editor.js"></script>
 <script src="static/phase2-survey.js"></script>
 <script src="static/phase2-workflow.js"></script>
+<script src="static/live-acquisition.js"></script>
 <script src="static/survey-shadow.js"></script>
 <script src="static/studio.js"></script>
 <script src="static/place-search.js"></script>
