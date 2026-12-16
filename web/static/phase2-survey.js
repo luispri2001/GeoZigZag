@@ -208,6 +208,7 @@
   }
 
   function collectBounds() {
+    const live = window.GeoZigZagLive?.getVisualState?.();
     const xs = [];
     const ys = [];
     const pushPt = p => {
@@ -216,6 +217,19 @@
         ys.push(p[1]);
       }
     };
+    if (live) {
+      (live.observation_points_xy || []).forEach(pushPt);
+      (live.trajectory_xy || []).forEach(pushPt);
+      (live.observed_extent_xy || []).forEach(poly => (poly || []).forEach(pushPt));
+      for (const wall of live.display_walls || []) (wall.endpoints_xy_odom_m || []).forEach(pushPt);
+      if (live.robot_pose_odom) pushPt([live.robot_pose_odom.x_m, live.robot_pose_odom.y_m]);
+      if (!xs.length) return { minX: -2, maxX: 8, minY: -3, maxY: 3 };
+      const minX = Math.min(...xs), maxX = Math.max(...xs);
+      const minY = Math.min(...ys), maxY = Math.max(...ys);
+      const padX = Math.max(0.6, Math.max(1.5, maxX - minX) * 0.16);
+      const padY = Math.max(0.6, Math.max(1.5, maxY - minY) * 0.16);
+      return { minX: minX - padX, maxX: maxX + padX, minY: minY - padY, maxY: maxY + padY };
+    }
     if (!hasGeographicEvidence()) fieldBoundary().forEach(pushPt);
     state.observationPoints.forEach(pushPt);
     state.trajectoryPoints.forEach(pushPt);
@@ -262,6 +276,7 @@
   function renderSvgCanvas() {
     const svg = $("metricSvg");
     if (!svg) return;
+    const live = window.GeoZigZagLive?.getVisualState?.();
     const frame = (state.geometryModel && state.geometryModel.coordinate_frame) || "odom";
     svg.setAttribute("aria-label", `Top-down field geometry and mission in local ${frame} coordinates (metres)`);
     const W = 800;
@@ -275,6 +290,82 @@
     const cy = (bounds.minY + bounds.maxY) / 2;
     const sx = x => W / 2 + (x - cx) * scale;
     const sy = y => H / 2 - (y - cy) * scale;
+
+    if (live) {
+      $("surveyEditMetricBoundary")?.classList.add("hidden");
+      $("surveyResetMetricBoundary")?.classList.add("hidden");
+      const lParts = [`<rect x="0" y="0" width="${W}" height="${H}" fill="#fbfdfc" />`];
+      const step = niceStep(Math.max(dx, dy));
+      for (let x = Math.floor(bounds.minX / step) * step; x <= Math.ceil(bounds.maxX / step) * step + 1e-9; x += step) {
+        const px = sx(x).toFixed(1);
+        lParts.push(`<line x1="${px}" y1="${pad}" x2="${px}" y2="${H - pad}" stroke="#e3ece8" stroke-width="1" />`);
+        lParts.push(`<text x="${px}" y="${H - pad + 14}" font-size="10" fill="#64748b" text-anchor="middle">${x.toFixed(1)}</text>`);
+      }
+      for (let y = Math.floor(bounds.minY / step) * step; y <= Math.ceil(bounds.maxY / step) * step + 1e-9; y += step) {
+        const py = sy(y).toFixed(1);
+        lParts.push(`<line x1="${pad}" y1="${py}" x2="${W - pad}" y2="${py}" stroke="#e3ece8" stroke-width="1" />`);
+        lParts.push(`<text x="${pad - 6}" y="${Number(py) + 3}" font-size="10" fill="#64748b" text-anchor="end">${y.toFixed(1)}</text>`);
+      }
+      const ox = sx(0), oy = sy(0);
+      if (ox >= pad && ox <= W - pad && oy >= pad && oy <= H - pad) {
+        lParts.push(`<line x1="${ox - 10}" y1="${oy}" x2="${ox + 18}" y2="${oy}" stroke="#475569" stroke-width="1.5" />`);
+        lParts.push(`<line x1="${ox}" y1="${oy + 10}" x2="${ox}" y2="${oy - 18}" stroke="#475569" stroke-width="1.5" />`);
+        lParts.push(`<text x="${ox + 20}" y="${oy + 3}" font-size="10" font-weight="700" fill="#334155">odom origin</text>`);
+      }
+      if ((live.observation_points_xy || []).length) {
+        const dots = live.observation_points_xy.map(p =>
+          `<circle cx="${sx(p[0]).toFixed(1)}" cy="${sy(p[1]).toFixed(1)}" r="1.8" fill="#10b981" fill-opacity="0.4" />`
+        ).join("");
+        lParts.push(`<g data-layer="live-observations">${dots}</g>`);
+      }
+      for (const poly of live.observed_extent_xy || []) {
+        if (poly.length >= 3) {
+          const pts = poly.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y).toFixed(1)}`).join(" ");
+          lParts.push(`<polygon data-layer="live-observed-extent" points="${pts}" fill="#38bdf8" fill-opacity="0.14" stroke="#0284c7" stroke-dasharray="4,4" />`);
+        }
+      }
+      if ((live.trajectory_xy || []).length >= 2) {
+        const ptsAttr = live.trajectory_xy.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+        lParts.push(`<polyline data-layer="live-trajectory" fill="none" stroke="#334155" stroke-width="2" points="${ptsAttr}" />`);
+      }
+      const limitingSet = new Set((live.limiting_walls || []).map(Number));
+      const accepted = live.display_walls_source === "accepted_geometry_model";
+      for (const wall of live.display_walls || []) {
+        const ends = wall.endpoints_xy_odom_m || [];
+        if (ends.length !== 2) continue;
+        const x0 = sx(ends[0][0]), y0 = sy(ends[0][1]), x1 = sx(ends[1][0]), y1 = sy(ends[1][1]);
+        const isLimiting = limitingSet.has(Number(wall.wall_index));
+        if (isLimiting) {
+          lParts.push(`<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" stroke="#f59e0b" stroke-width="7" stroke-opacity="0.35" stroke-linecap="round" />`);
+        }
+        lParts.push(
+          `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" ` +
+          `stroke="${accepted ? "#b91c1c" : "#d97706"}" stroke-width="3" ${accepted ? "" : 'stroke-dasharray="6,4"'} />`
+        );
+        lParts.push(
+          `<text x="${((x0 + x1) / 2).toFixed(1)}" y="${(((y0 + y1) / 2) - 6).toFixed(1)}" font-size="11" font-weight="700" fill="${accepted ? "#7f1d1d" : "#92400e"}" text-anchor="middle">` +
+          `W${wall.wall_index}${isLimiting ? " · limit" : ""}</text>`
+        );
+      }
+      if (live.robot_pose_odom) {
+        const rp = live.robot_pose_odom;
+        const rx = sx(rp.x_m), ry = sy(rp.y_m);
+        const yaw = Number(rp.yaw_rad || 0);
+        const fov = 0.58;
+        const rayLen = 42;
+        const xA = rx + rayLen * Math.cos(yaw - fov), yA = ry - rayLen * Math.sin(yaw - fov);
+        const xB = rx + rayLen * Math.cos(yaw + fov), yB = ry - rayLen * Math.sin(yaw + fov);
+        lParts.push(`<polygon data-layer="live-fov" points="${rx.toFixed(1)},${ry.toFixed(1)} ${xA.toFixed(1)},${yA.toFixed(1)} ${xB.toFixed(1)},${yB.toFixed(1)}" fill="#22c55e" fill-opacity="0.16" />`);
+        const tipX = rx + 13 * Math.cos(yaw), tipY = ry - 13 * Math.sin(yaw);
+        const leftX = rx + 8 * Math.cos(yaw + 2.4), leftY = ry - 8 * Math.sin(yaw + 2.4);
+        const rightX = rx + 8 * Math.cos(yaw - 2.4), rightY = ry - 8 * Math.sin(yaw - 2.4);
+        lParts.push(`<polygon data-layer="live-robot" points="${tipX.toFixed(1)},${tipY.toFixed(1)} ${leftX.toFixed(1)},${leftY.toFixed(1)} ${rightX.toFixed(1)},${rightY.toFixed(1)}" fill="#16a34a" stroke="#052e16" stroke-width="1.6"><title>Robot (${rp.x_m.toFixed(2)}, ${rp.y_m.toFixed(2)}) m · ${rp.yaw_deg.toFixed(1)} deg</title></polygon>`);
+      } else if (!(live.observation_points_xy || []).length && !(live.trajectory_xy || []).length) {
+        lParts.push(`<text x="${W / 2}" y="${H / 2}" font-size="13.5" font-weight="600" fill="#64748b" text-anchor="middle">${String(live.emptyMessage || "")}</text>`);
+      }
+      svg.innerHTML = lParts.join("");
+      return;
+    }
 
     const boundary = hasGeographicEvidence() ? [] : fieldBoundary();
     const plotBoundary = points => points.map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ");
@@ -949,6 +1040,7 @@
       else if (!state.runs.length) loadRunsList(false);
     },
     renderAll,
+    renderSvgCanvas,
     loadRunsList,
     loadRunById,
     replanSurvey,

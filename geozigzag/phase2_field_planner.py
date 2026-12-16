@@ -885,6 +885,7 @@ def estimate_field_geometry(
     *,
     config: dict[str, Any],
     observations_jsonl: Path | None = None,
+    observations_points: dict[str, list[tuple[float, float, float]]] | None = None,
     odom_poses: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct parallel crop walls and uncertainties in local metric odom coordinates."""
@@ -892,7 +893,11 @@ def estimate_field_geometry(
     planner_cfg = config.get("planner", {})
 
     raw_records = frame_processing.get("observation_records", [])
-    obs_points_map = _load_observations_points(observations_jsonl)
+    obs_points_map = (
+        observations_points
+        if observations_points is not None
+        else _load_observations_points(observations_jsonl)
+    )
 
     orientation_tol = float(recon_cfg.get("orientation_tolerance_deg", 5.0))
     offset_gap = float(recon_cfg.get("offset_cluster_gap_m", 0.30))

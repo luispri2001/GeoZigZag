@@ -7,6 +7,7 @@ import argparse
 from functools import partial
 import json
 import math
+import os
 import threading
 import time
 import urllib.error
@@ -654,6 +655,7 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
     phase2_runs_dir: Path | None = None
     phase2_bag_roots: list[Path] | None = None
     phase2_job_manager: Any | None = None
+    live_acquisition_manager: Any | None = None
 
     def end_headers(self) -> None:
         if not urlparse(self.path).path.startswith("/api/"):
@@ -810,6 +812,55 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
                     500, {"error": "Phase 2 planning failed. Check the server log."}
                 )
             return
+        if path == "/api/phase2/live/sessions":
+            if self.live_acquisition_manager is None:
+                self._json_response(503, {"error": "Live acquisition is disabled on this server."})
+                return
+            try:
+                body = self._read_json_body(max_bytes=500_000)
+                result = self.live_acquisition_manager.start_session(body)
+                self._json_response(201, result)
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except (KeyError, FileNotFoundError) as exc:
+                self._json_response(404, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(409, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Live acquisition session start failed: %s", exc)
+                self._json_response(500, {"error": f"Live acquisition start failed: {exc}"})
+            return
+        if path.startswith("/api/phase2/live/sessions/"):
+            if self.live_acquisition_manager is None:
+                self._json_response(503, {"error": "Live acquisition is disabled on this server."})
+                return
+            try:
+                rel = path[len("/api/phase2/live/sessions/") :]
+                parts = [unquote(part) for part in rel.split("/") if part]
+                if len(parts) == 2 and parts[1] == "control":
+                    body = self._read_json_body(max_bytes=100_000)
+                    result = self.live_acquisition_manager.control_session(
+                        parts[0], str(body.get("action") or "")
+                    )
+                    self._json_response(200, result)
+                    return
+                if len(parts) == 2 and parts[1] == "metadata":
+                    body = self._read_json_body(max_bytes=200_000)
+                    metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else body
+                    result = self.live_acquisition_manager.update_session_metadata(parts[0], metadata)
+                    self._json_response(200, result)
+                    return
+                self._json_response(404, {"error": "Unknown live acquisition endpoint."})
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except (KeyError, FileNotFoundError) as exc:
+                self._json_response(404, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(409, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Live acquisition action failed: %s", exc)
+                self._json_response(500, {"error": f"Live acquisition action failed: {exc}"})
+            return
         self._json_response(404, {"error": "Unknown endpoint."})
 
     def do_GET(self) -> None:
@@ -888,6 +939,51 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
                 self._json_response(404, {"error": str(exc)})
             except Exception as exc:
                 self._json_response(500, {"error": f"Phase 2 run lookup failed: {exc}"})
+            return
+        if parsed.path == "/api/phase2/live/capabilities":
+            if self.live_acquisition_manager is None:
+                self._json_response(
+                    200,
+                    {
+                        "enabled": False,
+                        "experimental": True,
+                        "shadow": True,
+                        "mission_approved": False,
+                        "ros2_available": False,
+                        "phase28_bridge_available": False,
+                        "phase29_guidance_available": False,
+                        "default_update_interval_s": 1.5,
+                        "pose_sources": [],
+                    },
+                )
+                return
+            self._json_response(200, self.live_acquisition_manager.capabilities())
+            return
+        if parsed.path == "/api/phase2/live/sessions":
+            if self.live_acquisition_manager is None:
+                self._json_response(503, {"error": "Live acquisition is disabled on this server."})
+                return
+            self._json_response(200, {"sessions": self.live_acquisition_manager.list_sessions()})
+            return
+        if parsed.path.startswith("/api/phase2/live/sessions/"):
+            if self.live_acquisition_manager is None:
+                self._json_response(503, {"error": "Live acquisition is disabled on this server."})
+                return
+            try:
+                rel = parsed.path[len("/api/phase2/live/sessions/") :]
+                parts = [unquote(part) for part in rel.split("/") if part]
+                if len(parts) != 1:
+                    self._json_response(404, {"error": "Unknown live acquisition endpoint."})
+                    return
+                self._json_response(200, self.live_acquisition_manager.get_session(parts[0]))
+            except ValueError as exc:
+                self._json_response(400, {"error": str(exc)})
+            except (KeyError, FileNotFoundError) as exc:
+                self._json_response(404, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(409, {"error": str(exc)})
+            except Exception as exc:
+                self._json_response(500, {"error": f"Live acquisition lookup failed: {exc}"})
             return
         if parsed.path == "/api/dem/status":
             model = self.elevation_model
@@ -1042,6 +1138,8 @@ def serve(
     phase2_runs_dir: str | Path | None = None,
     phase2_bag_roots: list[str | Path] | None = None,
     phase2_jobs_dir: str | Path | None = None,
+    enable_live_acquisition: bool | None = None,
+    phase2_live_dir: str | Path | None = None,
     host: str = "0.0.0.0",
 ) -> None:
     if phase2_runs_dir is not None:
@@ -1063,6 +1161,20 @@ def serve(
         artifacts_root=SemanticRequestHandler.phase2_runs_dir,
         state_root=phase2_jobs_dir or DEFAULT_PHASE2_JOBS_DIR,
     )
+    live_enabled = (
+        os.environ.get("GEOZIGZAG_LIVE_ACQUISITION") == "1"
+        if enable_live_acquisition is None
+        else bool(enable_live_acquisition)
+    )
+    if live_enabled:
+        from geozigzag.live_acquisition import LiveAcquisitionManager
+
+        SemanticRequestHandler.live_acquisition_manager = LiveAcquisitionManager(
+            recording_roots=SemanticRequestHandler.phase2_bag_roots,
+            sessions_root=Path(phase2_live_dir).expanduser() if phase2_live_dir else None,
+        )
+    else:
+        SemanticRequestHandler.live_acquisition_manager = None
     SemanticRequestHandler.elevation_model = build_elevation_model(
         terrain_world=terrain_world,
         dem_geotiff=dem_geotiff,
@@ -1112,12 +1224,19 @@ def serve(
         print(
             "DEM disabled explicitly. Terrain-aware A* will stop with a visible error."
         )
+    if SemanticRequestHandler.live_acquisition_manager is not None:
+        print("Live guided acquisition: ENABLED (experimental shadow mode).")
     print("Stop with Ctrl+C.\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nServer stopped.")
     finally:
+        if SemanticRequestHandler.live_acquisition_manager is not None:
+            try:
+                SemanticRequestHandler.live_acquisition_manager.shutdown_all()
+            except Exception:
+                pass
         server.server_close()
 
 
@@ -1173,6 +1292,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory for web-initiated Phase 2 job metadata and logs (defaults to ~/.local/share/geozigzag/phase2/web_jobs).",
     )
+    parser.add_argument(
+        "--enable-live-acquisition",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable experimental live ROS 2 / real-time replay acquisition endpoints (or set GEOZIGZAG_LIVE_ACQUISITION=1).",
+    )
+    parser.add_argument(
+        "--phase2-live-dir",
+        default=None,
+        help="Directory for live guided acquisition session metadata and recorded bags.",
+    )
     return parser
 
 
@@ -1194,6 +1324,8 @@ def main() -> None:
         phase2_runs_dir=args.phase2_runs_dir,
         phase2_bag_roots=args.phase2_bag_root,
         phase2_jobs_dir=args.phase2_jobs_dir,
+        enable_live_acquisition=args.enable_live_acquisition,
+        phase2_live_dir=args.phase2_live_dir,
     )
 
 

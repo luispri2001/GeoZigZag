@@ -164,6 +164,7 @@
       select.innerHTML = `<option value="">Select a recording…</option>` + state.recordings.map(item =>
         `<option value="${escapeHtml(item.recording_id)}">${escapeHtml(item.name)} · ${escapeHtml(formatDuration(item.duration_s))}</option>`
       ).join("");
+      window.GeoZigZagLive?.syncRecordings?.(state.recordings);
       renderRecordingMeta();
     } catch (error) {
       select.innerHTML = `<option value="">Recording catalog unavailable</option>`;

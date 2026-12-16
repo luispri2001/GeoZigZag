@@ -172,7 +172,11 @@ function updateLegend() {
   const items = [];
   if (isPhase2Active()) {
     const survey = window.GeoZigZagSurvey;
-    if (survey?.hasGeographicEvidence()) {
+    const liveGeo = window.GeoZigZagLive?.hasGeographicEvidence?.();
+    if (liveGeo) {
+      items.push(["phase2-trajectory", "Live trajectory"]);
+      items.push(["phase2-wall", "Candidate / detected walls"]);
+    } else if (survey?.hasGeographicEvidence()) {
       const { runData, geometryModel, editedBoundary, proposedBoundary } = survey.getState();
       const mission = survey.activeMissionCandidate();
       if (runData?.observed_extent_wgs84?.length) items.push(["phase2-observed", "Observed area"]);
@@ -473,6 +477,24 @@ function drawSurveyMap(survey) {
   surveyBoundaryMarkers = [];
   surveyCurrentBoundary = [];
   surveyCurrentAnchorLatLng = null;
+  if (window.GeoZigZagLive?.isActivePanel?.()) {
+    $("surveyBoundaryControls").classList.add("hidden");
+    const liveGeo = window.GeoZigZagLive.hasGeographicEvidence();
+    if (liveGeo) {
+      window.GeoZigZagLive.drawLeafletOverlay(surveyMapLayer);
+      if (!map.hasLayer(surveyMapLayer)) surveyMapLayer.addTo(map);
+      const b = surveyMapLayer.getBounds();
+      if (fittedSurveyRun !== "live-preview" && b.isValid()) {
+        fittedSurveyRun = "live-preview";
+        requestAnimationFrame(() => { if (isPhase2Active()) fitMap(); });
+      }
+    } else {
+      surveyMapLayer.remove();
+      surveyHighlightLayer.remove();
+    }
+    updateLegend();
+    return;
+  }
   const { runData, geometryModel, proposedBoundary, editedBoundary, pending, problemHighlight } = survey.getState();
   const geographic = survey.hasGeographicEvidence();
   const editable = geographic && Boolean(runData.parameter_summary?.parameters);
@@ -611,21 +633,55 @@ function renderAcquisitionControls() {
   const phase2 = isPhase2Active();
   const manual = !phase2;
   const survey = window.GeoZigZagSurvey;
-  const showLocal = phase2 && survey.hasLocalEvidence() && !survey.hasGeographicEvidence();
+  const liveActive = phase2 && Boolean(window.GeoZigZagLive?.isActivePanel?.());
+  const hasGeo = liveActive ? Boolean(window.GeoZigZagLive?.hasGeographicEvidence?.()) : survey.hasGeographicEvidence();
+  const hasLocal = liveActive ? Boolean(window.GeoZigZagLive?.hasLocalEvidence?.()) : survey.hasLocalEvidence();
+  const showLocal = phase2 && hasLocal && !hasGeo;
   const local = $("metricWorkspace");
   const visibilityChanged = local.classList.contains("hidden") === showLocal;
   local.classList.toggle("hidden", !showLocal);
   $("mapWorkspace").classList.toggle("hidden", showLocal);
+  if (liveActive) {
+    if (showLocal) survey.renderSvgCanvas?.();
+    if ($("metricMissionState")) {
+      $("metricMissionState").textContent = "Live survey · shadow mode";
+      $("metricMissionState").className = "mission-state-badge";
+    }
+    const snap = window.GeoZigZagLive?.getSessionState?.().snapshot;
+    const gm = snap?.geometry_model || {};
+    const partial = snap?.partial_estimates || snap?.sparse_diagnostic || {};
+    const wc = (snap?.display_walls || []).length || gm.wall_count || 0;
+    const lc = gm.lane_count ?? partial.navigable_lane_count;
+    if ($("surveyStatWalls")) $("surveyStatWalls").textContent = String(wc);
+    if ($("surveyStatLanes")) $("surveyStatLanes").textContent = lc !== undefined && lc !== null ? String(lc) : "—";
+    if ($("surveyStatWaypoints")) $("surveyStatWaypoints").textContent = "0";
+  }
   if (phase2) drawSurveyMap(survey);
   else {
     $("surveyBoundaryControls").classList.add("hidden");
     $("surveyGeoStatus").classList.add("hidden");
+    $("liveGeoBanner")?.classList.add("hidden");
+    $("liveMetricBanner")?.classList.add("hidden");
+    $("metricWorkspace")?.classList.remove("live-banner-visible");
     setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
   }
   const geography = $("surveyGeoStatus");
   geography.classList.toggle("hidden", manual || showLocal);
-  geography.textContent = survey.hasGeographicEvidence() ? "Georeferenced survey" : "Reference map · survey position pending";
+  geography.textContent = hasGeo
+    ? (liveActive ? "Live RTK preview" : "Georeferenced survey")
+    : "Reference map · survey position pending";
   if (visibilityChanged) requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+  if (liveActive) {
+    setGenerateBusy(false);
+    const rec = window.GeoZigZagLive?.getSessionState?.().snapshot?.operator_recommendation;
+    renderRunState({
+      type: rec?.severity === "ok" ? "ok" : (rec?.severity === "error" ? "err" : "idle"),
+      title: rec?.headline || "Live survey active",
+      detail: "Shadow mode · Recommendations only (no auto-approval).",
+    });
+    if ($("generateBtn")) $("generateBtn").disabled = true;
+    return;
+  }
   renderRunState(manual ? manualRunState : survey.getRouteState());
   renderGenerateControl();
 }
