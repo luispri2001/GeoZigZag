@@ -8,9 +8,10 @@ export ROS_DOMAIN_ID=221 ROS_LOCALHOST_ONLY=1 LANG=C.UTF-8
 source /opt/ros/humble/setup.bash
 source /usr/share/gazebo/setup.sh
 source "$HOME/easynav_sim_ws/install/share/wildboar_description/local_setup.bash"
-source /tmp/gzzbuild/install/local_setup.bash
+sim_install="${GZZ_SIM_INSTALL:-/tmp/gzzbuild/install}"
+source "$sim_install/local_setup.bash"
 export GAZEBO_MASTER_URI=http://127.0.0.1:11566 GAZEBO_IP=127.0.0.1 GAZEBO_MODEL_DATABASE_URI= LIBGL_ALWAYS_SOFTWARE=1
-export AMENT_PREFIX_PATH="$HOME/easynav_sim_ws/install:/tmp/gzzbuild/install/geozigzag_gazebo:/opt/ros/humble"
+export AMENT_PREFIX_PATH="$HOME/easynav_sim_ws/install:$sim_install/geozigzag_gazebo:/opt/ros/humble"
 export ROS_LOG_DIR="$2/log"
 mkdir -p "$ROS_LOG_DIR"
 case "$1" in

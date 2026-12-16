@@ -41,12 +41,18 @@ def stop(process, limit=14):
     return process.returncode if process else None
 
 
-def capture(path, world, mode):
+def capture(path, world, mode, *, profile=None, pose_plugin=None, sim_install=None):
     path.mkdir(parents=True)
     env = {key: os.environ[key] for key in ("HOME", "USER")}
     env.update(PATH="/usr/local/bin:/usr/bin:/bin", GZZ_SIM_CLEAN="yes")
     scenario, yaw = SCENES[world]
     spec = BASE / "straight.yaml" if mode == "longitudinal" else HERE / (mode + ".yaml")
+    if profile is not None:
+        spec = profile
+    if pose_plugin is not None:
+        env["GZZ_POSE_PLUGIN"] = str(pose_plugin)
+    if sim_install is not None:
+        env["GZZ_SIM_INSTALL"] = str(sim_install)
     status = {}
     sim = rec = runner = None
     with (path / "xvfb.log").open("w") as log:

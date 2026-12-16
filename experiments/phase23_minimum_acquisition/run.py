@@ -116,7 +116,7 @@ def build_index(db, topics=TOPICS, body_edge=("odom", "base_footprint")):
 
 def frame(db, t, captures, static, dynamic, imu, *,
           required_edges=("odom->base_footprint", "zed_camera_center->zed_left_camera_frame"),
-          compressed=False):
+          compressed=False, projection_pose=None):
     start = time.perf_counter()
     # Pose cutoff uses only packet times associated with the exposure. Future
     # calibration arrival cannot expand the pose horizon.
@@ -168,6 +168,11 @@ def frame(db, t, captures, static, dynamic, imu, *,
         imu_tilt = tilt(rotation(msg) @ rotation(mount.transform).T)
     if max(body_tilt, imu_tilt or 0) > recon.MAX_ATTITUDE_TILT_DEG:
         return finish("attitude_rejected")
+    if projection_pose is not None:
+        pose = projection_pose(t, body, transform)
+        if pose is None:
+            return finish("independent_pose_unavailable")
+        result["pose"], transform = pose
     if compressed:
         from sensor_msgs.msg import CompressedImage
         from geozigzag.survey_images import raw_rgb

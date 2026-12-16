@@ -135,6 +135,19 @@ def _launch_setup(context):
     )
     world, ground_truth = write_scenario_outputs(scenario, Path(value("output_dir")).resolve())
 
+    # Experimental simulator sidecar. Never published into ROS.
+    import os
+    from xml.etree import ElementTree as ET
+    pose_plugin = os.getenv("GZZ_POSE_PLUGIN")
+    if pose_plugin:
+        if namespace != "/wildboar_sim" or domain_id != 221:
+            raise ValueError("Pose sidecar requires the dedicated local simulation domain")
+        tree = ET.parse(world)
+        plugin = ET.SubElement(tree.getroot().find("world"), "plugin",
+                               {"name": "phase27_pose_recorder", "filename": str(Path(pose_plugin).resolve(strict=True))})
+        ET.SubElement(plugin, "output").text = str(world.parent / "poses.csv")
+        tree.write(world, encoding="unicode")
+
     # gzserver is an ExecuteProcess in gazebo_ros, so provide its ROS parameters via a file.
     gazebo_parameters = TemporaryDirectory(prefix="geozigzag_gazebo_")
     gazebo_params_file = Path(gazebo_parameters.name) / "params.yaml"
