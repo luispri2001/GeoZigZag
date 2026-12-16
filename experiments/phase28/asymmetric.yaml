@@ -1,0 +1,5 @@
+name: phase28_asymmetric
+seed: 53
+field: {length_m: 17.0, width_m: 7.5, heading_deg: -28.0}
+rows: {count: 4, length_m: 9.5, spacing_m: 1.08, gap_m: 1.1, offset_m: 0.14}
+robot_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}

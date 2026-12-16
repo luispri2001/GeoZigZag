@@ -78,7 +78,7 @@ def supplied(model, policy, cfg):
     )
 
 
-def score(case, extraction, ax):
+def score(case, extraction, ax, sources=None):
     truth = json.loads((case / "world/ground_truth.json").read_text())
     cfg = truth["parameters"]
     spawn = cfg["robot_pose"]
@@ -100,7 +100,7 @@ def score(case, extraction, ax):
     polygon = unary_union(walls)
     targets = [Point(x, y) for x in np.linspace(-h, h, 201) for y in axes]
     rows = []
-    for source, color in (
+    for source, color in sources or (
         ("tf", "#874675"),
         ("oracle", "#235e9c"),
         ("oracle_tf_z", "#bd6b16"),

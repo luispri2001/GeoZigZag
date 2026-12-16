@@ -1,0 +1,5 @@
+name: phase28_wide
+seed: 42
+field: {length_m: 18.0, width_m: 8.0, heading_deg: 17.0}
+rows: {count: 4, length_m: 10.7, spacing_m: 1.15}
+robot_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
