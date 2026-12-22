@@ -383,6 +383,35 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
             return rec
         _save()
 
+        # Evaluator-only independent A + field-B comparison BEFORE taking live_pose
+        # so the live entry snapshot does not go stale during offline CPU scoring.
+        from .evaluation.reference import evaluate as eval_ref
+        from .evaluation.compare import compare_scenario
+        from .evaluation.swept import validate as swept_validate
+        gt = json.loads((path / "world/ground_truth.json").read_text())
+        bounds = [[p["field_m"][0], p["field_m"][1]] for p in gt["field"]["corners"]]
+        survey_cfg = json.loads((ROOT / "configs/phase2_wildboar2_survey.json").read_text())
+        a_plan = eval_ref(gt, bounds, survey_cfg)
+        a_path = path / "A.json"
+        a_path.write_text(json.dumps(a_plan, indent=2, allow_nan=False) + "\n")
+        # Validate the original blind B mission against A and ground truth on
+        # its own before adding the live approach connector to the full sweep.
+        field_comparison = compare_scenario(
+            a_path=a_path,
+            output_dir=path / "score_field_b",
+            survey_dir=path,
+            replay_dir=replay_dir,
+            fixes_path=fixes_dir / "corner_fixes.json",
+            scenario_yaml=cfg["survey_yaml"],
+        )
+        rec["field_b_comparison"] = field_comparison
+        rec["stages"]["field_b_gate"] = "PASS" if field_comparison["scenario_only_pass"] else "REJECTED"
+        _save()
+        if not field_comparison["scenario_only_pass"]:
+            rec["status"] = "CONTINUOUS_FIELD_B_REJECTED"
+            _save()
+            return rec
+
         # Phase 3: Live sensor-only pose snapshot & continuous approach + B route
         fixes = json.loads((fixes_dir / "corner_fixes.json").read_text())
         origin_ll = fixes["origin_lat_lon"]
@@ -435,34 +464,6 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         )
         rec["headland_rotation_certification"] = rot_cert
         _save()
-
-        # Evaluator-only independent A + comparison + swept gate on FULL (approach + B) route
-        from .evaluation.reference import evaluate as eval_ref
-        from .evaluation.compare import compare_scenario
-        from .evaluation.swept import validate as swept_validate
-        gt = json.loads((path / "world/ground_truth.json").read_text())
-        bounds = [[p["field_m"][0], p["field_m"][1]] for p in gt["field"]["corners"]]
-        survey_cfg = json.loads((ROOT / "configs/phase2_wildboar2_survey.json").read_text())
-        a_plan = eval_ref(gt, bounds, survey_cfg)
-        a_path = path / "A.json"
-        a_path.write_text(json.dumps(a_plan, indent=2, allow_nan=False) + "\n")
-        # Validate the original blind B mission against A and ground truth on
-        # its own before adding the live approach connector to the full sweep.
-        field_comparison = compare_scenario(
-            a_path=a_path,
-            output_dir=path / "score_field_b",
-            survey_dir=path,
-            replay_dir=replay_dir,
-            fixes_path=fixes_dir / "corner_fixes.json",
-            scenario_yaml=cfg["survey_yaml"],
-        )
-        rec["field_b_comparison"] = field_comparison
-        rec["stages"]["field_b_gate"] = "PASS" if field_comparison["scenario_only_pass"] else "REJECTED"
-        _save()
-        if not field_comparison["scenario_only_pass"]:
-            rec["status"] = "CONTINUOUS_FIELD_B_REJECTED"
-            _save()
-            return rec
 
         # Compute comparison.json in field_local for approach + B poses using true origin only inside evaluator.
         comp_origin = gt["origin"]

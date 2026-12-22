@@ -980,9 +980,9 @@ class MissionController(Node):
                     if rot_certified:
                         # Certified headland pivots must still finish strictly below
                         # hard_cross_track_bound_m so the next drive segment starts inside 30 mm.
-                        end_cap = min(self.limits.hard_cross_track_bound_m - 0.005, 0.025)
+                        end_cap = max(self.limits.position_tolerance_m, self.limits.hard_cross_track_bound_m - 0.001)
                         planned_tolerance = max(planned_tolerance, end_cap)
-                        anchor_end_tol = max(anchor_end_tol, end_cap)
+                        anchor_end_tol = max(anchor_end_tol, planned_tolerance)
                     if drift <= anchor_end_tol and planned_drift <= planned_tolerance:
                         self._zero()
                         return
