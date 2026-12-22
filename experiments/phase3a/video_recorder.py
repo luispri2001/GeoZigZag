@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     import rclpy
+    from rclpy.executors import ExternalShutdownException
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import Image
@@ -74,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             self.ff: sp.Popen | None = None
             self.dims: tuple[int, int] | None = None
             self.frame_count = 0
+            self.timestamps = out_mp4.with_suffix(".timestamps_ns").open("x", buffering=1)
             self.last_stamp_ns = -1
             self.last_key_ns = -1
             self.saved_keys = 0
@@ -126,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             except BrokenPipeError:
                 stop_flag["stop"] = True
                 return
+            self.timestamps.write(f"{stamp_ns}\n")
             self.last_stamp_ns = stamp_ns
             self.frame_count += 1
             self.last_frame = overlay
@@ -137,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                     self.saved_keys += 1
 
         def close(self) -> None:
+            self.timestamps.close()
             if key_dir and self.last_frame is not None:
                 cv2.imwrite(str(key_dir / "key_last.png"), self.last_frame)
             if self.ff is not None:
@@ -156,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while rclpy.ok() and not stop_flag["stop"]:
             rclpy.spin_once(node, timeout_sec=0.1)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.close()

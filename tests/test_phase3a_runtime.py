@@ -80,3 +80,10 @@ def test_sync_recon_runtime_overrides_preimported_globals(monkeypatch):
     cfg["reconstruction"]["segmentation"]["mode"] = "invalid_mode"
     with pytest.raises(ValueError):
         _sync_recon_runtime(fake_recon, cfg)
+
+
+def test_pty_rejects_arbitrary_commands_before_spawn(tmp_path):
+    from experiments.phase3a.execute import run_controller_with_pty
+    with pytest.raises(ValueError, match="isolated"):
+        run_controller_with_pty(["/bin/true"], env={}, log_path=tmp_path/"log")
+    assert not (tmp_path/"log").exists()

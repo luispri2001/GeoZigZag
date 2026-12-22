@@ -49,6 +49,25 @@ def wrap_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+def validate_live_snapshot(snapshot: dict[str, Any], *, max_scatter_m: float = 0.02) -> None:
+    """Fail closed when the live GNSS/IMU entry pose lacks the corner quality gate."""
+    enu = snapshot.get("enu_m")
+    yaw = snapshot.get("yaw_rad")
+    scatter = snapshot.get("max_scatter_m")
+    fixes = snapshot.get("fix_count")
+    odom = snapshot.get("encoder_odom")
+    if (not isinstance(enu, list) or len(enu) != 2
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in enu)
+            or not isinstance(yaw, (int, float)) or not math.isfinite(yaw)
+            or not isinstance(scatter, (int, float)) or not math.isfinite(scatter)
+            or scatter > max_scatter_m
+            or not isinstance(fixes, int) or fixes < 3
+            or not isinstance(odom, dict)
+            or not all(isinstance(odom.get(k), (int, float)) and math.isfinite(odom[k])
+                       for k in ("x_m", "y_m", "yaw_rad"))):
+        raise ValueError("Live GNSS/IMU snapshot failed the 20 mm entry quality gate")
+
+
 def build_continuous_route(
     b_waypoints: list[dict[str, Any]],
     *,
@@ -316,6 +335,7 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         )
         sp.run(["bash", "-c", snap_cmd], check=True, timeout=25)
         live = json.loads(snap_path.read_text())
+        validate_live_snapshot(live)
         rec["live_pose_snapshot"] = live
 
         mission_b = planner_b["mission_candidate"]

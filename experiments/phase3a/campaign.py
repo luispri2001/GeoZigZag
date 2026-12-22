@@ -544,6 +544,7 @@ def run_scenario(
                 replay_manifest_path=replay_dir / "manifest.json",
                 cornfield_opts_path=cfg["cornfield_opts"],
                 record_video=True,
+                reviewed_world=sdir / "survey/world/field.world",
                 auto_arm_pty=True,
                 deadline_s=1800.0,
             )

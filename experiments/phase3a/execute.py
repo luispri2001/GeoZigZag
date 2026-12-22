@@ -34,6 +34,17 @@ def run_controller_with_pty(
     min_free_bytes: int = 16 * GIB,
 ) -> int:
     """Spawn mission controller attached to a real PTY and complete ARM handshake."""
+    directory = log_path.parent
+    if (len(cmd) != 5 or cmd[:4] != ["bash", str(HERE / "isolated.sh"), "mission", str(directory)]
+            or env.get("GZZ3_SCENE") != "maize" or env.get("PATH") != "/usr/bin:/bin"
+            or sim_proc is None or recorder_proc is None or root_for_disk is None
+            or sim_proc.poll() is not None or recorder_proc.poll() is not None
+            or not directory.resolve().is_relative_to(root_for_disk.resolve())):
+        raise ValueError("PTY requires the isolated local maize supervisor")
+    pre = json.loads((directory / "preflight.json").read_text())
+    if (pre.get("status") != "PASS" or not pre.get("gates") or not all(pre["gates"].values())
+            or hashlib.sha256((directory / "mission.json").read_bytes()).hexdigest() != cmd[-1]):
+        raise ValueError("Missing simulator preflight or changed mission")
     master_fd, slave_fd = pty.openpty()
     armed = False
     buf = ""
@@ -114,6 +125,7 @@ def execute(
     fixes_path: Path | None = None,
     replay_manifest_path: Path | None = None,
     cornfield_opts_path: Path | None = None,
+    reviewed_world: Path | None = None,
     record_video: bool = True,
     auto_arm_pty: bool = False,
     video_fps: float = 10.0,
@@ -178,6 +190,15 @@ def execute(
         env["DISPLAY"] = ":" + str(int(display.stdout.readline()))
         sim = start("launch", str(stage), "true" if record_video else "false")
         wait_for(sim, path / "launch.log", "Publishing odom transforms", 60)
+        # Compare static scenario assets outside the sensor/control processes.
+        if reviewed_world is not None:
+            from xml.etree import ElementTree as ET
+            def models(world):
+                return [ET.tostring(x) for x in ET.parse(world).findall("./world/model")]
+            expected = models(reviewed_world)
+            if not expected or expected != models(path / "world/field.world"):
+                raise RuntimeError("Staged world differs from the reviewed field")
+            status["reviewed_models_sha256"] = hashlib.sha256(b"".join(expected)).hexdigest()
         rec = start("mission_record")
         wait_for(rec, path / "mission_record.log", "Subscribed to topic '/wildboar_sim/odom'", 25)
         if record_video:

@@ -1,6 +1,10 @@
 import math
 import pytest
-from experiments.phase3a.continuous import build_continuous_route, write_continuous_configs
+from experiments.phase3a.continuous import (
+    build_continuous_route,
+    validate_live_snapshot,
+    write_continuous_configs,
+)
 from experiments.phase3a.campaign import ScenarioSpec
 
 
@@ -50,3 +54,27 @@ def test_write_continuous_configs(tmp_path):
     text = paths["continuous_corners"].read_text()
     for lbl in ("corner_1", "corner_2", "corner_3", "corner_4"):
         assert lbl in text
+
+
+def test_live_snapshot_requires_stable_gnss_entry():
+    snapshot = {
+        "enu_m": [1.0, -0.5], "yaw_rad": 0.1, "max_scatter_m": 0.019,
+        "fix_count": 3,
+        "encoder_odom": {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0},
+    }
+    validate_live_snapshot(snapshot)
+    snapshot["max_scatter_m"] = 0.0201
+    with pytest.raises(ValueError, match="20 mm entry quality gate"):
+        validate_live_snapshot(snapshot)
+
+
+@pytest.mark.parametrize("field,value", [("enu_m", [float("nan"), 0.0]), ("yaw_rad", float("inf"))])
+def test_live_snapshot_rejects_nonfinite_pose(field, value):
+    snapshot = {
+        "enu_m": [1.0, -0.5], "yaw_rad": 0.1, "max_scatter_m": 0.01,
+        "fix_count": 3,
+        "encoder_odom": {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0},
+    }
+    snapshot[field] = value
+    with pytest.raises(ValueError, match="20 mm entry quality gate"):
+        validate_live_snapshot(snapshot)
