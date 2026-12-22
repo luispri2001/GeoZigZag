@@ -426,6 +426,8 @@ def render_topdown_video(
 
     n_frames = min(int(max_frames), len(times))
     frame_indices = np.unique(np.round(np.linspace(0, len(times) - 1, n_frames)).astype(int))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savetxt(out_path.with_suffix(".timestamps_ns"), times[frame_indices], fmt="%d")
     total_dur_s = max(1e-6, (t1 - t0) * 1e-9)
     hull_angles = np.linspace(0.0, math.tau, 24, endpoint=False)
     unit_circle = np.column_stack((0.30 * np.cos(hull_angles), 0.30 * np.sin(hull_angles)))
@@ -548,6 +550,56 @@ def _probe_video_duration_s(mp4_path: Path) -> float:
     return 30.0
 
 
+def nearest_frames(source, target):
+    """Match camera frames to the physics clock, irrespective of encoding FPS."""
+    source, target = np.asarray(source), np.asarray(target)
+    if (not source.size or not target.size or np.any(np.diff(source) <= 0)
+            or np.any(np.diff(target) <= 0)):
+        raise ValueError("Missing or regressing frame stamps")
+    right = np.minimum(np.searchsorted(source, target), len(source)-1)
+    left = np.maximum(0, right-1)
+    return np.where(abs(target-source[left]) <= abs(target-source[right]), left, right)
+
+
+def align_camera(pov, overhead, output, height=540):
+    source = np.atleast_1d(np.loadtxt(pov.with_suffix(".timestamps_ns"), dtype=np.int64))
+    target = np.atleast_1d(np.loadtxt(overhead.with_suffix(".timestamps_ns"), dtype=np.int64))
+    indices = nearest_frames(source, target)
+    captures = [cv2.VideoCapture(str(p)) for p in (pov, overhead)]
+    camera, top = captures
+    proc = None
+    try:
+        for reader, stamps in zip(captures, (source, target)):
+            if int(reader.get(cv2.CAP_PROP_FRAME_COUNT)) != len(stamps):
+                raise ValueError("Decoded video count differs from timestamp index")
+        widths = [2*round(height*c.get(cv2.CAP_PROP_FRAME_WIDTH)/c.get(cv2.CAP_PROP_FRAME_HEIGHT)/2)
+                  for c in captures]
+        proc = _open_ffmpeg_writer(output, sum(widths), height, top.get(cv2.CAP_PROP_FPS))
+        current = -1
+        for index in indices:
+            while current < index:
+                if not camera.grab():
+                    raise ValueError("Incomplete camera stream")
+                current += 1
+            ok, left = camera.retrieve()
+            success, right = top.read()
+            if not ok or not success:
+                raise ValueError("Unable to decode matched frames")
+            pair = np.hstack([cv2.resize(im, (width, height), interpolation=cv2.INTER_AREA)
+                              for im,width in zip((left,right), widths)])
+            proc.stdin.write(pair.tobytes())
+    finally:
+        for cap in captures:
+            cap.release()
+        if proc:
+            _close_ffmpeg_writer(proc)
+    error = np.abs(source[indices]-target)*1e-6
+    report = dict(frames=len(target), max_delta_ms=float(error.max()),
+                  p95_delta_ms=float(np.percentile(error,95)), method="nearest simulation stamp")
+    output.with_suffix(".alignment.json").write_text(json.dumps(report,indent=2))
+    return report
+
+
 def combine_side_by_side(
     pov_mp4: str | Path,
     topdown_mp4: str | Path,
@@ -563,6 +615,8 @@ def combine_side_by_side(
     if not top_path.is_file():
         raise FileNotFoundError(f"Top-down MP4 not found: {top_path}")
     h = int(target_height) - (int(target_height) % 2)
+    if all(p.with_suffix(".timestamps_ns").is_file() for p in (pov_path, top_path)):
+        return align_camera(pov_path, top_path, out_path, h)
     dur_pov = _probe_video_duration_s(pov_path)
     dur_top = _probe_video_duration_s(top_path)
     max_dur = max(dur_pov, dur_top)
