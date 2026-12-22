@@ -135,7 +135,11 @@ def _launch_setup(context):
     )
     import os
     output = Path(value("output_dir")).resolve()
-    if os.getenv("GZZ3_SCENE"):
+    if os.getenv("GZZ3B_TRACK"):
+        from experiments.phase3b.track import calibration_world
+        world = calibration_world(Path(os.environ["GZZ3B_TRACK"]), output, domain_id, namespace)
+        ground_truth = "isolated dynamics calibration"
+    elif os.getenv("GZZ3_SCENE"):
         from experiments.phase3a.runtime import prepare
         world, ground_truth = prepare(scenario, output, domain_id, namespace)
     else:
