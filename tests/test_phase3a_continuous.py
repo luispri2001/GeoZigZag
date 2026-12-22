@@ -262,8 +262,8 @@ def test_frozen_generalization_matrix_generates_valid_continuous_configs(tmp_pat
     from experiments.phase3a.campaign import generalization_matrix
 
     specs = generalization_matrix()
-    assert [s.scenario_id for s in specs] == ["G01", "G02", "G03", "G04", "G05"]
-    assert len({s.seed for s in specs}) == 5
+    assert [s.scenario_id for s in specs] == ["G01", "G02", "G03", "G04", "G05", "G06", "G07"]
+    assert len({s.seed for s in specs}) == 7
     for spec in specs:
         paths = write_continuous_configs(spec, tmp_path / spec.scenario_id)
         assert paths["continuous_corners"].is_file()
