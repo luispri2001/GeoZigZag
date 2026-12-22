@@ -52,6 +52,85 @@ def signed_odom_speed(
     return (dx * math.cos(yaw_mid) + dy * math.sin(yaw_mid)) / dt_s
 
 
+def _wrap_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def causal_median_xy(
+    t_ns: int,
+    base_fixes: list[tuple[int, tuple[float, float]]],
+    motion_history: list[tuple[int, float, float]],
+    *,
+    max_fix_age_ns: int = 250_000_000,
+    propagation_window_ns: int = 650_000_000,
+    max_fixes: int = 3,
+) -> tuple[float, float, int] | None:
+    """Propagate recent GNSS base-frame fixes causally to ``t_ns`` and take component-wise median.
+
+    Requires the newest eligible fix to satisfy ``0 <= t_ns - fix_ts <= max_fix_age_ns``.
+    Each eligible fix within ``propagation_window_ns`` (up to ``max_fixes``) is
+    forward-propagated to ``t_ns`` along signed wheel-odometry increments rotated
+    by the IMU mission-frame heading, rejecting isolated GNSS spikes without lag.
+    """
+    eligible = [
+        (ts, xy) for ts, xy in base_fixes
+        if 0 <= t_ns - ts <= propagation_window_ns
+    ]
+    if not eligible:
+        return None
+    latest_ts = eligible[-1][0]
+    if t_ns - latest_ts > max_fix_age_ns:
+        return None
+    selected = eligible[-max_fixes:]
+    candidates_x: list[float] = []
+    candidates_y: list[float] = []
+    hist = [h for h in motion_history if h[0] <= t_ns]
+    for ft, (bx, by) in selected:
+        dx = 0.0
+        dy = 0.0
+        if hist:
+            # Integrate backward from t_ns to ft along signed wheel velocity and IMU heading.
+            end_ns = t_ns
+            last_v = hist[-1][1]
+            last_yaw = hist[-1][2]
+            for i in range(len(hist) - 1, -1, -1):
+                ts, v_i, yaw_i = hist[i]
+                if ts <= ft:
+                    dt_s = (end_ns - ft) * 1e-9
+                    if dt_s > 0.0:
+                        yaw_mid = yaw_i + 0.5 * _wrap_angle(last_yaw - yaw_i)
+                        dx += last_v * dt_s * math.cos(yaw_mid)
+                        dy += last_v * dt_s * math.sin(yaw_mid)
+                    end_ns = ft
+                    break
+                dt_s = (end_ns - ts) * 1e-9
+                if dt_s > 0.0:
+                    yaw_mid = yaw_i + 0.5 * _wrap_angle(last_yaw - yaw_i)
+                    dx += last_v * dt_s * math.cos(yaw_mid)
+                    dy += last_v * dt_s * math.sin(yaw_mid)
+                end_ns = ts
+                last_v = v_i
+                last_yaw = yaw_i
+            if end_ns > ft:
+                # Fix predates motion buffer; only allow the newest fix to use constant-velocity fallback.
+                if ft != latest_ts:
+                    continue
+                dt_s = (end_ns - ft) * 1e-9
+                dx += last_v * dt_s * math.cos(last_yaw)
+                dy += last_v * dt_s * math.sin(last_yaw)
+        candidates_x.append(bx + dx)
+        candidates_y.append(by + dy)
+    if not candidates_x:
+        return None
+    candidates_x.sort()
+    candidates_y.sort()
+    n = len(candidates_x)
+    mid = n // 2
+    mx = candidates_x[mid] if n % 2 == 1 else 0.5 * (candidates_x[mid - 1] + candidates_x[mid])
+    my = candidates_y[mid] if n % 2 == 1 else 0.5 * (candidates_y[mid - 1] + candidates_y[mid])
+    return mx, my, latest_ts
+
+
 def registration(fixes, first):
     a = fixes["initial"]["yaw_rad"]
     c,s = math.cos(a),math.sin(a)
@@ -82,10 +161,11 @@ def main():
             super().__init__(*args)
             self.tf_buffer = Buffer()
             self.listener = TransformListener(self.tf_buffer, self)
-            self.imus = deque(maxlen=150)
-            self.fixes = deque(maxlen=5)
+            self.imus = deque(maxlen=250)
+            self.fixes = deque(maxlen=8)
             self.ready = False
-            self.history = deque(maxlen=50)
+            self.history = deque(maxlen=150)
+            self.motion_history = deque(maxlen=150)
             self.prev_odom_pose = None
             self.trace = (root/"estimate.csv").open("x",buffering=1)
             self.trace.write("stamp_ns,x,y,yaw,fix_age_s,v,w\n")
@@ -157,26 +237,32 @@ def main():
                 self.lever = np.array([p.x,p.y,p.z])
             rot = imu @ self.mount.T
             yaw = controller.wrap_angle(math.atan2(rot[1,0],rot[0,0])-origin["yaw"])
-            age = (t-fix[0])*1e-9
             _, _, w = self.last_twist
             vx = self.history[-1][1] if self.history else 0.0
-            e,n,_ = rot @ self.lever
-            c,s = math.cos(origin["yaw"]),math.sin(origin["yaw"])
-            distance = 0.
-            end = t
-            speed = vx
-            for ts, speed in reversed(self.history):
-                if ts <= fix[0]:
-                    break
-                distance += speed * (end - ts) * 1e-9
-                end = ts
-            distance += speed * (end - fix[0]) * 1e-9
-            x = fix[1][0] - c*e-s*n + distance*math.cos(yaw)
-            y = fix[1][1] + s*e-c*n + distance*math.sin(yaw)
+            if not self.motion_history or self.motion_history[-1][0] < t:
+                self.motion_history.append((t, vx, yaw))
+            c, s = math.cos(origin["yaw"]), math.sin(origin["yaw"])
+            base_fixes = []
+            for ft, ant_xy in self.fixes:
+                if not (0 <= t - ft <= 650_000_000):
+                    continue
+                imu_f = next((v for ts, v in reversed(self.imus) if 0 <= ft - ts <= 60_000_000), None)
+                if imu_f is None and ft == fix[0]:
+                    imu_f = imu
+                if imu_f is None:
+                    continue
+                rot_f = imu_f @ self.mount.T
+                ef, nf, _ = rot_f @ self.lever
+                base_fixes.append((ft, (ant_xy[0] - c * ef - s * nf, ant_xy[1] + s * ef - c * nf)))
+            fused = causal_median_xy(t, base_fixes, list(self.motion_history))
+            if fused is None:
+                return
+            x, y, latest_fix_ts = fused
+            age = (t - latest_fix_ts) * 1e-9
             if not all(map(math.isfinite,(x,y,yaw))):
                 return
             self.pose = dict(x_m=x,y_m=y,yaw_rad=yaw)
-            self.fix_time = fix[0]
+            self.fix_time = latest_fix_ts
             self.imu_time = next(ts for ts,v in reversed(self.imus) if v is imu)
             self.ready = True
             self.trace.write(f"{t},{x},{y},{yaw},{age},{vx},{w}\n")

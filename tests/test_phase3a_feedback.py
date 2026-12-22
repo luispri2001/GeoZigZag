@@ -6,7 +6,12 @@ import sys
 import types
 
 import pytest
-from experiments.phase3a.feedback import measured_xy, check_isolation, signed_odom_speed
+from experiments.phase3a.feedback import (
+    causal_median_xy,
+    check_isolation,
+    measured_xy,
+    signed_odom_speed,
+)
 
 
 def _load_controller():
@@ -41,6 +46,45 @@ def test_signed_odom_speed_preserves_reverse_sign_at_arbitrary_heading():
     # Reverse motion across the +/-pi wrap boundary
     v_wrap = signed_odom_speed((0.0, 0.0, 3.13), (0.0004, 0.0, -3.13), 0.01)
     assert v_wrap == pytest.approx(-0.04, abs=1e-3)
+
+
+def test_causal_median_xy_rejects_outlier_without_motion_lag():
+    # Constant forward motion at 0.10 m/s along yaw=0 from t=0.0 s to t=0.50 s
+    motion = [(i * 10_000_000, 0.10, 0.0) for i in range(51)]
+    # Three 5 Hz fixes at 0.05 s, 0.25 s, 0.45 s; the newest fix has a +20 mm X outlier spike
+    fixes = [
+        (50_000_000, (0.005, 0.0)),
+        (250_000_000, (0.025, 0.0)),
+        (450_000_000, (0.065, 0.0)),  # true is 0.045 -> +20 mm spike
+    ]
+    res = causal_median_xy(500_000_000, fixes, motion)
+    assert res is not None
+    x, y, latest_ts = res
+    # True x at t=0.50 s is 0.050 m; 3-fix causal median completely rejects the +20 mm outlier
+    assert x == pytest.approx(0.050, abs=1e-6)
+    assert y == pytest.approx(0.0, abs=1e-6)
+    assert latest_ts == 450_000_000
+
+    # Reverse motion (-0.05 m/s) preserves negative displacement across all 3 fixes
+    rev_motion = [(i * 10_000_000, -0.05, 0.0) for i in range(51)]
+    rev_fixes = [
+        (50_000_000, (-0.0025, 0.0)),
+        (250_000_000, (-0.0125, 0.0)),
+        (450_000_000, (-0.0225, 0.0)),
+    ]
+    rev_res = causal_median_xy(500_000_000, rev_fixes, rev_motion)
+    assert rev_res is not None
+    assert rev_res[0] == pytest.approx(-0.025, abs=1e-6)
+
+    # Freshness gate: latest fix older than 250 ms returns None
+    assert causal_median_xy(750_000_000, fixes, motion) is None
+
+    # Future fixes (> t_ns) are ignored strictly causally
+    future_fixes = [(450_000_000, (0.045, 0.0)), (550_000_000, (9.99, 9.99))]
+    fut_res = causal_median_xy(500_000_000, future_fixes, motion)
+    assert fut_res is not None
+    assert fut_res[0] == pytest.approx(0.050, abs=1e-6)
+    assert fut_res[2] == 450_000_000
 
 
 def test_rotate_command_coupled_pivot_hold_and_caps():
