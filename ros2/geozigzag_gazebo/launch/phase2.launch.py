@@ -133,10 +133,15 @@ def _launch_setup(context):
             "camera_sensors_enabled": camera_sensors_enabled,
         }
     )
-    world, ground_truth = write_scenario_outputs(scenario, Path(value("output_dir")).resolve())
+    import os
+    output = Path(value("output_dir")).resolve()
+    if os.getenv("GZZ3_SCENE"):
+        from experiments.phase3a.runtime import prepare
+        world, ground_truth = prepare(scenario, output, domain_id, namespace)
+    else:
+        world, ground_truth = write_scenario_outputs(scenario, output)
 
     # Experimental simulator sidecar. Never published into ROS.
-    import os
     from xml.etree import ElementTree as ET
     pose_plugin = os.getenv("GZZ_POSE_PLUGIN")
     if pose_plugin:

@@ -1,0 +1,6 @@
+name: diagnostic_touch
+initial_pose: {x_m: -4.65, y_m: 0.0, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: ground_only, duration_s: 1.0}
+  - {type: drive_distance, distance_m: 1.20, speed_mps: 0.15, timeout_s: 13.0}
+  - {type: observe, label: contact, duration_s: 1.0}

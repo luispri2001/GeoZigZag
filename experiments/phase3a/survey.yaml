@@ -1,0 +1,10 @@
+name: central
+initial_pose: {x_m: -4.65, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: rotate_to, yaw_deg: 25, speed_rad_s: 0.65, timeout_s: 13}
+  - {type: observe, label: initial_oblique, duration_s: 1.0}
+  - {type: rotate_to, yaw_deg: 0, speed_rad_s: 0.65, timeout_s: 13}
+  - {type: observe, label: initial, duration_s: 1.0}
+  - {type: rotate_to, yaw_deg: 90, speed_rad_s: 0.65, timeout_s: 13}
+  - {type: drive_distance, distance_m: 1.65, speed_mps: 0.35, timeout_s: 22}
+  - {type: observe, label: transverse_complete, duration_s: 1.0}

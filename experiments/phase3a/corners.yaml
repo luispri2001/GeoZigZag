@@ -1,0 +1,12 @@
+name: corners
+initial_pose: {x_m: -5.8, y_m: -2.35, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: corner_1, duration_s: 2.0}
+  - {type: drive_distance, distance_m: 11.6, speed_mps: 0.38, timeout_s: 50}
+  - {type: observe, label: corner_2, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: 90, speed_rad_s: 0.65, timeout_s: 15}
+  - {type: drive_distance, distance_m: 4.7, speed_mps: 0.38, timeout_s: 25}
+  - {type: observe, label: corner_3, duration_s: 2.0}
+  - {type: rotate_to, yaw_deg: 180, speed_rad_s: 0.65, timeout_s: 15}
+  - {type: drive_distance, distance_m: 11.6, speed_mps: 0.38, timeout_s: 50}
+  - {type: observe, label: corner_4, duration_s: 2.0}

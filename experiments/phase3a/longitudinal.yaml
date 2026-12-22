@@ -1,0 +1,6 @@
+name: longitudinal_control
+initial_pose: {x_m: -6.5, y_m: -0.5, yaw_deg: 0.0}
+actions:
+  - {type: observe, label: approach, duration_s: 1.0}
+  - {type: drive_distance, distance_m: 0.65, speed_mps: 0.25, timeout_s: 10.0}
+  - {type: observe, label: finish, duration_s: 1.0}

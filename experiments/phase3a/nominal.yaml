@@ -1,0 +1,5 @@
+name: maize_nominal
+seed: 301
+field: {length_m: 13.0, width_m: 6.0, heading_deg: 17.0}
+rows: {count: 3, length_m: 7.0, spacing_m: 1.05, height_m: 0.8}
+robot_pose: {x_m: -4.65, y_m: -0.5, yaw_deg: 0.0}
