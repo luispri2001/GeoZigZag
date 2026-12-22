@@ -153,6 +153,10 @@ def _launch_setup(context):
         ET.SubElement(plugin, "output").text = str(world.parent / "poses.csv")
         tree.write(world, encoding="unicode")
 
+    if os.getenv("GZZ3_SCENE") == "maize":
+        from experiments.phase3a.runtime import seal_world
+        seal_world(world, ground_truth)
+
     # gzserver is an ExecuteProcess in gazebo_ros, so provide its ROS parameters via a file.
     gazebo_parameters = TemporaryDirectory(prefix="geozigzag_gazebo_")
     gazebo_params_file = Path(gazebo_parameters.name) / "params.yaml"

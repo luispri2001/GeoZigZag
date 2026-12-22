@@ -80,3 +80,14 @@ def prepare(scenario, output, domain, namespace):
         ET.SubElement(plugin, "output").text = str(output / "contacts.csv")
     tree.write(world, encoding="unicode")
     return world, truth
+
+
+def seal_world(world, truth):
+    """Bind new simulation evidence to the exact SDF passed to gzserver."""
+    import hashlib
+    import json
+    manifest = json.loads(truth.read_text())
+    if "world_sha256" in manifest:
+        manifest.setdefault("generator_world_sha256", manifest["world_sha256"])
+    manifest["world_sha256"] = hashlib.sha256(world.read_bytes()).hexdigest()
+    truth.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")

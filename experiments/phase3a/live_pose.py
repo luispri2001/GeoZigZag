@@ -17,6 +17,18 @@ from pyproj import Geod
 GEOD = Geod(ellps="WGS84")
 
 
+def matched_indices(fix_ns, imu_ns, odom_ns):
+    """Match stationary fixes causally using the feedback freshness bounds."""
+    if (len(fix_ns) < 3 or not imu_ns or abs(odom_ns - fix_ns[-1]) > 250_000_000
+            or any(not 0 < b-a <= 250_000_000 for a,b in zip(fix_ns, fix_ns[1:]))
+            or any(b < a for a,b in zip(imu_ns, imu_ns[1:]))):
+        return None
+    indices = np.searchsorted(imu_ns, fix_ns, side="right") - 1
+    if any(i < 0 or t-imu_ns[i] > 60_000_000 for i,t in zip(indices,fix_ns)):
+        return None
+    return indices.tolist()
+
+
 def snapshot_live_pose(
     origin_lat_lon: list[float],
     *,
@@ -72,7 +84,12 @@ def snapshot_live_pose(
                 and tf_buffer.can_transform("base_link", "imu_link", Time())
                 and tf_buffer.can_transform("base_link", "ublox_rtk_base_link", Time())
             ):
-                break
+                indices = matched_indices([v[0] for v in fixes[-min_fixes:]],
+                                          [v[0] for v in imus], odoms[-1][0])
+                if indices is not None:
+                    break
+        else:
+            raise RuntimeError("Timed out waiting for synchronized GNSS, IMU, odometry and TF")
         if len(fixes) < min_fixes or not imus or not odoms:
             raise RuntimeError(f"Insufficient live sensor samples (fixes={len(fixes)}, imu={len(imus)}, odom={len(odoms)})")
         if not (
@@ -88,10 +105,7 @@ def snapshot_live_pose(
         # Compute base_link ENU for the last min_fixes fixes using matched IMU attitude.
         enus = []
         yaws = []
-        imu_times = [t for t, _ in imus]
-        for ft, lat, lon in fixes[-min_fixes:]:
-            # Latest IMU <= ft (or nearest if slightly out of order)
-            idx = max(0, min(len(imus) - 1, int(np.searchsorted(imu_times, ft, side="right")) - 1))
+        for idx, (ft, lat, lon) in zip(indices, fixes[-min_fixes:]):
             rot = imus[idx][1] @ mount.T
             lever = rot @ lever_body
             az, _, d = GEOD.inv(origin_lat_lon[1], origin_lat_lon[0], lon, lat)
@@ -109,6 +123,8 @@ def snapshot_live_pose(
             "yaw_rad": yaw_mean,
             "max_scatter_m": scatter,
             "fix_count": min_fixes,
+            "fix_stamps_ns": [v[0] for v in fixes[-min_fixes:]],
+            "imu_stamps_ns": [imus[i][0] for i in indices],
             "encoder_odom": {
                 "stamp_ns": int(last_odom[0]),
                 "x_m": last_odom[1],

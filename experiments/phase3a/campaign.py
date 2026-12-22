@@ -622,6 +622,19 @@ def main(argv: list[str] | None = None) -> int:
         if spec.scenario_id in done_ids:
             print(f"[SKIP] {spec.scenario_id} already recorded", flush=True)
             continue
+        existing_run = summary_path.parent / spec.scenario_id
+        if existing_run.exists():
+            # Never rerun or overwrite a partial experiment on resume.
+            record = existing_run / "result.json"
+            recovered = json.loads(record.read_text()) if record.is_file() else {}
+            if recovered.get("scenario_id", spec.scenario_id) != spec.scenario_id:
+                raise ValueError("Mismatched recovered scenario")
+            recovered.setdefault("scenario_id", spec.scenario_id)
+            recovered.setdefault("status", "INCOMPLETE_PRESERVED")
+            results.append(recovered)
+            print(f"[RECOVER] {spec.scenario_id}: {recovered['status']}", flush=True)
+            summary_path.write_text(json.dumps({"scenarios": results}, indent=2, allow_nan=False) + "\n")
+            continue
         print(f"\n=== RUNNING {spec.scenario_id}: {spec.label} ({spec.description}) ===", flush=True)
         res = run_scenario(
             runs_root,

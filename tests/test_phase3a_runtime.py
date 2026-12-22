@@ -87,3 +87,35 @@ def test_pty_rejects_arbitrary_commands_before_spawn(tmp_path):
     with pytest.raises(ValueError, match="isolated"):
         run_controller_with_pty(["/bin/true"], env={}, log_path=tmp_path/"log")
     assert not (tmp_path/"log").exists()
+
+
+def test_hash_launched_world_after_plugins(tmp_path):
+    import hashlib
+    from experiments.phase3a.runtime import seal_world
+    truth, world = tmp_path/"truth.json", tmp_path/"field.world"
+    truth.write_text(json.dumps({"world_sha256": "generator"}))
+    world.write_text("<sdf><world><plugin/></world></sdf>")
+    seal_world(world, truth)
+    final = json.loads(truth.read_text())
+    assert final["generator_world_sha256"] == "generator"
+    assert final["world_sha256"] == hashlib.sha256(world.read_bytes()).hexdigest()
+
+
+def test_recover_campaign_without_reacquiring(tmp_path):
+    from experiments.phase3a.campaign import main
+    path = tmp_path/"campaign"/"S05"
+    path.mkdir(parents=True)
+    (path/"result.json").write_text(json.dumps({"scenario_id":"S05","stages":{"perimeter":"PASS"}}))
+    assert main([str(tmp_path),"--scenarios","S05"]) == 0
+    saved = json.loads((path.parent/"summary.json").read_text())["scenarios"][0]
+    assert saved["status"] == "INCOMPLETE_PRESERVED"
+    assert "status" not in json.loads((path/"result.json").read_text())
+
+
+def test_snapshot_needs_causal_imu_and_recent_navigation():
+    from experiments.phase3a.live_pose import matched_indices
+    times = [100_000_000,300_000_000,500_000_000]
+    assert matched_indices(times, times, 505_000_000) == [0,1,2]
+    assert matched_indices(times, times[1:], 505_000_000) is None
+    assert matched_indices(times, times, 800_000_000) is None
+    assert matched_indices(times, times[:2], 505_000_000) is None
