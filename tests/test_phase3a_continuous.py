@@ -101,3 +101,12 @@ def test_live_snapshot_rejects_nonfinite_pose(field, value):
     snapshot[field] = value
     with pytest.raises(ValueError, match="20 mm entry quality gate"):
         validate_live_snapshot(snapshot)
+
+
+def test_complementary_looks_return_to_transverse_heading():
+    from experiments.phase3a.continuous import complementary_actions
+    for heading in (90.,-90.):
+        actions = complementary_actions(heading)
+        assert not any(a["type"]=="drive_distance" for a in actions)
+        assert actions[-1]["yaw_deg"] == heading
+        assert sum(a["type"]=="observe" for a in actions) == 2

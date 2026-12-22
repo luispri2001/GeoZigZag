@@ -150,8 +150,20 @@ def build_continuous_route(
     return out, enu_out
 
 
+def complementary_actions(heading):
+    """Fixed additional views in the open headland, without entering an unknown row."""
+    def turn(yaw):
+        return dict(type="rotate_to", yaw_deg=yaw, speed_rad_s=.65, timeout_s=15)
+    return [turn(0.), dict(type="observe",label="along_station",duration_s=1.5),
+            turn(-math.copysign(25.,heading)),
+            dict(type="observe",label="reverse_oblique",duration_s=1.5),turn(heading)]
+
+
 def write_continuous_configs(spec: ScenarioSpec, cfg_dir: Path) -> dict[str, Path]:
     paths = write_scenario_files(spec, cfg_dir)
+    profile = yaml.safe_load(paths["survey_profile"].read_text())
+    profile["actions"].extend(complementary_actions(math.copysign(90.,spec.survey_transverse_m)))
+    paths["survey_profile"].write_text(yaml.safe_dump(profile,sort_keys=False))
     max_row_len = max(spec.cornfield_opts.get("row_lengths_m") or [spec.row_length_m])
     survey_x = spec.survey_x_m if spec.survey_x_m is not None else (-max_row_len / 2.0 - 1.15)
     L, W = spec.field_length_m, spec.field_width_m
@@ -203,7 +215,9 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
     path = runs_root / "continuous" / run_name
     if path.exists():
         raise FileExistsError(f"Refusing to reuse existing continuous run dir: {path}")
-    estimate = check_storage(shutil.disk_usage(runs_root).free, 95) + 4 * GIB
+    # The RGB-D runner is capped at 75 s by isolated.sh. Allow five more
+    # seconds for recorder startup/flush plus 4 GiB for navigation and video.
+    estimate = check_storage(shutil.disk_usage(runs_root).free, 80) + 4 * GIB
     if shutil.disk_usage(runs_root).free < 15 * GIB + estimate:
         raise RuntimeError("Insufficient storage reserve for continuous run")
 
@@ -298,7 +312,7 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         p_rec = _start("record", perim_dir, "record.log", str(cfg["survey_yaml"]), corners_flag="1")
         wait_for(p_rec, perim_dir / "record.log", "All requested topics are subscribed", 25)
         perim_yaw = math.radians(spec.heading_deg + 90.0)
-        p_run = _start("drive", perim_dir, "drive.log", str(cfg["survey_yaml"]), str(cfg["continuous_corners"]), str(perim_yaw))
+        p_run = _start("drive", perim_dir, "drive.log", str(cfg["survey_yaml"]), str(cfg["continuous_corners"]), str(perim_yaw), corners_flag="1")
         deadline = time.monotonic() + 260
         while p_run.poll() is None:
             if shutil.disk_usage(runs_root).free < 16 * GIB:

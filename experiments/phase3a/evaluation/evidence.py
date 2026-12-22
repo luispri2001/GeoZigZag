@@ -47,6 +47,26 @@ def reconstruction_map(folder, comp, output):
     plt.close(fig)
 
 
+def score_abstention(folder, output):
+    """Use a valid initial station for row diagnostics only. Never build a boundary."""
+    from ..corners import samples, summarize
+    from .compare import compare_scenario
+    candidate = load(folder/"replay/candidate_imu.json")
+    if not candidate or candidate.get("planner") or not (folder/"A.json").exists():
+        return {}
+    fixes = samples(folder/"survey/bag")
+    anchor = fixes[0]["base_lat_lon"]
+    try:
+        initial = summarize([r for r in fixes if r["stamp_ns"] - fixes[0]["stamp_ns"] < 800000000], anchor)
+    except ValueError:
+        return {}
+    station = output/f"{folder.name}_station_only.json"
+    station.write_text(json.dumps(dict(origin_lat_lon=anchor,initial=initial,planning_allowed=False)))
+    return compare_scenario(a_path=folder/"A.json",replay_dir=folder/"replay",
+                            survey_dir=folder/"survey",fixes_path=station,
+                            output_dir=output/f"{folder.name}_diagnostic")
+
+
 def build(root, output):
     output.mkdir(parents=True,exist_ok=False)
     rows, records = [], []
@@ -56,6 +76,9 @@ def build(root, output):
             continue
         folder = path.parent
         comparison = load(folder/"score/comparison.json")
+        if not comparison and rec["status"] == "BOUNDARY_FAILED":
+            comparison = score_abstention(folder,output)
+            rec["comparison_summary"] = comparison
         reconstruction_map(folder, comparison, output)
         records.append(rec)
         rows.append(dict(id=folder.name, group="holdout" if folder.name in ("S08","S09") else "development",
