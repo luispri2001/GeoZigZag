@@ -28,16 +28,49 @@ def verify_axes(points):
     return max(errors)
 
 
+_CORNFIELD_ALLOWED_KEYS = frozenset({
+    "plant_spacing_m",
+    "plant_jitter_m",
+    "lateral_jitter_m",
+    "missing_plant_ids",
+    "row_offsets_m",
+    "row_lengths_m",
+    "scale_range",
+    "stem_radius_m",
+    "stem_height_m",
+    "canopy_collision_enabled",
+})
+
+
+def load_cornfield_opts(opts_path: str | None) -> dict:
+    """Load validated extra kwargs for ``cornfield.generate`` from JSON."""
+    import json
+    if not opts_path:
+        return {}
+    raw = json.loads(Path(opts_path).resolve(strict=True).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("GZZ3_CORNFIELD_OPTS must contain a JSON object")
+    unknown = set(raw) - _CORNFIELD_ALLOWED_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported cornfield options: {sorted(unknown)}")
+    opts = dict(raw)
+    if "scale_range" in opts and isinstance(opts["scale_range"], list):
+        opts["scale_range"] = tuple(opts["scale_range"])
+    return opts
+
+
 def prepare(scenario, output, domain, namespace):
     if (domain, namespace, os.getenv("ROS_LOCALHOST_ONLY")) != (221, "/wildboar_sim", "1"):
         raise ValueError("Isolated Phase 3A domain required")
+    opts = {}
     if os.environ["GZZ3_SCENE"] == "probe":
         from geozigzag_gazebo.scenario import write_scenario_outputs as generate
     elif os.environ["GZZ3_SCENE"] == "maize":
         from experiments.phase3a.simulation.cornfield import generate
+        opts = load_cornfield_opts(os.getenv("GZZ3_CORNFIELD_OPTS"))
     else:
         raise ValueError("Unknown scene")
-    world, truth = generate(scenario, output)
+    world, truth = generate(scenario, output, **opts)
     tree = ET.parse(world)
     root = tree.find("world")
     root.find("spherical_coordinates/heading_deg").text = "180"

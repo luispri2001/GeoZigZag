@@ -111,6 +111,41 @@ class ContactEpisodeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cannot precede"):
                 analyze_contacts(path, end_stamp_ns=19)
 
+    def test_truncated_trailing_line_requires_opt_in_and_never_drops_interior_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clean = Path(directory) / "clean.csv"
+            collision_rows(clean, [
+                [10, "wildboar_sim::left_wheel::collision", "field::link::collision", 0, 0, 0, 4],
+                [20, "wildboar_sim::bumper::collision", "plant_r001_p0001::plant::stem", 1.0, -1.05, 0.4, 2],
+            ])
+            clean_report = analyze_contacts(clean, allow_truncated_tail=True)
+            self.assertEqual(clean_report["truncated_tail_rows"], 0)
+
+            truncated = Path(directory) / "truncated.csv"
+            truncated.write_text(
+                clean.read_text(encoding="utf-8") + "16233000000",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "invalid contact row 4"):
+                analyze_contacts(truncated)
+
+            report = analyze_contacts(truncated, allow_truncated_tail=True)
+            self.assertEqual(report["truncated_tail_rows"], 1)
+            self.assertEqual(report["raw_contact_rows"], 2)
+            self.assertEqual(report["ground_wheel_rows_filtered"], 1)
+            self.assertEqual(report["crop_contact_rows"], 1)
+            self.assertEqual(report["distinct_plants_affected"], 1)
+
+            interior_bad = Path(directory) / "interior_bad.csv"
+            interior_bad.write_text(
+                "stamp_ns,collision1,collision2,x,y,z,points\n"
+                "10,wildboar_sim::bumper\n"
+                "20,wildboar_sim::bumper,plant_r001_p0001::stem,0,0,0,1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "invalid contact row 2"):
+                analyze_contacts(interior_bad, allow_truncated_tail=True)
+
 
 if __name__ == "__main__":
     unittest.main()

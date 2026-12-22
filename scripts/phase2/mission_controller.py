@@ -201,8 +201,8 @@ def load_route(path_arg: str, expected_sha256: str, position_tolerance_hint: flo
     if "latitude" in route or "longitude" in route:
         raise ControllerError("route must use local Odom XY; geographic coordinates are forbidden")
     if "row_count" in route:
-        require(type(route["row_count"]) is int and route["row_count"] == 2,
-                "this nominal prototype requires row_count=2")
+        require(type(route["row_count"]) is int and route["row_count"] >= 1,
+                "route row_count must be an integer >= 1")
 
     gate = route.get("entry_gate")
     require(isinstance(gate, dict), "route entry_gate object is required")
@@ -766,9 +766,10 @@ class MissionController(Node):
                         "max_angular_speed_rad_s": self.limits.max_angular_speed_rad_s,
                     })
         previous_xy = (self.entry.x_m, self.entry.y_m)
-        for waypoint in self.waypoints:
+        for idx, waypoint in enumerate(self.waypoints):
+            next_action = self.waypoints[idx + 1].action if idx + 1 < len(self.waypoints) else None
             self.active_waypoint = waypoint
-            self._execute_waypoint(waypoint, previous_xy)
+            self._execute_waypoint(waypoint, previous_xy, next_action=next_action)
             self._zero()
             self._event("waypoint_reached", waypoint=waypoint,
                         cross_track_error_m=self._current_cross_track(waypoint, previous_xy),
@@ -782,7 +783,13 @@ class MissionController(Node):
         self._event("mission_complete", waypoint=final, settled_stop_verified=True,
                     stop_verification=stop_report, completed_waypoint_count=len(self.waypoints))
 
-    def _execute_waypoint(self, waypoint: Waypoint, start_xy: tuple[float, float]) -> None:
+    def _execute_waypoint(
+        self,
+        waypoint: Waypoint,
+        start_xy: tuple[float, float],
+        *,
+        next_action: str | None = None,
+    ) -> None:
         self._check_fresh_data()
         require(self.pose is not None and self.clock_stamp_ns is not None, "no pose/clock at waypoint start")
         rotation_target_xy = (waypoint.x_m, waypoint.y_m)
@@ -842,6 +849,15 @@ class MissionController(Node):
         self._event("waypoint_started", waypoint=waypoint, planned_segment_length_m=segment_length)
         tick_period_s = 1.0 / self.args.control_rate_hz
         next_tick_wall = time.monotonic()
+        init_cos, init_sin = math.cos(self.pose["yaw_rad"]), math.sin(self.pose["yaw_rad"])
+        init_dx = self.pose["x_m"] - rotation_target_xy[0]
+        init_dy = self.pose["y_m"] - rotation_target_xy[1]
+        rot_rx_filt = init_dx * init_cos + init_dy * init_sin
+        rot_ry_filt = -init_dx * init_sin + init_dy * init_cos
+        rot_int_x = 0.0
+        rot_int_y = 0.0
+        recentering = False
+        last_rot_tick = start_wall
         while True:
             if self._stop_requested.is_set():
                 raise ControllerError("termination signal received during mission")
@@ -868,7 +884,17 @@ class MissionController(Node):
                 progress_value = progress * length
                 position_error = distance_xy(pose_xy, (waypoint.x_m, waypoint.y_m))
                 yaw_error = wrap_angle(waypoint.yaw_rad - self.pose["yaw_rad"])
-                if position_error <= self.limits.position_tolerance_m:
+                seg_dx = waypoint.x_m - start_xy[0]
+                seg_dy = waypoint.y_m - start_xy[1]
+                seg_len = max(1e-9, math.hypot(seg_dx, seg_dy))
+                along_remaining = (
+                    (waypoint.x_m - pose_xy[0]) * seg_dx + (waypoint.y_m - pose_xy[1]) * seg_dy
+                ) / seg_len
+                arrived = position_error <= self.limits.position_tolerance_m and (
+                    next_action != "rotate"
+                    or along_remaining <= min(0.005, 0.25 * self.limits.position_tolerance_m)
+                )
+                if arrived:
                     self._publish_twist(0.0, clamp(self.limits.heading_gain * yaw_error,
                                                    -self.limits.max_angular_speed_rad_s,
                                                    self.limits.max_angular_speed_rad_s))
@@ -880,6 +906,16 @@ class MissionController(Node):
                                           progress_epsilon=progress_epsilon,
                                           regression_bound=regression_bound)
                     linear, angular = self._drive_command(waypoint, start_xy, pose_xy, cross_track)
+                    if (
+                        next_action == "rotate"
+                        and position_error <= self.limits.position_tolerance_m
+                        and abs(yaw_error) < math.pi / 4.0
+                    ):
+                        linear = clamp(
+                            max(linear, min(0.02, 0.2 * self.limits.max_linear_speed_mps)),
+                            0.0,
+                            self.limits.max_linear_speed_mps,
+                        )
                     self._publish_twist(linear, angular)
             else:
                 drift = distance_xy(pose_xy, rotation_target_xy)
@@ -890,29 +926,109 @@ class MissionController(Node):
                         f"rotate waypoint {waypoint.sequence} drift {planned_drift:.3f} m exceeds bound")
                 yaw_error = wrap_angle(waypoint.yaw_rad - self.pose["yaw_rad"])
                 if abs(yaw_error) <= self.limits.heading_tolerance_rad:
-                    require(drift <= self.limits.position_tolerance_m,
-                            f"rotate waypoint {waypoint.sequence} did not remain in place")
                     planned_tolerance = (
                         self.entry.position_tolerance_m if is_entry_leg
                         else self.limits.position_tolerance_m
                     )
-                    require(planned_drift <= planned_tolerance,
-                            f"rotate waypoint {waypoint.sequence} endpoint misses the planned position tolerance")
-                    self._zero()
-                    return
-                self._update_progress(abs(yaw_error), start_wall, maximize=False,
-                                      progress_epsilon=progress_epsilon,
-                                      regression_bound=regression_bound)
-                angular = clamp(self.limits.heading_gain * yaw_error,
-                                -self.limits.max_angular_speed_rad_s,
-                                self.limits.max_angular_speed_rad_s)
-                self._publish_twist(0.0, angular)
+                    if drift <= self.limits.position_tolerance_m and planned_drift <= planned_tolerance:
+                        self._zero()
+                        return
+                    cos_y, sin_y = math.cos(self.pose["yaw_rad"]), math.sin(self.pose["yaw_rad"])
+                    ry_anchor = abs(-(pose_xy[0] - rotation_target_xy[0]) * sin_y + (pose_xy[1] - rotation_target_xy[1]) * cos_y)
+                    ry_planned = abs(-(pose_xy[0] - waypoint.x_m) * sin_y + (pose_xy[1] - waypoint.y_m) * cos_y)
+                    if ry_anchor > self.limits.position_tolerance_m or ry_planned > planned_tolerance:
+                        require(drift <= self.limits.position_tolerance_m,
+                                f"rotate waypoint {waypoint.sequence} did not remain in place")
+                        require(planned_drift <= planned_tolerance,
+                                f"rotate waypoint {waypoint.sequence} endpoint misses the planned position tolerance")
+                    if not recentering:
+                        recentering = True
+                        self._max_progress = max(drift, planned_drift)
+                        self._last_progress_wall = time.monotonic()
+                    self._update_progress(
+                        max(drift, planned_drift), start_wall, maximize=False,
+                        progress_epsilon=0.002,
+                        regression_bound=self.limits.hard_cross_track_bound_m,
+                    )
+                    mid_xy = (
+                        0.5 * (rotation_target_xy[0] + waypoint.x_m),
+                        0.5 * (rotation_target_xy[1] + waypoint.y_m),
+                    )
+                    now_rot = time.monotonic()
+                    dt_rot = clamp(now_rot - last_rot_tick, 0.0, 0.25)
+                    last_rot_tick = now_rot
+                    linear, angular, rot_rx_filt, rot_ry_filt, rot_int_x, rot_int_y = self._rotate_command(
+                        mid_xy, pose_xy, self.pose["yaw_rad"], yaw_error,
+                        rot_rx_filt, rot_ry_filt, rot_int_x, rot_int_y, dt_rot,
+                        recenter_only=True,
+                    )
+                    self._publish_twist(linear, angular)
+                else:
+                    if recentering:
+                        recentering = False
+                        self._max_progress = abs(yaw_error)
+                    self._update_progress(abs(yaw_error), start_wall, maximize=False,
+                                          progress_epsilon=progress_epsilon,
+                                          regression_bound=regression_bound)
+                    now_rot = time.monotonic()
+                    dt_rot = clamp(now_rot - last_rot_tick, 0.0, 0.25)
+                    last_rot_tick = now_rot
+                    linear, angular, rot_rx_filt, rot_ry_filt, rot_int_x, rot_int_y = self._rotate_command(
+                        rotation_target_xy, pose_xy, self.pose["yaw_rad"], yaw_error,
+                        rot_rx_filt, rot_ry_filt, rot_int_x, rot_int_y, dt_rot,
+                        recenter_only=False,
+                    )
+                    self._publish_twist(linear, angular)
 
             next_tick_wall += tick_period_s
             now = time.monotonic()
             if next_tick_wall < now - tick_period_s:
                 next_tick_wall = now
             time.sleep(max(0.0, next_tick_wall - time.monotonic()))
+
+    def _rotate_command(
+        self,
+        target_xy: tuple[float, float],
+        pose_xy: tuple[float, float],
+        yaw_rad: float,
+        yaw_error: float,
+        rx_filt: float,
+        ry_filt: float,
+        int_x: float,
+        int_y: float,
+        dt_s: float,
+        *,
+        recenter_only: bool = False,
+    ) -> tuple[float, float, float, float, float, float]:
+        """Coupled nonholonomic pivot-hold compensating longitudinal creep and lateral ICR slip."""
+        cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
+        dx = pose_xy[0] - target_xy[0]
+        dy = pose_xy[1] - target_xy[1]
+        rx = dx * cos_y + dy * sin_y
+        ry = -dx * sin_y + dy * cos_y
+        alpha = 0.25
+        rx_filt = (1.0 - alpha) * rx_filt + alpha * rx
+        ry_filt = (1.0 - alpha) * ry_filt + alpha * ry
+
+        angular = clamp(
+            self.limits.heading_gain * yaw_error,
+            -self.limits.max_angular_speed_rad_s,
+            self.limits.max_angular_speed_rad_s,
+        )
+        if recenter_only:
+            rx_ref = 0.0
+        else:
+            sign_w = 1.0 if angular >= 0.0 else -1.0
+            int_y = clamp(int_y + ry_filt * abs(angular) * dt_s, -0.008, 0.008)
+            taper = clamp((abs(yaw_error) - self.limits.heading_tolerance_rad) / 0.25, 0.0, 1.0)
+            rx_max = min(0.017, 0.85 * self.limits.position_tolerance_m)
+            rx_ref = taper * clamp(sign_w * (2.5 * ry_filt + 5.0 * int_y), -rx_max, rx_max)
+
+        err_x = rx_ref - rx_filt
+        int_x = clamp(int_x + err_x * dt_s, -0.025, 0.025)
+        rot_linear_cap = min(0.05, 0.5 * self.limits.max_linear_speed_mps)
+        linear = clamp(2.8 * err_x + 2.5 * int_x, -rot_linear_cap, rot_linear_cap)
+        return linear, angular, rx_filt, ry_filt, int_x, int_y
 
     def _drive_command(self, waypoint: Waypoint, start_xy: tuple[float, float],
                        pose_xy: tuple[float, float], cross_track: float) -> tuple[float, float]:

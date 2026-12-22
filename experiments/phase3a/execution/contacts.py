@@ -57,24 +57,64 @@ def _plant_id(model: str, plant_ids: Mapping[str, str] | Iterable[str] | None) -
     return None
 
 
-def _read_rows(path: Path) -> tuple[list[dict], int, int]:
+def _read_rows(path: Path, *, allow_truncated_tail: bool = False) -> tuple[list[dict], int, int, int]:
+    if not isinstance(allow_truncated_tail, bool):
+        raise ValueError("allow_truncated_tail must be a boolean")
     rows = []
     source_order = []
+    truncated_tail_rows = 0
     with path.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         if not reader.fieldnames or not _REQUIRED.issubset(reader.fieldnames):
             raise ValueError(f"contact CSV must include {_REQUIRED}")
-        for line, raw in enumerate(reader, 2):
+        it = iter(reader)
+        line = 1
+        while True:
+            line += 1
             try:
-                stamp = int(raw["stamp_ns"])
-                count = int(raw["points"])
-                position = tuple(float(raw[k]) for k in ("x", "y", "z"))
-                first, second = raw["collision1"].strip(), raw["collision2"].strip()
+                raw = next(it)
+            except StopIteration:
+                break
+            except csv.Error as error:
+                if allow_truncated_tail:
+                    try:
+                        nxt = next(it, None)
+                    except csv.Error:
+                        nxt = "MORE"
+                    if nxt is None:
+                        truncated_tail_rows = 1
+                        break
+                raise ValueError(f"invalid contact row {line}: {error}") from error
+            try:
+                if raw.get(None):
+                    raise ValueError("unexpected extra columns")
+                stamp_raw = raw.get("stamp_ns")
+                points_raw = raw.get("points")
+                if stamp_raw is None or points_raw is None:
+                    raise ValueError("missing stamp_ns or points")
+                stamp = int(stamp_raw)
+                count = int(points_raw)
+                coords = [raw.get(k) for k in ("x", "y", "z")]
+                if any(v is None for v in coords):
+                    raise ValueError("missing contact position")
+                position = tuple(float(v) for v in coords)
+                c1_raw, c2_raw = raw.get("collision1"), raw.get("collision2")
+                if c1_raw is None or c2_raw is None:
+                    raise ValueError("missing collision name")
+                first, second = c1_raw.strip(), c2_raw.strip()
                 if stamp < 0 or count <= 0 or not first or not second:
                     raise ValueError("stamp, point count or collision name is invalid")
                 if not all(math.isfinite(v) for v in position):
                     raise ValueError("contact position is not finite")
-            except (TypeError, ValueError, KeyError) as error:
+            except (TypeError, ValueError, KeyError, AttributeError) as error:
+                if allow_truncated_tail:
+                    try:
+                        nxt = next(it, None)
+                    except csv.Error:
+                        nxt = "MORE"
+                    if nxt is None:
+                        truncated_tail_rows = 1
+                        break
                 raise ValueError(f"invalid contact row {line}: {error}") from error
             row = {"stamp_ns": stamp, "collision1": first, "collision2": second,
                    "position_m": position, "points": count, "source_line": line}
@@ -82,7 +122,7 @@ def _read_rows(path: Path) -> tuple[list[dict], int, int]:
             rows.append(row)
     reordered = sum(b < a for a, b in zip(source_order, source_order[1:]))
     rows.sort(key=lambda item: (item["stamp_ns"], item["source_line"]))
-    return rows, reordered, sum(row["points"] for row in rows)
+    return rows, reordered, sum(row["points"] for row in rows), truncated_tail_rows
 
 
 def _episodes(records: list[dict], gap_ns: int, end_stamp_ns: int | None) -> list[dict]:
@@ -124,6 +164,7 @@ def analyze_contacts(
     plant_ids: Mapping[str, str] | Iterable[str] | None = None,
     gap_ns: int = 50_000_000,
     end_stamp_ns: int | None = None,
+    allow_truncated_tail: bool = False,
 ) -> dict:
     """Return row, pair-episode, plant-episode and non-plant collision counts.
 
@@ -138,7 +179,9 @@ def analyze_contacts(
         raise ValueError("gap_ns must be a nonnegative integer")
     if end_stamp_ns is not None and (type(end_stamp_ns) is not int or end_stamp_ns < 0):
         raise ValueError("end_stamp_ns must be a nonnegative integer")
-    rows, reordered, points = _read_rows(source)
+    rows, reordered, points, truncated_tail_rows = _read_rows(
+        source, allow_truncated_tail=allow_truncated_tail
+    )
     if end_stamp_ns is not None and rows and end_stamp_ns < rows[-1]["stamp_ns"]:
         raise ValueError("end_stamp_ns cannot precede the last recorded contact")
     plant_rows: dict[str, list[dict]] = {}
@@ -192,6 +235,7 @@ def analyze_contacts(
         "end_stamp_ns": end_stamp_ns,
         "raw_contact_rows": len(rows),
         "raw_contact_points": points,
+        "truncated_tail_rows": truncated_tail_rows,
         "rows_reordered_for_analysis": reordered,
         "unclassified_rows": unclassified_rows,
         "ground_wheel_rows_filtered": filtered_wheel_rows,
@@ -216,18 +260,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("output_json", type=Path)
     parser.add_argument("--gap-s", type=float, default=0.05)
     parser.add_argument("--end-stamp-ns", type=int)
+    parser.add_argument("--allow-truncated-tail", action="store_true")
     args = parser.parse_args(argv)
     if not math.isfinite(args.gap_s) or args.gap_s < 0:
         parser.error("--gap-s must be nonnegative and finite")
     report = analyze_contacts(args.contact_csv, gap_ns=round(args.gap_s * 1e9),
-                              end_stamp_ns=args.end_stamp_ns)
+                              end_stamp_ns=args.end_stamp_ns,
+                              allow_truncated_tail=args.allow_truncated_tail)
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     with args.output_json.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
     print(json.dumps({key: report[key] for key in (
-        "raw_contact_rows", "ground_wheel_rows_filtered", "crop_contact_rows",
-        "distinct_plants_affected", "other_models_affected")}, indent=2))
+        "raw_contact_rows", "truncated_tail_rows", "ground_wheel_rows_filtered",
+        "crop_contact_rows", "distinct_plants_affected", "other_models_affected")}, indent=2))
     return 0
 
 

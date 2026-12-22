@@ -127,6 +127,7 @@ def main():
             c,s = math.cos(origin["yaw"]),math.sin(origin["yaw"])
             distance = 0.
             end = t
+            speed = vx
             for ts, speed in reversed(self.history):
                 if ts <= fix[0]:
                     break
