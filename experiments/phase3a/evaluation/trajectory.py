@@ -199,8 +199,13 @@ def read_csv(path):
     return out
 
 
-def _contact_end_stamp_ns(contacts_path: Path, pose_end_ns: int, *, max_skew_ns: int = 50_000_000) -> int:
-    """Allow small Gazebo plugin shutdown skew (<=50 ms) between 200 Hz poses and 1 kHz contacts."""
+def _contact_end_stamp_ns(contacts_path: Path, pose_end_ns: int, *, max_skew_ns: int = 500_000_000) -> int:
+    """Allow bounded Gazebo shutdown flush skew (<=500 ms) between 200 Hz poses and 1 kHz contacts.
+
+    ``pose_recorder.cc`` flushes every 100 rows (500 ms at 200 Hz) whereas
+    ``contact_recorder.cc`` flushes per callback, so up to one 500 ms flush
+    window can separate their final written rows on process shutdown.
+    """
     if not contacts_path.is_file():
         return pose_end_ns
     with contacts_path.open("rb") as stream:

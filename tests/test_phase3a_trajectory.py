@@ -421,10 +421,11 @@ def test_contact_end_stamp_handles_small_plugin_shutdown_skew(tmp_path: Path):
         "1004000000,wildboar_sim::wheel_1,field::link::collision,0,0,0,4\n",
         encoding="utf-8",
     )
-    # 4 ms shutdown skew (<= 50 ms) advances end_stamp_ns to last contact stamp
+    # 130 ms shutdown flush skew (<= 500 ms pose_recorder 100-row flush cadence) advances end_stamp_ns
     assert _contact_end_stamp_ns(csv_path, 1_000_000_000) == 1_004_000_000
-    # Skew > 50 ms fails closed by returning pose_end_ns (so analyze_contacts raises)
-    assert _contact_end_stamp_ns(csv_path, 900_000_000) == 900_000_000
+    assert _contact_end_stamp_ns(csv_path, 874_000_000) == 1_004_000_000
+    # Skew > 500 ms fails closed by returning pose_end_ns (so analyze_contacts raises)
+    assert _contact_end_stamp_ns(csv_path, 400_000_000) == 400_000_000
     # Truncated tail line falls back to prior complete contact row
     csv_path.write_text(
         "stamp_ns,collision1,collision2,x,y,z,points\n"
