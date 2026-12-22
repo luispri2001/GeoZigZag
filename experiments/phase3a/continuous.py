@@ -636,7 +636,7 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
 
 
 def main(argv: list[str] | None = None) -> int:
-    from .campaign import default_matrix
+    from .campaign import default_matrix, generalization_matrix
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs_root", type=Path)
     parser.add_argument("run_name")
@@ -650,7 +650,8 @@ def main(argv: list[str] | None = None) -> int:
             description="Nominal 3-row maize field (seed 301, continuous)",
         )
     else:
-        spec = next(s for s in default_matrix() if s.scenario_id == args.scenario_id)
+        pool = [*default_matrix(), *generalization_matrix()]
+        spec = next(s for s in pool if s.scenario_id == args.scenario_id)
     res = run_continuous(args.runs_root.resolve(), args.run_name, spec)
     print(json.dumps({"status": res["status"], "stages": res["stages"]}, indent=2))
     return 0 if res["status"] == "MISSION_COMPLETE" else 1

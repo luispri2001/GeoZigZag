@@ -256,3 +256,16 @@ def test_mission_controller_requires_reconstructed_certification_for_headland_bo
     )
     assert lim.hard_cross_track_bound_m == pytest.approx(0.03)
     assert lim.headland_rotation_drift_bound_m == pytest.approx(0.06)
+
+
+def test_frozen_generalization_matrix_generates_valid_continuous_configs(tmp_path):
+    from experiments.phase3a.campaign import generalization_matrix
+
+    specs = generalization_matrix()
+    assert [s.scenario_id for s in specs] == ["G01", "G02", "G03", "G04", "G05"]
+    assert len({s.seed for s in specs}) == 5
+    for spec in specs:
+        paths = write_continuous_configs(spec, tmp_path / spec.scenario_id)
+        assert paths["continuous_corners"].is_file()
+        assert paths["survey_profile"].is_file()
+        assert paths["cornfield_opts"].is_file()
