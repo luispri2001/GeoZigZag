@@ -110,3 +110,15 @@ def test_complementary_looks_return_to_transverse_heading():
         assert not any(a["type"]=="drive_distance" for a in actions)
         assert actions[-1]["yaw_deg"] == heading
         assert sum(a["type"]=="observe" for a in actions) == 2
+
+
+def test_headland_entry_avoids_single_about_face():
+    wps,_ = build_continuous_route(
+        [dict(x_m=-1.,y_m=-3.,yaw_rad=math.pi,action="drive",phase="row")],
+        survey_station_enu=(0.,0.),survey_station_yaw_rad=0.,
+        live_enu=(0.,0.),live_yaw_rad=math.pi/2)
+    last = 0.
+    for w in wps:
+        assert abs(math.remainder(w["yaw_rad"]-last,math.tau)) <= math.pi/2+1e-6
+        last = w["yaw_rad"]
+    assert (wps[-1]["x_m"],wps[-1]["y_m"]) == pytest.approx((-3.,1.))

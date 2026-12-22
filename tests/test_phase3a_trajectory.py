@@ -403,3 +403,9 @@ def test_topdown_and_side_by_side_video_smoke(tmp_path: Path):
     assert combined.is_file() and combined.stat().st_size > 2_000
     assert sbs["duration_s"] >= 1.9
 
+
+
+def test_live_entry_orientation_is_not_initial_turn_target():
+    from experiments.phase3a.evaluation.trajectory import entry_pose
+    comp = dict(continuous=True,station=[2.,3.],yaw=1.,poses=[[2.,3.,-2.]])
+    assert list(entry_pose(comp)) == [2.,3.,1.]

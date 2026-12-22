@@ -34,6 +34,14 @@ def pose_field(x, y, yaw, heading_deg=17.0):
     return np.column_stack((xy, wrap(np.asarray(yaw) - math.radians(heading_deg))))
 
 
+def entry_pose(comparison):
+    # The first command can be a large in-place turn. Its target yaw does
+    # not define the frame in which the estimator started.
+    if comparison.get("continuous") and "station" in comparison and "yaw" in comparison:
+        return np.array([*comparison["station"], comparison["yaw"]],float)
+    return np.asarray(comparison["poses"][0],float)
+
+
 def _odom_to_field_poses(xy_yaw: np.ndarray, origin_pose: np.ndarray) -> np.ndarray:
     pts = np.asarray(xy_yaw, dtype=float)
     if len(pts) == 0:
@@ -397,12 +405,14 @@ def score(
     if len(starts) != 1 or not ends:
         raise ValueError("expected one mission_start and a terminal mission event")
     t0, t1 = int(starts[0]["sim_stamp_ns"]), int(ends[-1]["sim_stamp_ns"])
+    field_entered = True
     if continuous_run:
         field_start_events = [e for e in events if e.get("event") == "waypoint_started"
                               and int(e.get("waypoint_sequence", -1)) == first_field_seq]
-        if not field_start_events:
-            raise ValueError("continuous run has no start event for the B field route")
-        t_split = int(field_start_events[0]["sim_stamp_ns"])
+        field_entered = bool(field_start_events)
+        if not field_entered and ends[-1]["event"] == "mission_complete":
+            raise ValueError("Completed mission missing field start")
+        t_split = int(field_start_events[0]["sim_stamp_ns"]) if field_entered else t1
         if not t0 <= t_split <= t1:
             raise ValueError("continuous field split is outside mission time")
 
@@ -442,7 +452,7 @@ def score(
     est_rows.sort(key=lambda r: int(r["stamp_ns_int"]))
     est_t = np.array([int(r["stamp_ns_int"]) for r in est_rows], dtype=np.int64)
     est_local = np.array([[r["x"], r["y"], r["yaw"]] for r in est_rows], dtype=float)
-    est_abs = _odom_to_field_poses(est_local, b[0])
+    est_abs = _odom_to_field_poses(est_local, entry_pose(comparison))
     good = (est_t >= t0) & (est_t <= t1)
     estimate = est_abs[good]
     estimate_t = est_t[good]
@@ -461,7 +471,7 @@ def score(
         if field_reference.ndim != 2 or field_reference.shape[1] < 3 or len(field_reference) != len(b_field):
             raise ValueError("continuous original B poses do not align with field mission waypoints")
         b_field = field_reference
-    if continuous_run:
+    if continuous_run and field_entered:
         assert t_split is not None
         field_time_mask = times >= t_split
         estimate_field_mask = estimate_t >= t_split
@@ -588,7 +598,7 @@ def score(
         "c_path_progress_fraction": float(min(1.0, b_vs_c["path_length_m"] / b_route_len)) if b_route_len > 1e-9 else 0.0,
     }
 
-    rotation_drifts = _compute_rotation_drifts(events, times, truth, estimate_t, estimate, b[0], t1)
+    rotation_drifts = _compute_rotation_drifts(events, times, truth, estimate_t, estimate, entry_pose(comparison), t1)
 
     # Separate approach vs field metrics using the same phase split as pairwise scores.
     approach_phases = {"entry_connector", "approach"}
@@ -604,12 +614,12 @@ def score(
         phase_split = min(field_starts) if field_starts else (max(app_ends) if app_ends else t1)
         app_route = _odom_to_field_poses(
             np.array([[float(w["x_m"]), float(w["y_m"]), float(w["yaw_rad"])] for w in approach_wps], float),
-            b[0],
+            entry_pose(comparison),
         )
         fld_route = (
             _odom_to_field_poses(
                 np.array([[float(w["x_m"]), float(w["y_m"]), float(w["yaw_rad"])] for w in field_wps], float),
-                b[0],
+                entry_pose(comparison),
             )
             if len(field_wps) >= 2
             else b
@@ -661,8 +671,8 @@ def score(
         references=dict(
             A_status=a_raw.get("status") if isinstance(a_raw, dict) else None,
             A_waypoints=int(len(a)),
-            B_waypoints=int(len(b)),
-            A_B_reference_lanes=comparison.get("lanes", []),
+            B_waypoints=int(len(metric_b)),
+            A_B_reference_lanes=comparison.get("field_lanes", comparison.get("lanes", [])),
             B_minimum_planned_clearance_m=b_min_clear,
         ),
         plant_clearance=dict(
@@ -680,6 +690,12 @@ def score(
             "The circular robot envelope and 32-gon swept hull are conservative screening envelopes.",
         ],
     )
+    if not field_entered:
+        result["approach_localization"] = result["estimate_vs_c"]
+        for key in ("b_vs_c","a_vs_c","estimate_vs_c","ground_truth","sensor_estimate","field_metrics"):
+            result[key] = None
+        coverage_metrics.update(c_longitudinal_coverage_fraction=0., c_path_progress_fraction=0.)
+    result["field_entered"] = field_entered
     output.mkdir(parents=True, exist_ok=True)
     (output / "trajectory_metrics.json").write_text(
         json.dumps(result, indent=2, allow_nan=False) + "\n",

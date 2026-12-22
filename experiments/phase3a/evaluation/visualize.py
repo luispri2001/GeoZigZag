@@ -21,6 +21,7 @@ import numpy as np
 from ..execution.contacts import analyze_contacts
 from .trajectory import (
     _odom_to_field_poses,
+    entry_pose,
     field_transform,
     pose_field,
     read_numeric_csv,
@@ -354,7 +355,7 @@ def render_topdown_video(
     est_rows, _ = read_numeric_csv(run / "estimate.csv", ("stamp_ns", "x", "y", "yaw"))
     est_rows.sort(key=lambda r: int(r["stamp_ns_int"]))
     est_t_all = np.array([int(r["stamp_ns_int"]) for r in est_rows], dtype=np.int64)
-    est_abs_all = _odom_to_field_poses(np.array([[r["x"], r["y"], r["yaw"]] for r in est_rows], float), b[0])
+    est_abs_all = _odom_to_field_poses(np.array([[r["x"], r["y"], r["yaw"]] for r in est_rows], float), entry_pose(comp))
     esel = (est_t_all >= t0) & (est_t_all <= t1)
     est_t = est_t_all[esel]
     estimate = est_abs_all[esel]

@@ -132,11 +132,25 @@ def build_continuous_route(
 
     if dist > min_drive_leg_m:
         hdg = math.atan2(by0, bx0)
-        _push(0.0, 0.0, hdg, "rotate", "approach")
-        n_steps = max(1, math.ceil(dist / step_m))
-        for i in range(1, n_steps + 1):
-            frac = i / n_steps
-            _push(bx0 * frac, by0 * frac, hdg, "drive", "approach")
+        # Avoid a single near-reversal on skid-steer. Project the approach
+        # on B's entry axis, then travel across the headland to the start.
+        # Both drives and all pivots remain subject to the full swept gate.
+        via = []
+        if abs(hdg) > math.radians(120):
+            ux, uy = math.cos(byaw0), math.sin(byaw0)
+            along = ux*bx0 + uy*by0
+            corner = (ux*along, uy*along)
+            if along > min_drive_leg_m and math.dist(corner,(bx0,by0)) > min_drive_leg_m:
+                via.append(corner)
+        x0 = y0 = 0.
+        for x1,y1 in [*via,(bx0,by0)]:
+            hdg = math.atan2(y1-y0,x1-x0)
+            _push(x0,y0,hdg,"rotate","approach")
+            n_steps = max(1,math.ceil(math.hypot(x1-x0,y1-y0)/step_m))
+            for i in range(1,n_steps+1):
+                frac = i/n_steps
+                _push(x0+(x1-x0)*frac,y0+(y1-y0)*frac,hdg,"drive","approach")
+            x0,y0 = x1,y1
         # The connector terminates at B[0]. Classify that shared endpoint as
         # field mission so evaluation splits at the actual entry into B.
         _push(bx0, by0, byaw0, "rotate", b_live[0]["phase"])
@@ -217,7 +231,7 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         raise FileExistsError(f"Refusing to reuse existing continuous run dir: {path}")
     # The RGB-D runner is capped at 75 s by isolated.sh. Allow five more
     # seconds for recorder startup/flush plus 4 GiB for navigation and video.
-    estimate = check_storage(shutil.disk_usage(runs_root).free, 80) + 4 * GIB
+    estimate = check_storage(shutil.disk_usage(runs_root).free, 80)
     if shutil.disk_usage(runs_root).free < 15 * GIB + estimate:
         raise RuntimeError("Insufficient storage reserve for continuous run")
 
@@ -472,6 +486,9 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         (path / "mission.json").write_text(json.dumps(mission, indent=2, allow_nan=False) + "\n")
         mission_sha = hashlib.sha256((path / "mission.json").read_bytes()).hexdigest()
 
+        # Recheck the separate navigation budget after capture and replay.
+        if shutil.disk_usage(runs_root).free < 19 * GIB:
+            raise RuntimeError("Insufficient reserve for mission recording")
         # Phase 4: Execute on the SAME live Gazebo!
         m_rec = _start("mission_record", path, "mission_record.log")
         wait_for(m_rec, path / "mission_record.log", "Subscribed to topic '/wildboar_sim/odom'", 25)
