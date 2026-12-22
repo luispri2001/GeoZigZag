@@ -615,8 +615,11 @@ def combine_side_by_side(
     if not top_path.is_file():
         raise FileNotFoundError(f"Top-down MP4 not found: {top_path}")
     h = int(target_height) - (int(target_height) % 2)
-    if all(p.with_suffix(".timestamps_ns").is_file() for p in (pov_path, top_path)):
-        return align_camera(pov_path, top_path, out_path, h)
+    if pov_path.name == "pov.mp4" and all(
+            p.with_suffix(".timestamps_ns").is_file() for p in (pov_path, top_path)):
+        report = align_camera(pov_path, top_path, out_path, h)
+        return dict(report, pov_mp4=str(pov_path), topdown_mp4=str(top_path),
+                    out_mp4=str(out_path), duration_s=_probe_video_duration_s(out_path))
     dur_pov = _probe_video_duration_s(pov_path)
     dur_top = _probe_video_duration_s(top_path)
     max_dur = max(dur_pov, dur_top)
@@ -691,10 +694,10 @@ def render_campaign_summary(summary_json: str | Path | Mapping[str, Any] | list[
             lambda s: (s.get("stages") or {}).get("execution") == "PASS"
             or bool((s.get("trajectory_metrics") or {}).get("completed"))
         )),
-        ("8. Zero Crop Contact", _stage_count(
+        ("8. Zero stem contacts", _stage_count(
             lambda s: (
                 ((s.get("stages") or {}).get("execution") == "PASS" or bool((s.get("trajectory_metrics") or {}).get("completed")))
-                and int((((s.get("trajectory_metrics") or {}).get("contacts") or {}).get("distinct_plants_affected", 0))) == 0
+                and ((s.get("trajectory_metrics") or {}).get("contacts") or {}).get("distinct_plants_affected") == 0
             )
         )),
     ]
@@ -703,9 +706,9 @@ def render_campaign_summary(summary_json: str | Path | Mapping[str, Any] | list[
     f_colors = ["#1d4ed8", "#2563eb", "#3b82f6", "#0284c7", "#0d9488", "#059669", "#16a34a", "#15803d"][::-1]
     bars = ax_funnel.barh(np.arange(len(f_names)), f_vals, color=f_colors, height=0.64, alpha=0.9)
     ax_funnel.set_yticks(np.arange(len(f_names)), f_names, fontsize=8.5)
-    ax_funnel.set_xlim(0, max(n * 1.18, 1.5))
+    ax_funnel.set_xlim(0, max(n * 1.29, 1.5))
     ax_funnel.set_xlabel(f"Scenarios passing (out of N={n})")
-    ax_funnel.set_title("(a) End-to-End Autonomous Stage Funnel", fontweight="bold", fontsize=10)
+    ax_funnel.set_title("(a) Staged simulation outcomes", fontweight="bold", fontsize=10)
     ax_funnel.grid(axis="x", alpha=0.25)
     for bar, val in zip(bars, f_vals):
         ax_funnel.text(val + 0.04 * max(n, 1), bar.get_y() + bar.get_height() / 2,
@@ -743,6 +746,8 @@ def render_campaign_summary(summary_json: str | Path | Mapping[str, Any] | list[
     b2 = ax_recon_r.bar(x + bw / 2, spc_plot, width=bw, color="#0d9488", alpha=0.85, label="|Spacing err| (cm)")
     ax_recon_r.set_ylabel("|Spacing error| (cm)", color="#0f766e")
     ax_recon_r.tick_params(axis="y", labelcolor="#0f766e")
+    ax_recon.margins(y=0.28)
+    ax_recon_r.margins(y=0.28)
     for idx_i, note in enumerate(recon_notes):
         if note:
             ax_recon.text(x[idx_i], max(dir_plot[idx_i], 0.02), note, ha="center", va="bottom",
@@ -771,13 +776,13 @@ def render_campaign_summary(summary_json: str | Path | Mapping[str, Any] | list[
         ab_mm.append(ab_val)
         bc_mm.append(bc_val)
         ec_mm.append(ec_val)
-        exec_tags.append("" if not math.isnan(bc_val) else str(s.get("status", "SKIP"))[:10])
+        exec_tags.append("" if not math.isnan(bc_val) else "No run")
 
     w3 = 0.26
-    ax_rmse.bar(x - w3, [0.0 if math.isnan(v) else v for v in ab_mm], width=w3, color="#64748b", label="A vs B lane RMSE")
+    ax_rmse.bar(x - w3, [0.0 if math.isnan(v) else v for v in ab_mm], width=w3, color="#64748b", label="A–B mean aisle RMSE")
     ax_rmse.bar(x, [0.0 if math.isnan(v) else v for v in bc_mm], width=w3, color="#dc2626", label="B vs C tracking RMSE")
     ax_rmse.bar(x + w3, [0.0 if math.isnan(v) else v for v in ec_mm], width=w3, color="#f59e0b", label="Estimate vs C XY RMSE")
-    ax_rmse.axhline(30.0, color="#111827", ls="--", lw=1.0, label="30 mm controller bound")
+    ax_rmse.margins(y=0.25)
     for idx_i, tag in enumerate(exec_tags):
         if tag:
             base_h = 0.0 if math.isnan(ab_mm[idx_i]) else ab_mm[idx_i]
@@ -814,6 +819,7 @@ def render_campaign_summary(summary_json: str | Path | Mapping[str, Any] | list[
                   label="Executed C swept clearance (0.30m hull)")
     ax_safety.axhline(0.063, color="#1d4ed8", ls="--", lw=1.0, label="0.063 m pre-execution gate")
     ax_safety.axhline(0.0, color="#991b1b", ls="-", lw=1.0, label="0.000 m hull contact limit")
+    ax_safety.margins(y=0.32)
     for idx_i, p_cnt in enumerate(c_plants):
         if p_cnt is not None:
             top_y = max(0.0, 0.0 if math.isnan(b_clr[idx_i]) else b_clr[idx_i], 0.0 if math.isnan(c_clr[idx_i]) else c_clr[idx_i])

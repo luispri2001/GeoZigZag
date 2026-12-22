@@ -114,8 +114,13 @@ def render(runs_root: Path, output: Path) -> int:
     if not cards:
         raise ValueError(f"No campaign results found under {runs_root}")
     rows = []
+    summary = output.parent / "campaign_summary.png"
+    overview = f'<img style="width:100%" src="{_rel(summary,output)}" alt="Campaign metrics">' if summary.exists() else ""
     for card in cards:
         video, map_path, thumbnail = _assets(card, output)
+        overlay = output.parent / (card["id"]+".svg")
+        if overlay.exists():
+            thumbnail = _rel(overlay, output)
         m = card["metrics"]
         if not isinstance(m, dict):
             m = {}
@@ -138,13 +143,15 @@ def render(runs_root: Path, output: Path) -> int:
         if not media:
             media = '<p class="muted">No video or trajectory figure has been saved yet.</p>'
         folder = card["dir"]
-        extra = [("Survey", folder/"survey_pov.mp4"), ("Camera", folder/"exec/pov.mp4"),
+        extra = [("Reconstruction", overlay), ("Survey", folder/"survey_pov.mp4"), ("Camera", folder/"exec/pov.mp4"),
                  ("Camera", folder/"pov.mp4"), ("Overhead", folder/"topdown.mp4"),
                  ("Metrics", folder/"eval/trajectory_metrics.json"), ("Run", folder/"result.json")]
         if card["id"].startswith("EXEC"):
             base = folder.parent/(folder.name+"_eval")
             extra.extend([("Overhead", base/"topdown.mp4"), ("Metrics", base/"trajectory_metrics.json"),
                           ("Survey", runs_root/"survey01_pov.mp4")])
+        if (folder/"combined.alignment.json").exists():
+            extra.append(("Frame alignment", folder/"combined.alignment.json"))
         links = " · ".join(f'<a href="{_rel(file,output)}">{label}</a>' for label,file in extra if file.is_file())
         stages = card.get("stages", {})
         stage_line = " · ".join(f"{html.escape(str(k))}: {html.escape(str(v))}" for k, v in stages.items()) if stages else ""
@@ -161,7 +168,7 @@ def render(runs_root: Path, output: Path) -> int:
 <title>GeoZigZag Phase 3A campaign</title><style>
 :root{{color-scheme:light;--ink:#17232b;--muted:#60717b;--line:#dce4e5;--green:#147d64;--amber:#956100}}*{{box-sizing:border-box}}body{{margin:0;background:#f3f6f5;color:var(--ink);font:16px/1.5 system-ui,sans-serif}}main{{max-width:1220px;margin:auto;padding:32px 22px 64px}}h1{{font-size:clamp(2rem,4vw,3.3rem);margin:.1em 0}}h2{{margin:0;font-size:1.35rem}}h2 small{{font-size:.92rem;font-weight:500;color:var(--muted)}}p{{margin:.35em 0;color:var(--muted)}}.summary,.card{{background:white;border:1px solid var(--line);border-radius:16px;box-shadow:0 6px 22px #17232b0a}}.summary{{padding:22px;margin:24px 0}}.summary strong{{color:var(--green);font-size:1.3rem}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:18px}}.card{{padding:20px;min-width:0}}header{{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}}.badge,.tag{{display:inline-block;border-radius:20px;padding:4px 10px;background:#edf1f0;font-size:.73rem;letter-spacing:.04em;white-space:nowrap}}.success{{background:#dcf4eb;color:#09664f}}.pending{{background:#fff1cf;color:var(--amber)}}.tag{{background:#dcecff;color:#17518b;margin-left:6px}}.facts{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:18px 0}}.fact{{border:1px solid var(--line);border-radius:9px;padding:9px;min-width:0}}.fact span{{display:block;font-size:.73rem;color:var(--muted)}}.fact strong{{font-size:1.03rem;overflow-wrap:anywhere}}.media{{display:grid;gap:10px}}video,.map img,.thumb{{display:block;width:100%;max-height:360px;object-fit:contain;background:#101719;border-radius:9px}}.map img{{background:#fff;border:1px solid var(--line)}}.stages{{font-size:.76rem;margin-top:12px}}.muted{{color:#819096}}svg{{width:100%;height:auto;max-height:230px}}.bar{{fill:#268d70}}.bar.fail{{fill:#d7a43c}}.axis{{stroke:#becbca}}.label{{font:12px system-ui;fill:#53646b}}@media(max-width:560px){{main{{padding:18px 12px}}.facts{{grid-template-columns:repeat(2,minmax(0,1fr))}}header{{display:block}}}}
 </style><main><h1>GeoZigZag · Phase 3A</h1><p>Offline index of simulated acquisition, reconstruction, planning, navigation and evaluation artifacts.</p>
-<section class="summary"><strong>{n_success} / {len(cards)} missions complete</strong><p>Includes development retries. Staged runs start at B. Continuous runs include approach. Historical combined videos have independent playback speeds. Foliage is visual, contacts measure stems. Missing metrics and media indicate evidence that has not been generated.</p>{svg}</section><section class="grid">{''.join(rows)}</section></main></html>'''
+<section class="summary"><strong>{n_success} / {len(cards)} missions complete</strong><p>Includes development retries. Staged runs start at B. Continuous runs include approach. Historical combined videos have independent playback speeds. Foliage is visual, contacts measure stems. Missing metrics and media indicate evidence that has not been generated.</p>{svg}{overview}</section><section class="grid">{''.join(rows)}</section></main></html>'''
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(document, encoding="utf-8")
     return len(cards)

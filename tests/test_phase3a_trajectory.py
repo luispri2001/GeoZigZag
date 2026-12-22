@@ -101,10 +101,20 @@ def _build_synthetic_run(
         [4.0, -0.520, 0.0],
         [4.0, -0.520, 1.5707963267948966],
     ]
+    if include_approach:
+        # Full B field-local path is aligned with the controller mission. The
+        # shared connector endpoint is the first field waypoint at x=-2 m.
+        b_poses = [
+            [-4.0, -0.520, 0.0], [-2.0, -0.520, 0.0],
+            [-2.0, -0.520, 0.0], [0.0, -0.520, 0.0],
+            [4.0, -0.520, 0.0], [4.0, -0.520, 1.5707963267948966],
+        ]
     b0 = tuple(b_poses[0])
     comp_path = tmp_path / "comparison.json"
     comp_path.write_text(json.dumps({
         "poses": b_poses,
+        "continuous": include_approach,
+        "field_poses": b_poses[2:] if include_approach else None,
         "full_crop_span": True,
         "lanes": [{"rmse_m": 0.005, "max_abs_m": 0.005}],
         "length_delta_m": 0.0,
@@ -121,7 +131,7 @@ def _build_synthetic_run(
             {"sequence": 1, "x_m": ox1, "y_m": oy1, "yaw_rad": oyaw1, "action": "drive", "phase": "entry_connector"},
         ])
         start_seq = 2
-        field_pts = [(-2.0, -0.520, 0.0, "drive", "row"), (4.0, -0.520, 0.0, "drive", "row"), (4.0, -0.520, 1.5707963267948966, "rotate", "headland")]
+        field_pts = [(-2.0, -0.520, 0.0, "rotate", "row"), (0.0, -0.520, 0.0, "drive", "row"), (4.0, -0.520, 0.0, "drive", "row"), (4.0, -0.520, 1.5707963267948966, "rotate", "headland")]
     else:
         start_seq = 0
         field_pts = [
@@ -300,12 +310,17 @@ def test_plant_contact_detection_and_truncated_tail_regression(tmp_path: Path):
     assert contacts["distinct_plants_affected"] == 1
     assert contacts["plant_episode_count"] == 1
     assert contacts["plant_episodes"][0]["plant_id"] == "plant_r001_p0001"
+    assert contacts["plant_episodes"][0]["right_censored"] is False
     assert res["contact_records"] == 1
 
     # Separate approach_metrics and field_metrics reported when entry_connector waypoints exist
     assert res["approach_metrics"] is not None
     assert res["field_metrics"] is not None
     assert res["approach_metrics"]["path_length_m"] == pytest.approx(2.0, abs=0.05)
+    assert res["a_vs_b"]["lateral_rmse_m"] == pytest.approx(0.005, abs=1e-6)
+    assert res["b_vs_c"]["lateral_rmse_m"] == pytest.approx(0.012, abs=1e-4)
+    assert res["a_vs_c"]["lateral_rmse_m"] == pytest.approx(0.017, abs=1e-4)
+    assert res["full_route_metrics"]["b_vs_c"]["path_length_m"] > res["b_vs_c"]["path_length_m"]
 
 
 def test_render_campaign_summary_smoke(tmp_path: Path):

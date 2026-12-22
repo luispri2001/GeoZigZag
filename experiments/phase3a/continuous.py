@@ -137,13 +137,15 @@ def build_continuous_route(
         for i in range(1, n_steps + 1):
             frac = i / n_steps
             _push(bx0 * frac, by0 * frac, hdg, "drive", "approach")
-        _push(bx0, by0, byaw0, "rotate", "approach")
+        # The connector terminates at B[0]. Classify that shared endpoint as
+        # field mission so evaluation splits at the actual entry into B.
+        _push(bx0, by0, byaw0, "rotate", b_live[0]["phase"])
     else:
-        _push(bx0, by0, byaw0, "rotate", "approach")
+        _push(bx0, by0, byaw0, "rotate", b_live[0]["phase"])
 
-    # Skip first B waypoint if it was just a colocated rotate at b_live[0]
-    start_idx = 1 if b_live[0]["action"] == "rotate" else 0
-    for item in b_live[start_idx:]:
+    # The connector already reaches B[0]. Replaying a first drive waypoint
+    # would make it a zero-length drive and fail the controller's route gate.
+    for item in b_live[1:]:
         _push(item["x_m"], item["y_m"], item["yaw_rad"], item["action"], item["phase"])
     return out, enu_out
 
@@ -201,7 +203,7 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
     path = runs_root / "continuous" / run_name
     if path.exists():
         raise FileExistsError(f"Refusing to reuse existing continuous run dir: {path}")
-    estimate = check_storage(shutil.disk_usage(runs_root).free, 60)
+    estimate = check_storage(shutil.disk_usage(runs_root).free, 95) + 4 * GIB
     if shutil.disk_usage(runs_root).free < 15 * GIB + estimate:
         raise RuntimeError("Insufficient storage reserve for continuous run")
 
@@ -280,6 +282,8 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         s_run = _start("drive", survey_dir, "drive.log", str(cfg["survey_yaml"]), str(cfg["survey_profile"]), str(survey_yaw))
         deadline = time.monotonic() + 95
         while s_run.poll() is None:
+            if shutil.disk_usage(runs_root).free < 16 * GIB:
+                raise RuntimeError("Storage reserve")
             if sim.poll() is not None or s_rec.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError("Survey phase failed")
             time.sleep(0.25)
@@ -297,6 +301,8 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         p_run = _start("drive", perim_dir, "drive.log", str(cfg["survey_yaml"]), str(cfg["continuous_corners"]), str(perim_yaw))
         deadline = time.monotonic() + 260
         while p_run.poll() is None:
+            if shutil.disk_usage(runs_root).free < 16 * GIB:
+                raise RuntimeError("Storage reserve")
             if sim.poll() is not None or p_rec.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError("Perimeter phase failed")
             time.sleep(0.25)
@@ -339,6 +345,10 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         rec["live_pose_snapshot"] = live
 
         mission_b = planner_b["mission_candidate"]
+        if (mission_b["execution_authorized"] or mission_b["minimum_wall_clearance_m"] < .30
+                or any(c["item"] not in {"headland_m","row_endpoints"}
+                       for c in mission_b["manual_confirmation_required"])):
+            raise ValueError("Unresolved mission guard before simulation")
         waypoints_live, poses_enu = build_continuous_route(
             mission_b["waypoints"],
             survey_station_enu=(float(fixes["initial"]["enu_m"][0]), float(fixes["initial"]["enu_m"][1])),
@@ -358,8 +368,24 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         a_plan = eval_ref(gt, bounds, survey_cfg)
         a_path = path / "A.json"
         a_path.write_text(json.dumps(a_plan, indent=2, allow_nan=False) + "\n")
+        # Validate the original blind B mission against A and ground truth on
+        # its own before adding the live approach connector to the full sweep.
+        field_comparison = compare_scenario(
+            a_path=a_path,
+            output_dir=path / "score_field_b",
+            survey_dir=path,
+            replay_dir=replay_dir,
+            fixes_path=fixes_dir / "corner_fixes.json",
+            scenario_yaml=cfg["survey_yaml"],
+        )
+        rec["field_b_comparison"] = field_comparison
+        rec["stages"]["field_b_gate"] = "PASS" if field_comparison["scenario_only_pass"] else "REJECTED"
+        _save()
+        if not field_comparison["scenario_only_pass"]:
+            rec["status"] = "CONTINUOUS_FIELD_B_REJECTED"
+            _save()
+            return rec
 
-        # Write a symlink/reference copy of ground_truth into survey_dir? No — keep evaluator explicit!
         # Compute comparison.json in field_local for approach + B poses using true origin only inside evaluator.
         comp_origin = gt["origin"]
         hdg = math.radians(gt["field"]["heading_deg"])
@@ -383,6 +409,10 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
             "frame": "field_local",
             "continuous": True,
             "poses": poses_field,
+            "field_poses": field_comparison["poses"],
+            "field_lanes": field_comparison["lanes"],
+            "field_full_crop_span": field_comparison["full_crop_span"],
+            "field_length_delta_m": field_comparison["length_delta_m"],
             "sweep": sweep_full,
             "scenario_only_pass": bool(sweep_full["accepted"]),
             "physical_approval": False,

@@ -42,6 +42,29 @@ def test_build_continuous_route_live_frame_and_approach():
     assert enu[-1][:2] == pytest.approx([3.0, 1.0])
 
 
+def test_drive_first_b_waypoint_is_shared_with_field_route():
+    b_wps = [
+        {"x_m": 2.0, "y_m": 0.0, "yaw_rad": 0.0, "action": "drive", "phase": "row"},
+        {"x_m": 3.0, "y_m": 0.0, "yaw_rad": 0.0, "action": "drive", "phase": "row"},
+    ]
+    wps, _ = build_continuous_route(
+        b_wps,
+        survey_station_enu=(0.0, 0.0),
+        survey_station_yaw_rad=0.0,
+        live_enu=(0.0, 0.0),
+        live_yaw_rad=0.0,
+    )
+    assert wps[-2]["action"] == "rotate"
+    assert wps[-2]["phase"] == "row"
+    assert (wps[-2]["x_m"], wps[-2]["y_m"]) == pytest.approx((2.0, 0.0))
+    assert (wps[-1]["x_m"], wps[-1]["y_m"]) == pytest.approx((3.0, 0.0))
+    assert not any(
+        a["action"] == "drive" and b["action"] == "drive"
+        and math.hypot(b["x_m"] - a["x_m"], b["y_m"] - a["y_m"]) < 1e-6
+        for a, b in zip(wps, wps[1:])
+    )
+
+
 def test_write_continuous_configs(tmp_path):
     spec = ScenarioSpec(
         scenario_id="S01", label="nominal", seed=301,

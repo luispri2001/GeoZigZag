@@ -356,6 +356,20 @@ def score(
     b = np.asarray(comparison["poses"], float)
     if b.ndim != 2 or len(b) < 2:
         raise ValueError("comparison.json does not contain a planned B trajectory")
+    mission_path = run / "mission.json"
+    mission_data = json.loads(mission_path.read_text(encoding="utf-8")) if mission_path.is_file() else None
+    mission_wps = (mission_data.get("waypoints") or []) if isinstance(mission_data, dict) else []
+    continuous_run = bool(comparison.get("continuous"))
+    field_mask = np.ones(len(b), dtype=bool)
+    t_split: int | None = None
+    if continuous_run:
+        if len(mission_wps) != len(b):
+            raise ValueError("continuous route poses and mission waypoints must align")
+        field_mask = np.array([w.get("phase") not in {"approach", "entry_connector"}
+                               for w in mission_wps], dtype=bool)
+        if int(np.count_nonzero(field_mask)) < 2:
+            raise ValueError("continuous mission has fewer than two field B waypoints")
+        first_field_seq = int(mission_wps[int(np.flatnonzero(field_mask)[0])]["sequence"])
 
     a_file = (
         Path(a_path)
@@ -383,6 +397,14 @@ def score(
     if len(starts) != 1 or not ends:
         raise ValueError("expected one mission_start and a terminal mission event")
     t0, t1 = int(starts[0]["sim_stamp_ns"]), int(ends[-1]["sim_stamp_ns"])
+    if continuous_run:
+        field_start_events = [e for e in events if e.get("event") == "waypoint_started"
+                              and int(e.get("waypoint_sequence", -1)) == first_field_seq]
+        if not field_start_events:
+            raise ValueError("continuous run has no start event for the B field route")
+        t_split = int(field_start_events[0]["sim_stamp_ns"])
+        if not t0 <= t_split <= t1:
+            raise ValueError("continuous field split is outside mission time")
 
     pose_rows, pose_csv_health = read_numeric_csv(
         run / "world/poses.csv",
@@ -427,34 +449,58 @@ def score(
     if len(estimate) < 2:
         raise ValueError("fewer than two estimate samples during mission")
 
-    errors = route_errors(truth, b)
-    est_errors = route_errors(estimate, b)
-    b_vs_c = summarize(truth, errors, t0, t1)
-    est_vs_b = summarize(estimate, est_errors, int(estimate_t[0]), int(estimate_t[-1]))
+    # Keep whole-mission metrics and plots for the approach, while pairwise
+    # A/B/C/Estimate scores use only the reconstructed field mission.
+    full_errors = route_errors(truth, b)
+    full_est_errors = route_errors(estimate, b)
+    full_b_vs_c = summarize(truth, full_errors, t0, t1)
+    full_est_vs_b = summarize(estimate, full_est_errors, int(estimate_t[0]), int(estimate_t[-1]))
+    b_field = b[field_mask]
+    if continuous_run and comparison.get("field_poses") is not None:
+        field_reference = np.asarray(comparison["field_poses"], dtype=float)
+        if field_reference.ndim != 2 or field_reference.shape[1] < 3 or len(field_reference) != len(b_field):
+            raise ValueError("continuous original B poses do not align with field mission waypoints")
+        b_field = field_reference
+    if continuous_run:
+        assert t_split is not None
+        field_time_mask = times >= t_split
+        estimate_field_mask = estimate_t >= t_split
+        metric_truth, metric_times = truth[field_time_mask], times[field_time_mask]
+        metric_estimate, metric_estimate_t = estimate[estimate_field_mask], estimate_t[estimate_field_mask]
+        if len(metric_truth) < 2 or len(metric_estimate) < 2:
+            raise ValueError("continuous run has insufficient samples after entry into B")
+    else:
+        metric_truth, metric_times = truth, times
+        metric_estimate, metric_estimate_t = estimate, estimate_t
+    metric_b = b_field
+    errors = route_errors(metric_truth, metric_b)
+    est_errors = route_errors(metric_estimate, metric_b)
+    b_vs_c = summarize(metric_truth, errors, int(metric_times[0]), int(metric_times[-1]))
+    est_vs_b = summarize(metric_estimate, est_errors, int(metric_estimate_t[0]), int(metric_estimate_t[-1]))
 
     if a_planned and len(a) >= 2:
-        ab_errors = route_errors(b, a)
+        ab_errors = route_errors(metric_b, a)
         a_vs_b: dict[str, Any] | None = {
-            **summarize(b, ab_errors),
-            "lanes": comparison.get("lanes", []),
-            "length_delta_m": comparison.get("length_delta_m"),
+            **summarize(metric_b, ab_errors),
+            "lanes": comparison.get("field_lanes", comparison.get("lanes", [])),
+            "length_delta_m": comparison.get("field_length_delta_m", comparison.get("length_delta_m")),
         }
-        ac_errors = route_errors(truth, a)
-        a_vs_c: dict[str, Any] | None = summarize(truth, ac_errors, t0, t1)
+        ac_errors = route_errors(metric_truth, a)
+        a_vs_c: dict[str, Any] | None = summarize(metric_truth, ac_errors, int(metric_times[0]), int(metric_times[-1]))
     else:
         a_vs_b = None
         a_vs_c = None
 
     # Time-aligned Estimate vs C localization metrics
-    truth_x_at_est = np.interp(estimate_t, times, truth[:, 0])
-    truth_y_at_est = np.interp(estimate_t, times, truth[:, 1])
-    truth_yaw_unwrapped = np.unwrap(truth[:, 2])
-    truth_yaw_at_est = np.interp(estimate_t, times, truth_yaw_unwrapped)
-    loc_xy_err_m = np.hypot(estimate[:, 0] - truth_x_at_est, estimate[:, 1] - truth_y_at_est)
-    loc_yaw_err_rad = wrap(estimate[:, 2] - truth_yaw_at_est)
+    truth_x_at_est = np.interp(metric_estimate_t, metric_times, metric_truth[:, 0])
+    truth_y_at_est = np.interp(metric_estimate_t, metric_times, metric_truth[:, 1])
+    truth_yaw_unwrapped = np.unwrap(metric_truth[:, 2])
+    truth_yaw_at_est = np.interp(metric_estimate_t, metric_times, truth_yaw_unwrapped)
+    loc_xy_err_m = np.hypot(metric_estimate[:, 0] - truth_x_at_est, metric_estimate[:, 1] - truth_y_at_est)
+    loc_yaw_err_rad = wrap(metric_estimate[:, 2] - truth_yaw_at_est)
     loc_yaw_err_deg = np.degrees(loc_yaw_err_rad)
     estimate_vs_c = {
-        "samples": int(len(estimate_t)),
+        "samples": int(len(metric_estimate_t)),
         "xy_rmse_m": float(np.sqrt(np.mean(loc_xy_err_m ** 2))),
         "xy_mean_m": float(np.mean(loc_xy_err_m)),
         "xy_p95_m": float(np.percentile(loc_xy_err_m, 95)),
@@ -468,9 +514,6 @@ def score(
         "end_yaw_error_deg": float(loc_yaw_err_deg[-1]),
     }
 
-    mission_path = run / "mission.json"
-    mission_data = json.loads(mission_path.read_text(encoding="utf-8")) if mission_path.is_file() else None
-    mission_wps = (mission_data.get("waypoints") or []) if isinstance(mission_data, dict) else []
     waypoints_total = len(mission_wps) if mission_wps else int(len(b))
     reached_seqs = sorted({int(e["waypoint_sequence"]) for e in events if e.get("event") == "waypoint_reached"})
     waypoints_completed = len(reached_seqs)
@@ -509,6 +552,7 @@ def score(
         run / "world" / "contacts.csv",
         plant_ids=plant_ids,
         allow_truncated_tail=True,
+        end_stamp_ns=int(truth_stamps[-1]),
     )
     contacts_summary = {
         "raw_contact_rows": contact_report["raw_contact_rows"],
@@ -528,13 +572,13 @@ def score(
     crop_lo = float(np.min(plants[:, 0]))
     crop_hi = float(np.max(plants[:, 0]))
     crop_span = max(1e-9, crop_hi - crop_lo)
-    b_lo, b_hi = float(np.min(b[:, 0])), float(np.max(b[:, 0]))
-    c_lo, c_hi = float(np.min(truth[:, 0])), float(np.max(truth[:, 0]))
+    b_lo, b_hi = float(np.min(metric_b[:, 0])), float(np.max(metric_b[:, 0]))
+    c_lo, c_hi = float(np.min(metric_truth[:, 0])), float(np.max(metric_truth[:, 0]))
     b_overlap = max(0.0, min(crop_hi, b_hi) - max(crop_lo, b_lo))
     c_overlap = max(0.0, min(crop_hi, c_hi) - max(crop_lo, c_lo))
-    b_route_len = float(np.sum(np.linalg.norm(np.diff(b[:, :2], axis=0), axis=1)))
+    b_route_len = float(np.sum(np.linalg.norm(np.diff(metric_b[:, :2], axis=0), axis=1)))
     coverage_metrics = {
-        "b_full_crop_span": bool(comparison.get("full_crop_span", False)),
+        "b_full_crop_span": bool(comparison.get("field_full_crop_span", comparison.get("full_crop_span", False))),
         "true_crop_x_span_m": [crop_lo, crop_hi],
         "b_x_span_m": [b_lo, b_hi],
         "c_x_span_m": [c_lo, c_hi],
@@ -546,7 +590,7 @@ def score(
 
     rotation_drifts = _compute_rotation_drifts(events, times, truth, estimate_t, estimate, b[0], t1)
 
-    # Separate approach vs field metrics if entry_connector / approach waypoints exist in mission.json
+    # Separate approach vs field metrics using the same phase split as pairwise scores.
     approach_phases = {"entry_connector", "approach"}
     approach_wps = [w for w in mission_wps if w.get("phase") in approach_phases]
     field_wps = [w for w in mission_wps if w.get("phase") not in approach_phases]
@@ -557,7 +601,7 @@ def score(
         app_seqs = {int(w["sequence"]) for w in approach_wps}
         field_starts = [int(e["sim_stamp_ns"]) for e in events if e.get("event") == "waypoint_started" and int(e.get("waypoint_sequence", -1)) in field_seqs]
         app_ends = [int(e["sim_stamp_ns"]) for e in events if e.get("event") == "waypoint_reached" and int(e.get("waypoint_sequence", -1)) in app_seqs]
-        t_split = min(field_starts) if field_starts else (max(app_ends) if app_ends else t1)
+        phase_split = min(field_starts) if field_starts else (max(app_ends) if app_ends else t1)
         app_route = _odom_to_field_poses(
             np.array([[float(w["x_m"]), float(w["y_m"]), float(w["yaw_rad"])] for w in approach_wps], float),
             b[0],
@@ -570,9 +614,9 @@ def score(
             if len(field_wps) >= 2
             else b
         )
-        approach_metrics = _phase_slice_summary(times, truth, app_route, t0, t_split)
-        if t_split < t1:
-            field_metrics = _phase_slice_summary(times, truth, fld_route, t_split, t1)
+        approach_metrics = _phase_slice_summary(times, truth, app_route, t0, phase_split)
+        if phase_split < t1:
+            field_metrics = _phase_slice_summary(times, truth, fld_route, phase_split, t1)
     else:
         field_metrics = b_vs_c
 
@@ -600,6 +644,16 @@ def score(
         estimate_vs_c=estimate_vs_c,
         ground_truth=b_vs_c,
         sensor_estimate=est_vs_b,
+        full_route_metrics=(dict(
+            a_vs_b=({**summarize(b, route_errors(b, a)),
+                     "lanes": comparison.get("lanes", []),
+                     "length_delta_m": comparison.get("length_delta_m")}
+                    if a_planned and len(a) >= 2 else None),
+            b_vs_c=full_b_vs_c,
+            a_vs_c=(summarize(truth, route_errors(truth, a), t0, t1)
+                    if a_planned and len(a) >= 2 else None),
+            estimate_vs_b=full_est_vs_b,
+        ) if continuous_run else None),
         coverage=coverage_metrics,
         rotation_drifts_m=rotation_drifts,
         approach_metrics=approach_metrics,
@@ -638,8 +692,8 @@ def score(
         truth=truth,
         times_s=(times - t0) * 1e-9,
         estimate=estimate,
-        estimate_times_s=(estimate_t - t0) * 1e-9,
-        errors=errors,
+        estimate_times_s=(metric_estimate_t - t0) * 1e-9,
+        errors=full_errors,
         loc_xy_mm=loc_xy_err_m * 1000.0,
         loc_yaw_deg=loc_yaw_err_deg,
         plants=plants,
