@@ -409,3 +409,27 @@ def test_live_entry_orientation_is_not_initial_turn_target():
     from experiments.phase3a.evaluation.trajectory import entry_pose
     comp = dict(continuous=True,station=[2.,3.],yaw=1.,poses=[[2.,3.,-2.]])
     assert list(entry_pose(comp)) == [2.,3.,1.]
+
+
+def test_contact_end_stamp_handles_small_plugin_shutdown_skew(tmp_path: Path):
+    from experiments.phase3a.evaluation.trajectory import _contact_end_stamp_ns
+
+    csv_path = tmp_path / "contacts.csv"
+    csv_path.write_text(
+        "stamp_ns,collision1,collision2,x,y,z,points\n"
+        "1000000000,wildboar_sim::wheel_1,field::link::collision,0,0,0,4\n"
+        "1004000000,wildboar_sim::wheel_1,field::link::collision,0,0,0,4\n",
+        encoding="utf-8",
+    )
+    # 4 ms shutdown skew (<= 50 ms) advances end_stamp_ns to last contact stamp
+    assert _contact_end_stamp_ns(csv_path, 1_000_000_000) == 1_004_000_000
+    # Skew > 50 ms fails closed by returning pose_end_ns (so analyze_contacts raises)
+    assert _contact_end_stamp_ns(csv_path, 900_000_000) == 900_000_000
+    # Truncated tail line falls back to prior complete contact row
+    csv_path.write_text(
+        "stamp_ns,collision1,collision2,x,y,z,points\n"
+        "1004000000,wildboar_sim::wheel_1,field::link::collision,0,0,0,4\n"
+        "1005000000,wildboar_sim::whe",
+        encoding="utf-8",
+    )
+    assert _contact_end_stamp_ns(csv_path, 1_000_000_000) == 1_004_000_000

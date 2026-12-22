@@ -199,6 +199,30 @@ def read_csv(path):
     return out
 
 
+def _contact_end_stamp_ns(contacts_path: Path, pose_end_ns: int, *, max_skew_ns: int = 50_000_000) -> int:
+    """Allow small Gazebo plugin shutdown skew (<=50 ms) between 200 Hz poses and 1 kHz contacts."""
+    if not contacts_path.is_file():
+        return pose_end_ns
+    with contacts_path.open("rb") as stream:
+        stream.seek(0, 2)
+        size = stream.tell()
+        stream.seek(max(0, size - 8192))
+        tail = stream.read().decode("utf-8", errors="replace").splitlines()
+    for line in reversed(tail):
+        parts = line.split(",")
+        if len(parts) < 7:
+            continue
+        try:
+            stamp = int(parts[0].strip())
+            if all(math.isfinite(float(parts[i])) for i in (3, 4, 5)) and int(parts[6].strip()) > 0:
+                if 0 < stamp - pose_end_ns <= max_skew_ns:
+                    return stamp
+                return pose_end_ns
+        except ValueError:
+            continue
+    return pose_end_ns
+
+
 def _downsample_poses(poses: np.ndarray, radius_m: float = 0.30, min_chord_m: float = 0.04) -> list[tuple[float, float, float]]:
     if len(poses) == 0:
         return []
@@ -558,11 +582,12 @@ def score(
         "step_m": 0.02,
     }
 
+    contacts_path = run / "world" / "contacts.csv"
     contact_report = analyze_contacts(
-        run / "world" / "contacts.csv",
+        contacts_path,
         plant_ids=plant_ids,
         allow_truncated_tail=True,
-        end_stamp_ns=int(truth_stamps[-1]),
+        end_stamp_ns=_contact_end_stamp_ns(contacts_path, int(truth_stamps[-1])),
     )
     contacts_summary = {
         "raw_contact_rows": contact_report["raw_contact_rows"],
