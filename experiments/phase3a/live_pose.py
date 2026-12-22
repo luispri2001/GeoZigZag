@@ -33,7 +33,7 @@ def snapshot_live_pose(
     origin_lat_lon: list[float],
     *,
     timeout_s: float = 10.0,
-    min_fixes: int = 3,
+    min_fixes: int = 8,
     odom_topic: str = "/wildboar_sim/odom",
     imu_topic: str = "/wildboar_sim/imu/data",
     gnss_topic: str = "/wildboar_sim/gnss/fix",

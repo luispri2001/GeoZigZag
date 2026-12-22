@@ -68,6 +68,7 @@ ODOM_FRAME = "odom"
 BASE_FRAME = "base_link"
 MAX_LINEAR_SPEED_MPS = 0.20
 MAX_ANGULAR_SPEED_RAD_S = 0.35
+MAX_HEADLAND_ROTATION_DRIFT_BOUND_M = 0.060
 STOP_LINEAR_SPEED_MPS = 0.02
 STOP_ANGULAR_SPEED_RAD_S = 0.05
 ZERO_PUBLISH_MIN_WALL_S = 1.0
@@ -116,6 +117,7 @@ class Limits:
     clock_stale_wall_s: float
     preflight_wall_timeout_s: float
     stop_wall_timeout_s: float
+    headland_rotation_drift_bound_m: float = 0.030
 
 
 def require(condition: bool, message: str) -> None:
@@ -380,10 +382,34 @@ def resolve_limits(args: argparse.Namespace, route: dict[str, Any], entry: Entry
     require(heading_tol < math.pi, "heading tolerance must be less than pi radians")
     require(entry.position_tolerance_m <= hard_cross,
             "entry gate position tolerance must not exceed the hard cross-track bound")
+    raw_headland_rot = declared.get("headland_rotation_drift_bound_m")
+    if raw_headland_rot is None:
+        headland_rot_bound = hard_cross
+    else:
+        headland_rot_bound = positive(
+            finite_number(raw_headland_rot, "execution_limits.headland_rotation_drift_bound_m"),
+            "headland rotation drift bound",
+        )
+        require(headland_rot_bound >= hard_cross - 1e-9,
+                "headland_rotation_drift_bound_m must be >= hard_cross_track_bound_m")
+        require(headland_rot_bound <= MAX_HEADLAND_ROTATION_DRIFT_BOUND_M + 1e-9,
+                f"headland_rotation_drift_bound_m must be <= {MAX_HEADLAND_ROTATION_DRIFT_BOUND_M:.3f} m")
+        if headland_rot_bound > hard_cross + 1e-9:
+            cert = route.get("headland_rotation_certification")
+            require(isinstance(cert, dict) and cert.get("certified") is True,
+                    "elevated headland_rotation_drift_bound_m requires reconstructed-geometry certification")
+            require(cert.get("ground_truth_used") is False,
+                    "headland_rotation_certification must never use operational ground truth")
+            require(cert.get("source") == "reconstructed_walls_and_measured_boundary",
+                    "headland_rotation_certification must cite reconstructed walls and measured boundary")
+            seqs = cert.get("certified_rotate_sequences")
+            require(isinstance(seqs, list) and len(seqs) > 0 and all(type(s) is int for s in seqs),
+                    "headland_rotation_certification must declare integer certified_rotate_sequences")
     return Limits(
         hard_cross, position_tol, heading_tol, lookahead, max_linear, max_angular,
         heading_gain, waypoint_sim, waypoint_wall, path_sim, path_wall,
         stall_wall, progress_epsilon, odom_age, clock_stale, preflight, stop_timeout,
+        headland_rot_bound,
     )
 
 
@@ -444,6 +470,18 @@ class MissionController(Node):
         self.route_length_m = route_length_m
         self.limits = limits
         self.args = args
+        cert = route.get("headland_rotation_certification")
+        if (
+            isinstance(cert, dict)
+            and cert.get("certified") is True
+            and cert.get("ground_truth_used") is False
+            and isinstance(cert.get("certified_rotate_sequences"), list)
+        ):
+            self.certified_headland_rotate_sequences = frozenset(
+                int(s) for s in cert["certified_rotate_sequences"]
+            )
+        else:
+            self.certified_headland_rotate_sequences = frozenset()
         self.cmd_pub = self.create_publisher(Twist, CMD_TOPIC, 10)
         self.event_pub = self.create_publisher(String, EVENT_TOPIC, 10)
         sensor_qos = QoSProfile(
@@ -762,6 +800,8 @@ class MissionController(Node):
                     entry_connection=self.route.get("entry_gate", {}).get("entry_connection"),
                     controller_limits={
                         "hard_cross_track_bound_m": self.limits.hard_cross_track_bound_m,
+                        "headland_rotation_drift_bound_m": self.limits.headland_rotation_drift_bound_m,
+                        "certified_headland_rotate_sequences": sorted(self.certified_headland_rotate_sequences),
                         "max_linear_speed_mps": self.limits.max_linear_speed_mps,
                         "max_angular_speed_rad_s": self.limits.max_angular_speed_rad_s,
                     })
@@ -918,11 +958,17 @@ class MissionController(Node):
                         )
                     self._publish_twist(linear, angular)
             else:
+                rot_certified = waypoint.sequence in self.certified_headland_rotate_sequences
+                rot_drift_bound = (
+                    self.limits.headland_rotation_drift_bound_m
+                    if rot_certified
+                    else self.limits.hard_cross_track_bound_m
+                )
                 drift = distance_xy(pose_xy, rotation_target_xy)
                 planned_drift = distance_xy(pose_xy, (waypoint.x_m, waypoint.y_m))
-                require(drift <= self.limits.hard_cross_track_bound_m,
+                require(drift <= rot_drift_bound,
                         f"rotate waypoint {waypoint.sequence} runtime-anchor drift {drift:.3f} m exceeds bound")
-                require(planned_drift <= self.limits.hard_cross_track_bound_m,
+                require(planned_drift <= rot_drift_bound,
                         f"rotate waypoint {waypoint.sequence} drift {planned_drift:.3f} m exceeds bound")
                 yaw_error = wrap_angle(waypoint.yaw_rad - self.pose["yaw_rad"])
                 if abs(yaw_error) <= self.limits.heading_tolerance_rad:
@@ -930,14 +976,21 @@ class MissionController(Node):
                         self.entry.position_tolerance_m if is_entry_leg
                         else self.limits.position_tolerance_m
                     )
-                    if drift <= self.limits.position_tolerance_m and planned_drift <= planned_tolerance:
+                    anchor_end_tol = self.limits.position_tolerance_m
+                    if rot_certified:
+                        # Certified headland pivots must still finish strictly below
+                        # hard_cross_track_bound_m so the next drive segment starts inside 30 mm.
+                        end_cap = min(self.limits.hard_cross_track_bound_m - 0.005, 0.025)
+                        planned_tolerance = max(planned_tolerance, end_cap)
+                        anchor_end_tol = max(anchor_end_tol, end_cap)
+                    if drift <= anchor_end_tol and planned_drift <= planned_tolerance:
                         self._zero()
                         return
                     cos_y, sin_y = math.cos(self.pose["yaw_rad"]), math.sin(self.pose["yaw_rad"])
                     ry_anchor = abs(-(pose_xy[0] - rotation_target_xy[0]) * sin_y + (pose_xy[1] - rotation_target_xy[1]) * cos_y)
                     ry_planned = abs(-(pose_xy[0] - waypoint.x_m) * sin_y + (pose_xy[1] - waypoint.y_m) * cos_y)
-                    if ry_anchor > self.limits.position_tolerance_m or ry_planned > planned_tolerance:
-                        require(drift <= self.limits.position_tolerance_m,
+                    if ry_anchor > anchor_end_tol or ry_planned > planned_tolerance:
+                        require(drift <= anchor_end_tol,
                                 f"rotate waypoint {waypoint.sequence} did not remain in place")
                         require(planned_drift <= planned_tolerance,
                                 f"rotate waypoint {waypoint.sequence} endpoint misses the planned position tolerance")
@@ -948,7 +1001,7 @@ class MissionController(Node):
                     self._update_progress(
                         max(drift, planned_drift), start_wall, maximize=False,
                         progress_epsilon=0.002,
-                        regression_bound=self.limits.hard_cross_track_bound_m,
+                        regression_bound=rot_drift_bound,
                     )
                     mid_xy = (
                         0.5 * (rotation_target_xy[0] + waypoint.x_m),

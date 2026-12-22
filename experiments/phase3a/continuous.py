@@ -38,6 +38,7 @@ from .campaign import ScenarioSpec, write_scenario_files
 from .capture import HERE
 from .corners import reduce_boundary
 from .execute import run_controller_with_pty
+from .headland_guard import certify_headland_rotation_bound
 from .runtime import GIB, check_storage
 from .survey.run import run_survey
 
@@ -187,31 +188,54 @@ def write_continuous_configs(spec: ScenarioSpec, cfg_dir: Path) -> dict[str, Pat
     west_x = -L / 2.0 + 0.70
     east_x = L / 2.0 - 0.70
 
-    north_leg = max(0.25, north_y - est_survey_end_y)
     west_leg = max(0.25, survey_x - west_x)
     vert_leg = max(0.50, north_y - south_y)
     horiz_leg = max(0.50, east_x - west_x)
 
-    # Ends at east headland (east_x, north_y) close to B[0] so continuous approach is short & clear.
-    cont_corners = {
-        "name": "continuous_corners",
-        "initial_pose": {"x_m": round(survey_x, 4), "y_m": round(est_survey_end_y, 4), "yaw_deg": 90.0},
-        "actions": [
-            {"type": "drive_distance", "distance_m": round(north_leg, 4), "speed_mps": 0.35, "timeout_s": int(north_leg / 0.2 + 15)},
-            {"type": "rotate_to", "yaw_deg": 180, "speed_rad_s": 0.65, "timeout_s": 15},
-            {"type": "drive_distance", "distance_m": round(west_leg, 4), "speed_mps": 0.35, "timeout_s": int(west_leg / 0.2 + 15)},
-            {"type": "observe", "label": "corner_1", "duration_s": 2.0},
-            {"type": "rotate_to", "yaw_deg": -90, "speed_rad_s": 0.65, "timeout_s": 15},
-            {"type": "drive_distance", "distance_m": round(vert_leg, 4), "speed_mps": 0.38, "timeout_s": int(vert_leg / 0.25 + 15)},
-            {"type": "observe", "label": "corner_2", "duration_s": 2.0},
-            {"type": "rotate_to", "yaw_deg": 0, "speed_rad_s": 0.65, "timeout_s": 15},
-            {"type": "drive_distance", "distance_m": round(horiz_leg, 4), "speed_mps": 0.38, "timeout_s": int(horiz_leg / 0.25 + 15)},
-            {"type": "observe", "label": "corner_3", "duration_s": 2.0},
-            {"type": "rotate_to", "yaw_deg": 90, "speed_rad_s": 0.65, "timeout_s": 15},
-            {"type": "drive_distance", "distance_m": round(vert_leg, 4), "speed_mps": 0.38, "timeout_s": int(vert_leg / 0.25 + 15)},
-            {"type": "observe", "label": "corner_4", "duration_s": 2.0},
-        ],
-    }
+    if spec.survey_transverse_m >= 0.0:
+        north_leg = max(0.25, north_y - est_survey_end_y)
+        # Ends at east headland (east_x, north_y) close to B[0] so continuous approach is short & clear.
+        cont_corners = {
+            "name": "continuous_corners",
+            "initial_pose": {"x_m": round(survey_x, 4), "y_m": round(est_survey_end_y, 4), "yaw_deg": 90.0},
+            "actions": [
+                {"type": "drive_distance", "distance_m": round(north_leg, 4), "speed_mps": 0.35, "timeout_s": int(north_leg / 0.2 + 15)},
+                {"type": "rotate_to", "yaw_deg": 180, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(west_leg, 4), "speed_mps": 0.35, "timeout_s": int(west_leg / 0.2 + 15)},
+                {"type": "observe", "label": "corner_1", "duration_s": 2.0},
+                {"type": "rotate_to", "yaw_deg": -90, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(vert_leg, 4), "speed_mps": 0.38, "timeout_s": int(vert_leg / 0.25 + 15)},
+                {"type": "observe", "label": "corner_2", "duration_s": 2.0},
+                {"type": "rotate_to", "yaw_deg": 0, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(horiz_leg, 4), "speed_mps": 0.38, "timeout_s": int(horiz_leg / 0.25 + 15)},
+                {"type": "observe", "label": "corner_3", "duration_s": 2.0},
+                {"type": "rotate_to", "yaw_deg": 90, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(vert_leg, 4), "speed_mps": 0.38, "timeout_s": int(vert_leg / 0.25 + 15)},
+                {"type": "observe", "label": "corner_4", "duration_s": 2.0},
+            ],
+        }
+    else:
+        south_leg = max(0.25, est_survey_end_y - south_y)
+        # Symmetric mirror for southbound transverse surveys: ends at east headland (east_x, south_y).
+        cont_corners = {
+            "name": "continuous_corners",
+            "initial_pose": {"x_m": round(survey_x, 4), "y_m": round(est_survey_end_y, 4), "yaw_deg": -90.0},
+            "actions": [
+                {"type": "drive_distance", "distance_m": round(south_leg, 4), "speed_mps": 0.35, "timeout_s": int(south_leg / 0.2 + 15)},
+                {"type": "rotate_to", "yaw_deg": 180, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(west_leg, 4), "speed_mps": 0.35, "timeout_s": int(west_leg / 0.2 + 15)},
+                {"type": "observe", "label": "corner_1", "duration_s": 2.0},
+                {"type": "rotate_to", "yaw_deg": 90, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(vert_leg, 4), "speed_mps": 0.38, "timeout_s": int(vert_leg / 0.25 + 15)},
+                {"type": "observe", "label": "corner_2", "duration_s": 2.0},
+                {"type": "rotate_to", "yaw_deg": 0, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(horiz_leg, 4), "speed_mps": 0.38, "timeout_s": int(horiz_leg / 0.25 + 15)},
+                {"type": "observe", "label": "corner_3", "duration_s": 2.0},
+                {"type": "rotate_to", "yaw_deg": -90, "speed_rad_s": 0.65, "timeout_s": 15},
+                {"type": "drive_distance", "distance_m": round(vert_leg, 4), "speed_mps": 0.38, "timeout_s": int(vert_leg / 0.25 + 15)},
+                {"type": "observe", "label": "corner_4", "duration_s": 2.0},
+            ],
+        }
     p_path = cfg_dir / "continuous_corners.yaml"
     p_path.write_text(yaml.safe_dump(cont_corners, sort_keys=False))
     paths["continuous_corners"] = p_path
@@ -325,7 +349,8 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         # Phase 1b: Continuous perimeter drive (same Gazebo, NO restart)
         p_rec = _start("record", perim_dir, "record.log", str(cfg["survey_yaml"]), corners_flag="1")
         wait_for(p_rec, perim_dir / "record.log", "All requested topics are subscribed", 25)
-        perim_yaw = math.radians(spec.heading_deg + 90.0)
+        perim_init_yaw_deg = 90.0 if spec.survey_transverse_m >= 0.0 else -90.0
+        perim_yaw = math.radians(spec.heading_deg + perim_init_yaw_deg)
         p_run = _start("drive", perim_dir, "drive.log", str(cfg["survey_yaml"]), str(cfg["continuous_corners"]), str(perim_yaw), corners_flag="1")
         deadline = time.monotonic() + 260
         while p_run.poll() is None:
@@ -377,14 +402,39 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
                 or any(c["item"] not in {"headland_m","row_endpoints"}
                        for c in mission_b["manual_confirmation_required"])):
             raise ValueError("Unresolved mission guard before simulation")
+        survey_enu = (float(fixes["initial"]["enu_m"][0]), float(fixes["initial"]["enu_m"][1]))
+        survey_yaw_rad = float(fixes["initial"]["yaw_rad"])
+        live_enu = (float(live["enu_m"][0]), float(live["enu_m"][1]))
+        live_yaw_rad = float(live["yaw_rad"])
         waypoints_live, poses_enu = build_continuous_route(
             mission_b["waypoints"],
-            survey_station_enu=(float(fixes["initial"]["enu_m"][0]), float(fixes["initial"]["enu_m"][1])),
-            survey_station_yaw_rad=float(fixes["initial"]["yaw_rad"]),
-            live_enu=(float(live["enu_m"][0]), float(live["enu_m"][1])),
-            live_yaw_rad=float(live["yaw_rad"]),
+            survey_station_enu=survey_enu,
+            survey_station_yaw_rad=survey_yaw_rad,
+            live_enu=live_enu,
+            live_yaw_rad=live_yaw_rad,
         )
         total_len = _route_length(waypoints_live)
+
+        # Sensor-only reconstructed-geometry certification for headland/approach rotations.
+        # Uses ONLY blind reconstructed walls, working crop polygon, and measured GNSS corners.
+        cs_s, ss_s = math.cos(survey_yaw_rad), math.sin(survey_yaw_rad)
+        cl_s, sl_s = math.cos(live_yaw_rad), math.sin(live_yaw_rad)
+        def _survey_to_live_xy(xs: float, ys: float) -> tuple[float, float]:
+            e = survey_enu[0] + cs_s * xs - ss_s * ys
+            n = survey_enu[1] + ss_s * xs + cs_s * ys
+            de, dn = e - live_enu[0], n - live_enu[1]
+            return (cl_s * de + sl_s * dn, -sl_s * de + cl_s * dn)
+
+        measured_bnd = json.loads((fixes_dir / "boundary.json").read_text())
+        rot_cert = certify_headland_rotation_bound(
+            waypoints_live,
+            geometry_model=cand["geometry"].get("geometry_model") or {},
+            working_polygon_xy=mission_b.get("working_polygon_xy_odom_m") or [],
+            measured_boundary_xy=measured_bnd.get("vertices_xy_m") or [],
+            transform_xy=_survey_to_live_xy,
+        )
+        rec["headland_rotation_certification"] = rot_cert
+        _save()
 
         # Evaluator-only independent A + comparison + swept gate on FULL (approach + B) route
         from .evaluation.reference import evaluate as eval_ref
@@ -431,6 +481,19 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
                 for t in np.arange(32) * math.tau / 32]
         plants = [(p["plant_id"], *p["field_xy_m"], p["stem_collision"]["radius_m"]) for p in gt["plants"]]
         sweep_full = swept_validate(poses_field, hull, bounds, plants, 0.03 + 0.03 + 0.003)
+        if sweep_full["accepted"] and rot_cert.get("certified") and rot_cert["bound_m"] > 0.03 + 1e-9:
+            rot_margin = float(rot_cert["bound_m"]) + 0.03 + 0.003
+            rot_reasons: list[str] = []
+            for seq in rot_cert["certified_rotate_sequences"]:
+                rcheck = swept_validate([poses_field[seq]], hull, bounds, plants, rot_margin)
+                if not rcheck["accepted"]:
+                    rot_reasons.extend(f"WP{seq}: {r}" for r in rcheck["reasons"])
+            if rot_reasons:
+                sweep_full = {
+                    **sweep_full,
+                    "accepted": False,
+                    "reasons": [*sweep_full["reasons"], *rot_reasons],
+                }
         score_dir = path / "score"
         score_dir.mkdir()
         comp_payload = {
@@ -466,6 +529,8 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
         path_sim_deadline = max(600.0, total_len / 0.05 + 240.0)
         limits["path_sim_deadline_s"] = path_sim_deadline
         limits["path_wall_deadline_s"] = max(1200.0, 2.0 * path_sim_deadline)
+        if rot_cert.get("certified") and float(rot_cert["bound_m"]) > float(limits["hard_cross_track_bound_m"]) + 1e-9:
+            limits["headland_rotation_drift_bound_m"] = float(rot_cert["bound_m"])
         mission = {
             "status": "provisional_simulation_only",
             "frame_id": "odom",
@@ -475,6 +540,7 @@ def run_continuous(runs_root: Path, run_name: str, spec: ScenarioSpec) -> dict[s
             "units": {"position": "m", "yaw": "rad"},
             "rotation_anchor_policy": limits["rotation_anchor_policy"],
             "execution_limits": limits,
+            "headland_rotation_certification": rot_cert,
             "entry_gate": {
                 "open_headland_verified": True,
                 "reference_pose_odom": {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0},
