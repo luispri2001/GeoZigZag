@@ -166,6 +166,25 @@ def load_config(path: Path | str | None) -> dict[str, Any]:
     return config
 
 
+def _sync_recon_runtime(recon_mod: Any, config: dict[str, Any]) -> None:
+    """Propagate survey config onto an already-imported reconstruct_rgbd_bag module."""
+    reconstruction = config["reconstruction"]
+    segmentation = reconstruction["segmentation"]
+    mode = str(segmentation["mode"]).strip().lower()
+    if mode not in recon_mod.SUPPORTED_SEGMENTATION_MODES:
+        raise ValueError(f"Unsupported segmentation mode: {mode}")
+    recon_mod.SEGMENTATION_MODE = mode
+    recon_mod.MAX_SEGMENTATION_POINTS = int(segmentation["max_points_per_frame"])
+    recon_mod.HEIGHT_BAND_Z_MIN_M = float(segmentation["height_z_min_m"])
+    recon_mod.HEIGHT_BAND_Z_MAX_M = float(segmentation["height_z_max_m"])
+    recon_mod.DEPTH_RANGE_MIN_M = float(segmentation["depth_min_m"])
+    recon_mod.DEPTH_RANGE_MAX_M = float(segmentation["depth_max_m"])
+    recon_mod.RGBD_SYNC_TOLERANCE_NS = int(reconstruction["rgbd_sync_tolerance_ns"])
+    recon_mod.CAMERA_INFO_TOLERANCE_NS = int(reconstruction["camera_info_tolerance_ns"])
+    recon_mod.SOURCE_LABEL = os.environ["GEOZIGZAG_SOURCE_LABEL"]
+    recon_mod.SOURCE_CLASSIFICATION = os.environ["GEOZIGZAG_SOURCE_CLASSIFICATION"]
+
+
 def _write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
@@ -269,6 +288,7 @@ def run_survey(
         os.environ["GEOZIGZAG_SOURCE_LABEL"] = "phase3a_blind_simulated_sensor_bag"
         os.environ["GEOZIGZAG_SOURCE_CLASSIFICATION"] = "simulated RGB-D sensor replay; no simulator truth used"
         from experiments.phase23_minimum_acquisition import run as rgbd_run
+        _sync_recon_runtime(rgbd_run.recon, config)
         from experiments.phase26 import session
         from experiments.phase28.localize import estimate as estimate_poses
         from experiments.phase28.localize import at as causal_pose_at

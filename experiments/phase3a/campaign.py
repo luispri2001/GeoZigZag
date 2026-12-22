@@ -323,8 +323,14 @@ def write_scenario_files(spec: ScenarioSpec, cfg_dir: Path) -> dict[str, Path]:
     return paths
 
 
-def run_scenario(runs_root: Path, spec: ScenarioSpec) -> dict[str, Any]:
-    sdir = runs_root / "campaign" / spec.scenario_id
+def run_scenario(
+    runs_root: Path,
+    spec: ScenarioSpec,
+    *,
+    campaign_subdir: str = "campaign",
+    reuse_captures_from: Path | None = None,
+) -> dict[str, Any]:
+    sdir = runs_root / campaign_subdir / spec.scenario_id
     if sdir.exists():
         raise FileExistsError(f"Refusing to reuse existing scenario directory: {sdir}")
     sdir.mkdir(parents=True, exist_ok=False)
@@ -347,7 +353,30 @@ def run_scenario(runs_root: Path, spec: ScenarioSpec) -> dict[str, Any]:
     def _save():
         (sdir / "result.json").write_text(json.dumps(rec, indent=2, allow_nan=False) + "\n")
 
-    cfg = write_scenario_files(spec, sdir / "configs")
+    reuse_dir = (reuse_captures_from / spec.scenario_id) if reuse_captures_from is not None else None
+    reused_items: list[str] = []
+
+    def _try_symlink(name: str) -> bool:
+        if reuse_dir is None:
+            return False
+        src = reuse_dir / name
+        if not src.exists():
+            return False
+        (sdir / name).symlink_to(src.resolve())
+        reused_items.append(name)
+        return True
+
+    if _try_symlink("configs"):
+        cfg_dir = sdir / "configs"
+        cfg = {
+            "perimeter_yaml": cfg_dir / "perimeter.yaml",
+            "survey_yaml": cfg_dir / "survey.yaml",
+            "corners_profile": cfg_dir / "corners.yaml",
+            "survey_profile": cfg_dir / "survey_profile.yaml",
+            "cornfield_opts": cfg_dir / "cornfield_opts.json",
+        }
+    else:
+        cfg = write_scenario_files(spec, sdir / "configs")
     free_gib = shutil.disk_usage(runs_root).free / GIB
     rec["start_free_gib"] = round(free_gib, 2)
     if free_gib < 18.0:
@@ -359,48 +388,58 @@ def run_scenario(runs_root: Path, spec: ScenarioSpec) -> dict[str, Any]:
     survey_world_yaw_rad = math.radians(spec.heading_deg + spec.survey_yaw_deg)
 
     # 1. Perimeter GNSS capture
-    try:
-        capture(
-            runs_root, f"campaign/{spec.scenario_id}/perimeter",
-            "maize", cfg["perimeter_yaml"], cfg["corners_profile"], world_yaw_rad,
-            cornfield_opts=cfg["cornfield_opts"],
-            drive_timeout_s=240,
-        )
+    if _try_symlink("perimeter"):
         rec["stages"]["perimeter"] = "PASS"
-    except Exception as exc:
-        rec["stages"]["perimeter"] = f"FAIL: {type(exc).__name__}: {exc}"
-        rec["status"] = "PERIMETER_FAILED"
-        _save()
-        return rec
+    else:
+        try:
+            capture(
+                runs_root, f"{campaign_subdir}/{spec.scenario_id}/perimeter",
+                "maize", cfg["perimeter_yaml"], cfg["corners_profile"], world_yaw_rad,
+                cornfield_opts=cfg["cornfield_opts"],
+                drive_timeout_s=240,
+            )
+            rec["stages"]["perimeter"] = "PASS"
+        except Exception as exc:
+            rec["stages"]["perimeter"] = f"FAIL: {type(exc).__name__}: {exc}"
+            rec["status"] = "PERIMETER_FAILED"
+            _save()
+            return rec
     _save()
 
     # 2. Blind RGB-D survey capture
-    try:
-        capture(
-            runs_root, f"campaign/{spec.scenario_id}/survey",
-            "maize", cfg["survey_yaml"], cfg["survey_profile"], survey_world_yaw_rad,
-            cornfield_opts=cfg["cornfield_opts"],
-            survey_duration_s=55,
-            drive_timeout_s=90,
-            record_video=False,
-        )
+    if _try_symlink("survey"):
         rec["stages"]["survey_capture"] = "PASS"
-    except Exception as exc:
-        rec["stages"]["survey_capture"] = f"FAIL: {type(exc).__name__}: {exc}"
-        rec["status"] = "SURVEY_CAPTURE_FAILED"
-        _save()
-        return rec
+    else:
+        try:
+            capture(
+                runs_root, f"{campaign_subdir}/{spec.scenario_id}/survey",
+                "maize", cfg["survey_yaml"], cfg["survey_profile"], survey_world_yaw_rad,
+                cornfield_opts=cfg["cornfield_opts"],
+                survey_duration_s=55,
+                drive_timeout_s=90,
+                record_video=False,
+            )
+            rec["stages"]["survey_capture"] = "PASS"
+        except Exception as exc:
+            rec["stages"]["survey_capture"] = f"FAIL: {type(exc).__name__}: {exc}"
+            rec["status"] = "SURVEY_CAPTURE_FAILED"
+            _save()
+            return rec
     _save()
 
     # 3. Four-corner GNSS boundary reduction (sensor-only)
     boundary_path: Path | None = None
     fixes_dir = sdir / "fixes"
-    try:
-        reduce_boundary(sdir / "perimeter", sdir / "survey", fixes_dir)
+    if _try_symlink("fixes") and (fixes_dir / "boundary.json").is_file():
         boundary_path = fixes_dir / "boundary.json"
         rec["stages"]["corners"] = "PASS"
-    except Exception as exc:
-        rec["stages"]["corners"] = f"FAIL: {type(exc).__name__}: {exc}"
+    else:
+        try:
+            reduce_boundary(sdir / "perimeter", sdir / "survey", fixes_dir)
+            boundary_path = fixes_dir / "boundary.json"
+            rec["stages"]["corners"] = "PASS"
+        except Exception as exc:
+            rec["stages"]["corners"] = f"FAIL: {type(exc).__name__}: {exc}"
     _save()
 
     # 4. Blind RGB-D reconstruction & B plan
@@ -419,33 +458,44 @@ def run_scenario(runs_root: Path, spec: ScenarioSpec) -> dict[str, Any]:
 
     # 5. Reference A (evaluator-only)
     a_path = sdir / "A.json"
-    try:
-        from .evaluation.reference import evaluate as eval_ref
-        gt = json.loads((sdir / "survey/world/ground_truth.json").read_text())
-        bounds = [[p["field_m"][0], p["field_m"][1]] for p in gt["field"]["corners"]]
-        survey_cfg = json.loads((ROOT / "configs/phase2_wildboar2_survey.json").read_text())
-        a_plan = eval_ref(gt, bounds, survey_cfg)
-        a_path.write_text(json.dumps(a_plan, indent=2, allow_nan=False) + "\n")
+    if _try_symlink("A.json"):
+        a_plan = json.loads(a_path.read_text())
         rec["stages"]["reference_a"] = a_plan.get("status", "UNKNOWN")
-    except Exception as exc:
-        rec["stages"]["reference_a"] = f"FAIL: {type(exc).__name__}: {exc}"
-        rec["status"] = "REFERENCE_FAILED"
-        _save()
-        return rec
+    else:
+        try:
+            from .evaluation.reference import evaluate as eval_ref
+            gt = json.loads((sdir / "survey/world/ground_truth.json").read_text())
+            bounds = [[p["field_m"][0], p["field_m"][1]] for p in gt["field"]["corners"]]
+            survey_cfg = json.loads((ROOT / "configs/phase2_wildboar2_survey.json").read_text())
+            a_plan = eval_ref(gt, bounds, survey_cfg)
+            a_path.write_text(json.dumps(a_plan, indent=2, allow_nan=False) + "\n")
+            rec["stages"]["reference_a"] = a_plan.get("status", "UNKNOWN")
+        except Exception as exc:
+            rec["stages"]["reference_a"] = f"FAIL: {type(exc).__name__}: {exc}"
+            rec["status"] = "REFERENCE_FAILED"
+            _save()
+            return rec
     _save()
 
     # 6. Extract survey POV video (compact H.264) & key PNG frames
-    try:
-        from .evaluation.visualize import extract_bag_video
-        extract_bag_video(
-            sdir / "survey/bag",
-            sdir / "survey_pov.mp4",
-            key_frames_dir=sdir / "survey_frames",
-            fps=8.0,
-        )
+    if _try_symlink("survey_pov.mp4"):
+        _try_symlink("survey_frames")
         rec["stages"]["survey_video"] = "PASS"
-    except Exception as exc:
-        rec["stages"]["survey_video"] = f"WARN: {type(exc).__name__}: {exc}"
+    else:
+        try:
+            from .evaluation.visualize import extract_bag_video
+            extract_bag_video(
+                sdir / "survey/bag",
+                sdir / "survey_pov.mp4",
+                key_frames_dir=sdir / "survey_frames",
+                fps=8.0,
+            )
+            rec["stages"]["survey_video"] = "PASS"
+        except Exception as exc:
+            rec["stages"]["survey_video"] = f"WARN: {type(exc).__name__}: {exc}"
+    if reused_items:
+        rec["reused_captures_from"] = str(reuse_dir)
+        rec["reused_items"] = reused_items
     _save()
 
     # 7. Comparison A vs B + swept gate (only when fixes exist)
@@ -551,13 +601,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs_root", type=Path)
     parser.add_argument("--scenarios", nargs="*", help="Subset of scenario IDs (default: all S02..S09)")
+    parser.add_argument("--campaign-subdir", default="campaign", help="Subdirectory under runs_root for campaign outputs")
+    parser.add_argument("--reuse-captures-from", type=Path, help="Existing campaign directory whose immutable captures are symlinked")
     args = parser.parse_args(argv)
     runs_root = args.runs_root.resolve()
+    reuse_from = args.reuse_captures_from.resolve() if args.reuse_captures_from else None
     matrix = default_matrix()
     if args.scenarios:
         wanted = set(args.scenarios)
         matrix = [s for s in matrix if s.scenario_id in wanted]
-    summary_path = runs_root / "campaign" / "summary.json"
+    summary_path = runs_root / args.campaign_subdir / "summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     results = []
     if summary_path.is_file():
@@ -569,7 +622,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[SKIP] {spec.scenario_id} already recorded", flush=True)
             continue
         print(f"\n=== RUNNING {spec.scenario_id}: {spec.label} ({spec.description}) ===", flush=True)
-        res = run_scenario(runs_root, spec)
+        res = run_scenario(
+            runs_root,
+            spec,
+            campaign_subdir=args.campaign_subdir,
+            reuse_captures_from=reuse_from,
+        )
         results.append(res)
         print(f"=== {spec.scenario_id} DONE: status={res['status']} stages={res['stages']} ===", flush=True)
         summary_path.write_text(json.dumps({"scenarios": results}, indent=2, allow_nan=False) + "\n")
