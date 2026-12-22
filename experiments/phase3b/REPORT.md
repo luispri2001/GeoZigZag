@@ -89,3 +89,20 @@ wait "$pid"
 trap - EXIT
 python3 -m experiments.phase3b.probe evaluate "$D/control/poses.txt" "$D/control/result.json"
 ```
+
+### Fixed-stage generation cost
+
+The scaling directory contains three independent process invocations per size.
+All use the León JSON parameters except for row count. The same seed preserves
+slot variation for shared rows. Median wall time and median peak RSS from
+/usr/bin/time -f '%e %M' cover Python startup and mesh/manifest output only.
+
+| Rows | Emerged | Faces | Seconds | Peak KiB |
+|---:|---:|---:|---:|---:|
+| 2 | 98 | 114660 | 0.10 | 29952 |
+| 4 | 195 | 228150 | 0.17 | 45888 |
+| 8 | 383 | 448110 | 0.30 | 76800 |
+| 16 | 783 | 916110 | 0.60 | 142876 |
+
+These runs establish generation cost at fixed stage. They do not measure sensor
+throughput at the larger sizes. Generated meshes remain outside Git.
