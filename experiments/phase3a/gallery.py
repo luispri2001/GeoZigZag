@@ -56,12 +56,14 @@ def _campaign_cards(runs: Path) -> list[dict[str, Any]]:
                 "IN PROGRESS" if execution in ("", "PENDING") else execution)
             if "status" in result:
                 status = campaign_status
-            cards.append({"id": folder.name, "title": result.get("label", "Continuous" if campaign_name=="continuous" else folder.name),
+            sid = str(result.get("scenario_id") or folder.name)
+            title = result.get("label") or (f"Continuous ({sid})" if campaign_name == "continuous" else folder.name)
+            cards.append({"id": folder.name, "title": title,
                           "description": result.get("description", ""), "status": status,
                           "heading": result.get("heading_deg"), "rows": result.get("row_count"),
                           "spacing": result.get("row_spacing_m"), "metrics": metrics,
                           "comparison": comparison, "dir": folder,
-                          "holdout": folder.name in {"S08", "S09"},
+                          "holdout": folder.name in {"S08", "S09"} or sid.startswith("G"),
                           "stages": stages})
     return cards
 
@@ -83,6 +85,19 @@ def _standalone_cards(runs: Path) -> list[dict[str, Any]]:
         cards.append({"id": name.upper(), "title": "Nominal execution", "description": "Seed 301 baseline",
                       "status": "MISSION_COMPLETE" if complete else "INCOMPLETE / FAILED",
                       "metrics": metrics, "comparison": {}, "dir": folder, "stages": {}})
+    for folder in sorted(runs.glob("retest_*")):
+        if not folder.is_dir():
+            continue
+        metrics = _read(folder / "eval" / "trajectory_metrics.json")
+        if not metrics:
+            continue
+        cards.append({
+            "id": folder.name, "title": "Controlled staged A/B",
+            "description": str(metrics.get("stop_reason") or "Completed staged retest"),
+            "status": "MISSION_COMPLETE" if metrics.get("completed") else "EXECUTION_FAILED",
+            "heading": metrics.get("heading_deg"), "metrics": metrics, "comparison": {},
+            "dir": folder, "stages": {},
+        })
     return cards
 
 
@@ -108,9 +123,12 @@ def _assets(card: dict[str, Any], output: Path) -> tuple[str, str, str]:
     return tuple(found)  # type: ignore[return-value]
 
 
-def render(runs_root: Path, output: Path) -> int:
+def render(runs_root: Path, output: Path, *, extra_roots: list[Path] | None = None) -> int:
     runs_root, output = runs_root.resolve(), output.resolve()
-    cards = _campaign_cards(runs_root) + _standalone_cards(runs_root)
+    roots = [runs_root, *(Path(r).resolve() for r in (extra_roots or []))]
+    cards: list[dict[str, Any]] = []
+    for root in roots:
+        cards.extend(_campaign_cards(root) + _standalone_cards(root))
     if not cards:
         raise ValueError(f"No campaign results found under {runs_root}")
     rows = []
@@ -192,10 +210,12 @@ def _chart(cards: list[dict[str, Any]]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs_root", type=Path, help="Phase 3A runs directory")
+    parser.add_argument("runs_root", type=Path, help="Primary Phase 3A runs directory")
     parser.add_argument("output_html", type=Path, help="HTML output path")
+    parser.add_argument("--extra-root", type=Path, action="append", default=[], help="Additional runs roots to include")
     args = parser.parse_args(argv)
-    print(f"Indexed {render(args.runs_root, args.output_html)} runs in {args.output_html.resolve()}")
+    count = render(args.runs_root, args.output_html, extra_roots=args.extra_root)
+    print(f"Indexed {count} runs in {args.output_html.resolve()}")
     return 0
 
 
