@@ -6,7 +6,7 @@ import sys
 import types
 
 import pytest
-from experiments.phase3a.feedback import measured_xy, check_isolation
+from experiments.phase3a.feedback import measured_xy, check_isolation, signed_odom_speed
 
 
 def _load_controller():
@@ -25,6 +25,22 @@ def test_sensor_registration():
 def test_refuse_non_simulation():
     with pytest.raises(RuntimeError):
         check_isolation({"ROS_DOMAIN_ID": "221"})
+
+
+def test_signed_odom_speed_preserves_reverse_sign_at_arbitrary_heading():
+    # First sample or invalid dt -> 0.0
+    assert signed_odom_speed(None, (1.0, 2.0, 0.0), 0.01) == 0.0
+    assert signed_odom_speed((0.0, 0.0, 0.0), (0.01, 0.0, 0.0), 0.0) == 0.0
+    assert signed_odom_speed((0.0, 0.0, 0.0), (0.01, 0.0, 0.0), 0.5) == 0.0
+    # Forward motion at yaw=0 -> positive
+    assert signed_odom_speed((0.0, 0.0, 0.0), (0.001, 0.0, 0.0), 0.01) == pytest.approx(0.10)
+    # Reverse motion at yaw=0 -> negative (unlike libgazebo_ros_diff_drive unsigned twist.linear.x)
+    assert signed_odom_speed((0.0, 0.0, 0.0), (-0.0004, 0.0, 0.0), 0.01) == pytest.approx(-0.04)
+    # Reverse motion at yaw=pi (moving +X while facing -X) -> negative
+    assert signed_odom_speed((-2.85, 0.84, math.pi), (-2.8496, 0.84, math.pi), 0.01) == pytest.approx(-0.04)
+    # Reverse motion across the +/-pi wrap boundary
+    v_wrap = signed_odom_speed((0.0, 0.0, 3.13), (0.0004, 0.0, -3.13), 0.01)
+    assert v_wrap == pytest.approx(-0.04, abs=1e-3)
 
 
 def test_rotate_command_coupled_pivot_hold_and_caps():

@@ -29,6 +29,29 @@ def measured_xy(origin, lat, lon):
     return c*e+s*n, -s*e+c*n
 
 
+def signed_odom_speed(
+    prev_xy_yaw: tuple[float, float, float] | None,
+    curr_xy_yaw: tuple[float, float, float],
+    dt_s: float,
+) -> float:
+    """Compute signed longitudinal wheel speed from consecutive odom poses.
+
+    ROS 2 Humble's libgazebo_ros_diff_drive publishes unsigned ``hypot(dx, dy)/dt``
+    in ``twist.linear.x`` when reversing, whereas ``pose.pose`` retains the true
+    signed displacement along body +X.
+    """
+    if prev_xy_yaw is None or not (0.0 < dt_s <= 0.25):
+        return 0.0
+    dx = curr_xy_yaw[0] - prev_xy_yaw[0]
+    dy = curr_xy_yaw[1] - prev_xy_yaw[1]
+    dyaw = math.atan2(
+        math.sin(curr_xy_yaw[2] - prev_xy_yaw[2]),
+        math.cos(curr_xy_yaw[2] - prev_xy_yaw[2]),
+    )
+    yaw_mid = prev_xy_yaw[2] + 0.5 * dyaw
+    return (dx * math.cos(yaw_mid) + dy * math.sin(yaw_mid)) / dt_s
+
+
 def registration(fixes, first):
     a = fixes["initial"]["yaw_rad"]
     c,s = math.cos(a),math.sin(a)
@@ -63,6 +86,7 @@ def main():
             self.fixes = deque(maxlen=5)
             self.ready = False
             self.history = deque(maxlen=50)
+            self.prev_odom_pose = None
             self.trace = (root/"estimate.csv").open("x",buffering=1)
             self.trace.write("stamp_ns,x,y,yaw,fix_age_s,v,w\n")
             self.create_subscription(Imu,"/wildboar_sim/imu/data",self.imu,qos_profile_sensor_data)
@@ -98,7 +122,19 @@ def main():
             if self.failure_reason:
                 return
             t = stamp(m)
-            self.history.append((t,self.last_twist[0]))
+            curr = (
+                float(m.pose.pose.position.x),
+                float(m.pose.pose.position.y),
+                controller.pose_yaw(m.pose.pose.orientation),
+            )
+            dt_s = (t - self.prev_odom_pose[0]) * 1e-9 if self.prev_odom_pose is not None else 0.0
+            v_signed = signed_odom_speed(
+                self.prev_odom_pose[1:] if self.prev_odom_pose is not None else None,
+                curr,
+                dt_s,
+            )
+            self.prev_odom_pose = (t, *curr)
+            self.history.append((t, v_signed))
             self._update()
 
         def _update(self):
@@ -122,7 +158,8 @@ def main():
             rot = imu @ self.mount.T
             yaw = controller.wrap_angle(math.atan2(rot[1,0],rot[0,0])-origin["yaw"])
             age = (t-fix[0])*1e-9
-            vx,_,w = self.last_twist
+            _, _, w = self.last_twist
+            vx = self.history[-1][1] if self.history else 0.0
             e,n,_ = rot @ self.lever
             c,s = math.cos(origin["yaw"]),math.sin(origin["yaw"])
             distance = 0.
