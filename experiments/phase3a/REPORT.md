@@ -170,4 +170,63 @@ Specifically, in `retest_S07_signed_median`, WP20 arrival was nominal (`7.81 mm`
 - **GNSS and live registration:** `C07` revealed that `live_pose.json` averages only 3 stationary GNSS fixes (`0.6 s`), producing a `7.2 mm` static registration bias under `5 mm` σ noise; extending the quiet live-pose window (e.g., 10–15 fixes / 2–3 s) is a straightforward next improvement. Indoor/GNSS-denied operation remains separate from this exterior GNSS-aided campaign.
 - **Negative transverse surveys in `continuous.py`:** `write_continuous_configs` currently assumes `survey_transverse_m > 0` (`S01`, `S02`, `S03`, `S05`, `S07`); testing `S04`/`S09` continuously requires generalizing the initial transverse heading sign in `continuous.py`.
 - **Preserved artifacts and snapshot:** All historical and new runs (`exec01`–`exec06`, `campaign`, `campaign_v2`, `campaign_v3`, `continuous/C01`–`C08`, `retest_S07_signed_odom`, `retest_S07_signed_median`) are preserved immutably outside Git under the Phase 3A runs root, indexed with SHA-256 checksums and HTML gallery in `review03/index.html`.
-- **Git branch and verification:** All Phase 3A commits live on `phase3a/integration` (commits `81bbff9`, `386df6b`, `64c67a6`, `00f31fe`, plus this report; full regression suite `497 passed in 231.49s`, zero failures, logged in `full3a_final.log`); `main` and `develop` are untouched. Suggested next step for continuation: implement swept-envelope-certified headland pivot bounds and longer stationary `live_pose` averaging, then run continuous noisy validation (`S07` continuous) and negative-transverse tight-row validation (`S04` continuous).
+- **Git branch and verification:** All Phase 3A commits live on `phase3a/integration` (`81bbff9`, `386df6b`, `64c67a6`, `00f31fe`, `517b9ed`, `f4c063b`, `f5fafa5`, `3ff8074`, `82250a1`, `5a4544f`, plus this report); `main` and `develop` are untouched.
+
+## Expanded robustness & generalization campaign (C09–C13, G01–G07)
+
+To map the operational capability envelope of the complete single-Gazebo system without touching the preserved historical evidence on `/` (`21 GiB` free), new continuous runs were executed on `/media/robotica/2TB/geozigzag_phase3a_runs` (`870 GiB` free remaining).
+
+### Reconstructed-geometry-certified headland rotation bound (`f4c063b`, `3ff8074`)
+
+Following the quantitative pivot analysis above, `experiments/phase3a/headland_guard.py` implements `certify_headland_rotation_bound(...)` using **only blind reconstructed crop walls** (`cand["geometry"]["geometry_model"]["walls"]`, both raw observed segments and conservative lines extended across `working_polygon_xy_odom_m`) and the **measured four-corner GNSS polygon** (`fixes/boundary.json`) — **zero operational ground truth**.
+
+- Every `action == "drive"` waypoint and any uncertified `rotate` waypoint remains strictly bound by `hard_cross_track_bound_m = 0.030 m`.
+- Only `rotate` waypoints whose inflated footprint (`0.30 m` robot + `0.060 m` rotation bound + `0.033 m` allowance + `0.050 m` wall half-width = `0.443 m` to reconstructed walls; `0.393 m` inward boundary clearance or open perimeter approach) passes certification receive `headland_rotation_drift_bound_m = 0.060 m` in `mission.json` (audited by `mission_controller.py`, which fails closed if `ground_truth_used != False` or certification is absent).
+- Commit `f4c063b` also added symmetric southbound perimeter planning in `continuous.py` (for `survey_transverse_m < 0`) and 8-fix (`1.6 s`) stationary averaging in `live_pose.py`. Commit `3ff8074` reordered `live_pose.py` after offline `field_b` scoring (preventing ~22 s of idle Gazebo ODE yaw creep before `ARM`, discovered in `G04`) and aligned certified rotate endpoint tolerance (`29 mm < 30 mm`).
+
+### Existing difficult scenarios in continuous mode (`C09`–`C13`)
+
+| Run | Scenario | Key challenge | Outcome | WPs | Per-aisle extent | Drive lat RMSE (mm) | Field B–C RMSE / max (mm) | Est–C XY RMSE / max (mm) | Swept C (mm) | Stem hits | Key finding |
+|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---|
+| **`C09`** | **`S07`** | 15 mm depth + 5 mm GNSS + IMU + jitter, 48° | **`MISSION_COMPLETE` (11/11 PASS)** | **59/59** | **`[1.0, 1.0]`** | **2.31** | **4.36 / 21.64** | **4.89 / 14.52** | **103.5** | **0** | 5/5 pivots certified (`ground_truth_used=false`), phys `20.6–25.7 mm`, est `21.8–29.8 mm`, `1,112,963` ground rows filtered |
+| `C10` | `S04` | 10 m rows, tight `0.95 m` pitch, dense `0.22 m`, southbound `-1.55 m`, 35° | `CONTINUOUS_FIELD_B_REJECTED` | — | — | — | — | — | — | 0 | Reconstructed 3/3 walls (`dir=+0.078°`, `PLANNED`), rejected safely (`34.4 mm < 63.0 mm`): unilateral southbound complementary views biased wall centroids `−38/−91/−108 mm` toward dense South foliage |
+| `C11` | `S06` | 4 irregular rows (`1.05/1.05/1.45 m`), lengths `6.5–7.5 m`, 25° | `ABSTAINED_INSUFFICIENT_COMMON_SUPPORT` | — | — | — | — | — | — | 0 | Detected 4/4 walls (`1.44 / 1.01 / 1.02 m` spacings), zero common overlap (`−0.196 m`) across `3.55 m` width; uniform planner also abstains on irregular spacing |
+| `C12` | `S08` | Strong noise (`30 mm` depth, `10 mm` GNSS, `0.005 rad/s` IMU) + 8% missing, 80° | `FAILED` (GNSS scatter gate `> 20 mm`) | — | — | — | — | — | — | 0 | Dual independent fail-closed: GNSS corner scatter `> 20 mm` AND offline RGB-D `diag_replay` fragmented (`common=3.765 m`, `contig=0.270 m < 0.80 m`) |
+| `C13` | `S09` | Displaced start `(-5.0, +0.7, -20°)`, `-35°` oblique, southbound `-1.75 m` + mild noise, 12° | `ABSTAINED_INSUFFICIENT_COMMON_SUPPORT` | — | — | — | — | — | — | 0 | Detected 3/3 walls (`1.017/1.043 m`), distant oblique view + 15 mm depth noise fragmented wall 0/2 (`common=4.391 m`, `contig=0.163 m < 0.80 m`) |
+
+### Frozen independent generalization suite (`G01`–`G07`)
+
+All scenario specifications were frozen in `experiments/phase3a/campaign.py` (`generalization_matrix()`) and committed in Git **before execution** (`G01`–`G05` at `f5fafa5`; `G06`–`G07` at `82250a1`), with zero per-scenario algorithm or threshold tuning. `G04_r2` and `G05_r2` re-evaluated `G04` and `G05` after the general runtime fix `3ff8074` while preserving the original `G04`/`G05` directories immutably.
+
+| Run | Frozen commit | Layout, orientation & conditions | Outcome | WPs | Per-aisle extent | Drive lat RMSE (mm) | Est–C XY RMSE / max (mm) | Swept C (mm) | Stem hits | Root cause / observation |
+|---|---|---|---|---:|---|---:|---:|---:|---:|---|
+| `G01` | `f5fafa5` | 2 rows / 1 aisle, 6 m, `1.25 m`, `212°`, `+12°` yaw, jitter | `ABSTAINED_INSUFFICIENT_FIELD_GEOMETRY` | — | — | — | — | — | 0 | Estimator requires `>= 3` multi-gap corroborated walls; single-aisle 2-row fields are unsupported |
+| `G02` | `f5fafa5` | 5 rows / 4 aisles, 7 m, `1.05 m`, `295°`, `3.30 m` sweep | `ABSTAINED_INSUFFICIENT_COMMON_SUPPORT` | — | — | — | — | — | 0 | Detected 5/5 walls (`1.10/1.01/1.07/0.91 m`), fast `3.30 m` sweep left `w3` with only 16 obs (`contig=0.235 m < 0.80 m`) |
+| `G03` | `f5fafa5` | 3 rows, 9 m, tight `0.98 m`, `160°`, southbound, 6% missing + mild noise | `CONTINUOUS_FIELD_B_REJECTED` | — | — | — | — | — | 0 | `GEOMETRY_READY` + `PLANNED` (`dir=-0.209°`, `contig=2.67 m`); rejected by `5.9 mm` (`57.1 <= 63.0 mm`) from southbound foliage bias (`-81 mm`) |
+| `G04` | `f5fafa5` | 4 rows / 3 aisles, 8.5 m, `1.00 m`, `330°`, southbound, 10% missing + `0.8 m` gap | `EXECUTION_FAILED` (pre-`mission_start`) | 0/85 | — | — | — | — | 0 | Passed recon/plan/both gates/preflight; exposed 22 s stale `live_pose` yaw creep (`0.041 rad > 0.03 rad`, fixed in `3ff8074`) |
+| `G04_r2` | `3ff8074` | Re-run of frozen `G04` after `3ff8074` | `CONTINUOUS_FIELD_B_REJECTED` | — | — | — | — | — | 0 | Stochastic replay variance at `1.00 m` southbound foliage edge (`-121 mm` lane-1 bias -> `23.9 mm < 63.0 mm`, safely rejected) |
+| `G05` | `f5fafa5` | 3 rows, 11 m, ultra-tight `0.90 m`, `245°`, dense + mild noise | `EXECUTION_FAILED` at WP0 | 0/74 | `[0, 0]` | — | 5.20 / 13.7 | 200+ | 0 | Passed recon (`spacing=-6.3 mm`!), plan, `field_b_gate` (`68.6 mm`), preflight; `headland_guard` kept WP45 at `30 mm` (`0.441 < 0.443 m`); exposed `anchor_end_tol` `25 vs 30 mm` mismatch at WP0 (`26.8 mm` spike, settled `16.7 mm`) |
+| `G05_r2` | `3ff8074` | Re-run of frozen `G05` after `3ff8074` | `EXECUTION_FAILED` at WP3 | 3/74 | `[0, 0]` | — | 4.87 / 13.39 | 198.7 | 0 | Passed WP0–WP2; WP3 approach pivot finished `31.5 mm > 29 mm` lateral endpoint (`28.8 mm` phys) under 5 mm GNSS noise |
+| `G06` | `82250a1` | 3 rows, 8.5 m, wide `1.15 m`, `260°`, `+10°` yaw, 8% missing + mild noise | `CONTINUOUS_FIELD_B_REJECTED` | — | — | — | — | — | 0 | Detected 2/3 walls (`spacing=-16.9 mm`, `sweep=145.7 mm`); `1.80 m` sweep at `+10°` missed outer 3rd row (`wall_count_error=-1`, safely rejected) |
+| **`G07`** | **`82250a1`** | **4 rows / 3 aisles, 7.5 m, `1.08 m`, SW `198°`, jitter + scale + mild noise (`15 mm` depth / `5 mm` GNSS)** | **`MISSION_COMPLETE` (11/11 PASS)** | **93/93** | **`[1.0, 1.0, 1.0]`** | **2.38** | **5.00 / 15.49** | **104.8** | **0** | **First-try unseen completion (`741.4 s`, `1,525,519` ground rows filtered); 7/7 pivots certified (`21.7–38.7 mm` phys, `28.8–36.8 mm` est), `0` hits** |
+
+### Synthesized capability envelope (what works today, what does not, and why)
+
+1. **Validated end-to-end (5 full single-Gazebo continuous completions: `C04`, `C05`, `C08`, `C09`, `G07`; `0` stem contacts across all 22 continuous sessions):**
+   - Uniform-spacing fields with **3–4 rows (2–3 aisles)**, **7–8 m row length**, **`1.05–1.10 m` spacing**, **multi-quadrant orientations (`17°`, `48°`, `115°`, `145°`, `198°`)**, **plant jitter + scale variation + up to 12% omissions + 1 m middle-row gap (`C08`)**, and **realistic mild sensor noise (`15 mm` depth + `5 mm` GNSS + IMU noise, `C09` and unseen `G07`)**.
+   - Under strict `30 mm` in-row driving bounds and reconstructed-geometry-certified `60 mm` headland pivots (`ground_truth_used = false`), all five achieved `100%` per-aisle extent, `0.90–2.38 mm` in-row lateral RMSE, and `91.1–129.5 mm` swept physical clearance.
+2. **Current boundaries (all failed closed safely with zero crop collisions):**
+   - **Tight `0.90–1.00 m` spacing + unilateral complementary views (`C10`/`S04`, `G03`, `G04_r2`):** One-sided diagonal views of 30 cm foliage bias wall centroids by `70–120 mm`, eroding the narrow `155–180 mm` half-aisle clearance below the `63 mm` gate. Symmetric bidirectional views (from both row ends or smaller oblique angles) are needed to cancel foliage-face bias in narrow rows.
+   - **Row count `< 3` (`G01`) or `>= 5` (`G02`) / incomplete transverse span (`G06`):** Estimator requires `>= 3` corroborated walls (abstains on 2 rows); wide 5-row or `1.15 m` fields need slower or multi-stop transverse scans spanning all rows to preserve `>= 0.80 m` contiguous overlap across every wall.
+   - **Irregular row spacings (`C11`/`S06`):** Walls are accurately detected, but both the common-support check and the uniform-spacing planner abstain by design; non-uniform per-aisle planning is required to support irregular layouts.
+   - **Strong noise (`C12`/`S08`: `30 mm` depth / `10 mm` GNSS) and far oblique views (`C13`/`S09`):** Fail closed on GNSS stationary scatter (`> 20 mm`) and fragmented RGB-D contiguous support (`0.16–0.27 m < 0.80 m`).
+   - **Nonholonomic pivot lateral endpoint under `5 mm` GNSS noise (`G05_r2`):** When a 90° pivot ends with `~31 mm` lateral offset (`> 29 mm`), a differential-drive robot cannot correct sideways in place without exceeding the next `drive` leg's `30 mm` start bound.
+
+### Unified visual gallery and verification artifacts
+
+- **Unified offline HTML gallery (35 runs indexed across both `/` and `/media/robotica/2TB`):** `/media/robotica/2TB/geozigzag_phase3a_runs/review04/index.html` (embeds `campaign_summary.png`, trajectories, POV/top-down/combined videos, per-run JSON metrics, and SHA-256 index `review04/sha256.json` + machine-readable `review04/continuous_matrix.json`).
+- **Reproduction command for unified gallery:**
+  ```bash
+  python3 -m experiments.phase3a.gallery "$R_HIST" "$R_2TB/review04/index.html" --extra-root "$R_2TB"
+  ```
+- **Regression verification:** Full repository pytest suite (`502 passed in 232.29s`, zero failures, logged in `/media/robotica/2TB/geozigzag_phase3a_runs/full3a_expanded_final.log`).
