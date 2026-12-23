@@ -17,3 +17,21 @@ def test_offset_and_rotated_footprint(tmp_path):
     )
     assert gap == pytest.approx([0.18, -0.02])
     assert list(idx) == [0, 0]
+
+
+def test_record_contract():
+    from experiments.phase3d.navigation import record_args, TOPICS
+
+    args = record_args("bag")
+    assert "--use-sim-time" in args and "-a" not in args
+    assert {
+        "/plan",
+        "/received_global_plan",
+        "/lookahead_collision_arc",
+        "/global_odom",
+        "/wildboar_sim/odom",
+        "/cmd_vel_nav",
+        "/wildboar_sim/cmd_vel",
+        "/tf",
+    } <= set(args)
+    assert all("truth" not in topic and "gazebo" not in topic for topic in TOPICS)

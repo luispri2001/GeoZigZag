@@ -114,6 +114,7 @@ def run_phase3c_scenario(
     headland_m: float = 1.15,
     row_exit_margin_m: float = 0.85,
     min_spacing_m: float = 3.5,
+    record_navigation: bool = False,
 ) -> dict[str, Any]:
     specs = {s.run_id: s for s in build_phase3c_specs()}
     if spec_id not in specs:
@@ -184,7 +185,7 @@ def run_phase3c_scenario(
         GZZ3_CONTACTS=str(sim_base / "libcontacts.so"),
     )
 
-    sim = vid = nav2 = srv = display = None
+    sim = vid = nav2 = srv = display = recorder = None
     exec_start_sim_s: float | None = None
     started_wall = time.time()
 
@@ -367,6 +368,9 @@ def run_phase3c_scenario(
             rec["studio_mission_png"] = str(run_dir / "studio_mission.png")
 
         # 6. Bring up stock robot_localization + Nav2 on the SAME live Gazebo (zero restart!)
+        if record_navigation:
+            from experiments.phase3d.navigation import capture
+            recorder = capture(run_dir, sim_base, min_spacing_m)
         nav2 = _start_nav2()
         wait_for(nav2, run_dir / "nav2.log", "Managed nodes are active", 45)
         # Wait until /fromLL is actually answering and EKF has converged (~3s sim time)
@@ -387,7 +391,13 @@ def run_phase3c_scenario(
         time.sleep(2.0)
         rec["stages"]["nav2_stack"] = "ACTIVE"
 
-        # Read exact sim-time boundary between recon and Nav2 execution
+        if recorder is not None:
+            for topic in ("/global_odom", "/plan", "/cmd_vel_nav", "/wildboar_sim/cmd_vel"):
+                wait_for(recorder, run_dir / "navigation/record.log", f"Subscribed to topic '{topic}'", 10)
+            if shutil.disk_usage(run_dir).free < 17 * GIB:
+                raise RuntimeError("Insufficient reserve for navigation bag")
+
+        # Estimate sim-time boundary between recon and Nav2 execution
         decision_path = sessions_dir / session_id / "recon" / "decision.json"
         dec_data = json.loads(decision_path.read_text(encoding="utf-8"))
         if dec_data.get("history"):
@@ -408,12 +418,19 @@ def run_phase3c_scenario(
         while ex.get("running"):
             if sim.poll() is not None:
                 raise RuntimeError("Gazebo exited during Nav2 GPS execution")
+            if recorder is not None and (recorder.poll() is not None or shutil.disk_usage(run_dir).free < 16 * GIB):
+                _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution/cancel", method="POST")
+                raise RuntimeError("Navigation recording exited or disk reserve threatened")
             if time.monotonic() > exec_deadline:
                 _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution/cancel", method="POST")
                 raise RuntimeError("Nav2 GPS execution exceeded wall deadline")
             time.sleep(1.5)
             ex = _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution")
 
+        if recorder is not None:
+            actual = ex.get("result") or {}
+            if actual.get("dispatch_ns"):
+                exec_start_sim_s = actual["dispatch_ns"] * 1e-9
         rec["stages"]["nav2_execution"] = ex.get("raw_status") or ex.get("status")
         rec["execution_api_summary"] = {
             "status": ex.get("status"),
@@ -436,6 +453,8 @@ def run_phase3c_scenario(
         _save()
         raise
     finally:
+        if recorder is not None:
+            rec.setdefault("process_rc", {})["recorder"] = stop(recorder)
         for name, proc in [("nav2", nav2), ("studio_server", srv), ("video", vid), ("gazebo", sim), ("xvfb", display)]:
             rec.setdefault("process_rc", {})[name] = stop(proc)
         rec["total_wall_s"] = round(time.time() - started_wall, 2)
@@ -465,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sim-base", type=Path, default=Path("/media/robotica/2TB/geozigzag_phase3c_runs/sim_base"))
     parser.add_argument("--suffix", default="")
     parser.add_argument("--min-spacing-m", type=float, default=3.5)
+    parser.add_argument("--record-navigation", action="store_true")
     args = parser.parse_args(argv)
     rec = run_phase3c_scenario(
         args.scenario_id,
@@ -472,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         args.sim_base,
         run_suffix=args.suffix,
         min_spacing_m=args.min_spacing_m,
+        record_navigation=args.record_navigation,
     )
     ev = rec.get("evaluation") or {}
     print(json.dumps({

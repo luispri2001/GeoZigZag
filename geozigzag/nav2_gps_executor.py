@@ -387,9 +387,12 @@ def execute_nav2_gps_mission(
                     "source_indices": g["source_indices"],
                     "latitude": g["latitude"],
                     "longitude": g["longitude"],
-                    "map_x": round(float(resp.map_point.x), 4),
-                    "map_y": round(float(resp.map_point.y), 4),
-                    "yaw": round(float(g["yaw"]), 5),
+                    "frame_id": pose.header.frame_id,
+                    "pose_stamp_ns": pose.header.stamp.sec * 10**9 + pose.header.stamp.nanosec,
+                    "quaternion_xyzw": [g["qx"], g["qy"], g["qz"], g["qw"]],
+                    "map_x": pose.pose.position.x,
+                    "map_y": pose.pose.position.y,
+                    "yaw": float(g["yaw"]),
                 }
             )
 
@@ -401,8 +404,11 @@ def execute_nav2_gps_mission(
                 raise TimeoutError("No fresh GNSS fix before dispatch")
             rclpy.spin_once(helper, timeout_sec=0.05)
         check_stop()
+        summary.update(dispatch_ns=helper.get_clock().now().nanoseconds, accepted=False,
+                       goal_transitions=[], min_spacing_m=min_spacing_m)
         _dispatch(navigator, pose_goals)
         active = True
+        summary["accepted"] = True
         _emit("running", 0, "Following GPS waypoints via Nav2", map_goals_meta)
 
         last_wp = 0
@@ -417,11 +423,15 @@ def execute_nav2_gps_mission(
             fb = navigator.getFeedback()
             if fb is not None and hasattr(fb, "current_waypoint"):
                 last_wp = int(fb.current_waypoint)
+                transitions = summary["goal_transitions"]
+                if not transitions or transitions[-1]["index"] != last_wp:
+                    transitions.append({"index": last_wp, "observed_ns": helper.get_clock().now().nanoseconds})
             now = time.monotonic()
             if now - last_emit >= 0.4:
                 _emit("running", last_wp, f"Executing GPS waypoint {last_wp + 1}/{len(goals)}", map_goals_meta)
                 last_emit = now
 
+        summary["terminal_ns"] = helper.get_clock().now().nanoseconds
         active = False
         # Drain final GNSS fix so trace reaches the terminal waypoint cleanly
         for _ in range(15):
@@ -482,6 +492,7 @@ def execute_nav2_gps_mission(
         )
         _emit(status_out.lower(), summary["completed_goals"], str(exc), map_goals_meta)
     finally:
+        summary.setdefault("terminal_ns", helper.get_clock().now().nanoseconds)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         try:

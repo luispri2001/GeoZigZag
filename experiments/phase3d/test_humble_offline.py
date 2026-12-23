@@ -73,4 +73,7 @@ def test_humble_mission(monkeypatch, tmp_path, fault):
         fault in ("loss", "transient", "stale", "exception", "cancel")
     )
     assert result["goals_map"][0]["source_indices"] == [0]
+    assert result["dispatch_ns"] == 10_000_000_000
+    assert result["accepted"] is (fault != "rejection")
+    assert result["goals_map"][0]["quaternion_xyzw"] == [0.0, 0.0, 0.0, 1.0]
     helper.destroy_node.assert_called_once()
