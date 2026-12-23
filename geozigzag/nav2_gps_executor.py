@@ -393,7 +393,7 @@ def execute_nav2_gps_mission(
                 }
             )
 
-        _emit("running", 0, "Following GPS waypoints via Nav2", map_goals_meta)
+        _emit("connecting", 0, "Waiting for fresh GNSS", map_goals_meta)
         deadline = time.monotonic() + fromll_timeout_s
         while not healthy():
             check_stop()
@@ -403,16 +403,17 @@ def execute_nav2_gps_mission(
         check_stop()
         _dispatch(navigator, pose_goals)
         active = True
+        _emit("running", 0, "Following GPS waypoints via Nav2", map_goals_meta)
 
         last_wp = 0
         last_emit = 0.0
         while not navigator.isTaskComplete():
-            rclpy.spin_once(helper, timeout_sec=0.05)
-            for _ in range(10):
-                rclpy.spin_once(helper, timeout_sec=0.0)
-            check_stop()
-            if not healthy():
-                raise RuntimeError("Invalid or stale GNSS during navigation")
+            # Check every delivered fix, even when a recovery follows in the same drain.
+            for tick in range(11):
+                rclpy.spin_once(helper, timeout_sec=0.05 if tick == 0 else 0.0)
+                check_stop()
+                if not healthy():
+                    raise RuntimeError("Invalid or stale GNSS during navigation")
             fb = navigator.getFeedback()
             if fb is not None and hasattr(fb, "current_waypoint"):
                 last_wp = int(fb.current_waypoint)

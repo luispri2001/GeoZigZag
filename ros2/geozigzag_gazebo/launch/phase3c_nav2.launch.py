@@ -1,7 +1,7 @@
 """Launch stock robot_localization (EKF + navsat_transform) and Nav2 for GPS mission execution.
 
-Works identically with simulated Wildboar (/wildboar_sim, use_sim_time:=True) and
-real Jabalí/Wildboar (/wildboar2 or custom topics, use_sim_time:=False).
+Research simulation profile. Both costmaps lack obstacle sources. Changing the
+clock and namespace alone does not qualify this launch for physical deployment.
 """
 
 import os
