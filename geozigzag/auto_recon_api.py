@@ -11,6 +11,7 @@ Manages the full operational lifecycle without ground truth:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -136,6 +137,7 @@ imu_seen = False
 def on_gnss(msg):
     global fix_ll, fix_status
     fix_status = int(msg.status.status)
+    fix_ll = None
     if msg.status.status >= 0 and math.isfinite(msg.latitude) and math.isfinite(msg.longitude):
         fix_ll = [float(msg.latitude), float(msg.longitude)]
 
@@ -143,8 +145,8 @@ def on_imu(_msg):
     global imu_seen
     imu_seen = True
 
-node.create_subscription(NavSatFix, f"{ns}/gnss/fix", on_gnss, qos_profile_sensor_data)
-node.create_subscription(Imu, f"{ns}/imu/data", on_imu, qos_profile_sensor_data)
+node.create_subscription(NavSatFix, os.environ.get("GZZ_GNSS_TOPIC", f"{ns}/gnss/fix"), on_gnss, qos_profile_sensor_data)
+node.create_subscription(Imu, os.environ.get("GZZ_IMU_TOPIC", f"{ns}/imu/data"), on_imu, qos_profile_sensor_data)
 fromll_client = node.create_client(FromLL, "/fromLL")
 
 deadline = time.monotonic() + 2.2
@@ -155,15 +157,15 @@ while time.monotonic() < deadline:
 
 topics = dict(node.get_topic_names_and_types())
 services = dict(node.get_service_names_and_types())
-has_rgb = f"{ns}/camera/rgb/image_rect_color" in topics
-has_depth = f"{ns}/camera/depth/depth_registered" in topics
-has_odom = f"{ns}/odom" in topics
-has_imu = imu_seen or (f"{ns}/imu/data" in topics)
-has_gnss = (fix_ll is not None) or (f"{ns}/gnss/fix" in topics)
-has_cmd = node.count_subscribers(f"{ns}/cmd_vel") >= 1
+has_rgb = os.environ.get("GZZ_RGB_TOPIC", f"{ns}/camera/rgb/image_rect_color") in topics
+has_depth = os.environ.get("GZZ_DEPTH_TOPIC", f"{ns}/camera/depth/depth_registered") in topics
+has_odom = os.environ.get("GZZ_ODOM_TOPIC", f"{ns}/odom") in topics
+has_imu = imu_seen or (os.environ.get("GZZ_IMU_TOPIC", f"{ns}/imu/data") in topics)
+has_gnss = (fix_ll is not None) or (os.environ.get("GZZ_GNSS_TOPIC", f"{ns}/gnss/fix") in topics)
+has_cmd = node.count_subscribers(os.environ.get("GZZ_CMD_VEL_TOPIC", f"{ns}/cmd_vel")) >= 1
 fromll_ready = fromll_client.service_is_ready()
 nav2_ready = any("/follow_waypoints/_action/send_goal" in s for s in services) and fromll_ready
-connected = has_odom and has_imu and has_rgb and has_depth and has_cmd
+connected = has_odom and imu_seen and has_rgb and has_depth and has_cmd and fix_ll is not None
 out = {
     "connected": bool(connected),
     "robot_ns": ns,
@@ -256,7 +258,10 @@ class AutoReconManager:
         self.sessions_root = Path(sessions_root).expanduser().resolve()
         self.sessions_root.mkdir(parents=True, exist_ok=True)
         self.sim_setup_script = Path(sim_setup_script).resolve() if sim_setup_script else None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._hardware_target = None if default_use_sim_time else (
+            default_robot_ns.rstrip("/"), int(default_ros_domain_id)
+        )
         self._robot_config: dict[str, Any] = {
             "robot_ns": default_robot_ns.rstrip("/"),
             "ros_domain_id": int(default_ros_domain_id),
@@ -333,7 +338,7 @@ class AutoReconManager:
                 "--output-dir",
                 str(exec_dir),
                 "--gnss-topic",
-                f"{ns}/gnss/fix",
+                env.get("GZZ_GNSS_TOPIC", f"{ns}/gnss/fix"),
                 "--fromll-service",
                 "/fromLL",
                 sim_flag,
@@ -404,6 +409,12 @@ class AutoReconManager:
                 return f"mission execution for session '{sid}' is currently running"
         return None
 
+    def _check_target(self, cfg):
+        if cfg["use_sim_time"] and self._hardware_target is not None:
+            raise ValueError("Hardware server cannot switch to simulation via HTTP")
+        if not cfg["use_sim_time"] and (cfg["robot_ns"], cfg["ros_domain_id"]) != self._hardware_target:
+            raise ValueError("Hardware motion requires explicit server startup for this robot and domain")
+
     def start_session(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = payload if isinstance(payload, dict) else {}
         with self._lock:
@@ -417,6 +428,7 @@ class AutoReconManager:
                 cfg["ros_domain_id"] = int(body["ros_domain_id"])
             if body.get("use_sim_time") is not None:
                 cfg["use_sim_time"] = bool(body["use_sim_time"])
+            self._check_target(cfg)
             max_views = int(body.get("max_views", 44))
             max_travel_m = float(body.get("max_travel_m", 13.0))
             max_elapsed_s = float(body.get("max_elapsed_s", 300.0))
@@ -582,7 +594,15 @@ class AutoReconManager:
 
     def plan_session_mission(self, session_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         sid = _validate_session_id(session_id)
+        with self._lock:
+            if self._has_active_motion():
+                raise RuntimeError("Cannot replace a mission during motion")
+            return self._plan_locked(sid, payload)
+
+    def _plan_locked(self, sid, payload):
         snap = self.get_session(sid)
+        if snap["status"] != "completed":
+            raise ValueError("Only completed reconnaissance can produce a mission")
         if snap["running"]:
             raise RuntimeError("Wait for active reconnaissance to complete before planning a mission.")
         recon_geo = snap["geometry"]
@@ -608,6 +628,7 @@ class AutoReconManager:
             start_corner=body.get("start_corner", "auto"),
             export_dir=mission_dir,
         )
+        mission["mission_sha256"] = hashlib.sha256((mission_dir / "waypoints.yaml").read_bytes()).hexdigest()
         mission["export_urls"] = {
             fname: f"/api/auto-recon/sessions/{sid}/export/{fname}"
             for fname in EXPORT_CONTENT_TYPES
@@ -647,12 +668,25 @@ class AutoReconManager:
                 "min_spacing_m": float(body.get("min_spacing_m", 3.5)),
                 "timeout_s": float(body.get("timeout_s", 420.0)),
             }
+            self._check_target(cfg)
+            if any(cfg[key] != meta.get(key) for key in ("robot_ns", "ros_domain_id", "use_sim_time")):
+                raise ValueError("Execution target differs from reconnaissance")
+            if self.get_session(sid)["status"] != "completed":
+                raise ValueError("Reconnaissance did not complete")
+            mission = _read_json_safe(sdir / "mission" / "mission.json") or {}
+            digest = hashlib.sha256(yaml_path.read_bytes()).hexdigest()
+            if mission.get("mission_sha256") != digest or body.get("mission_sha256", digest) != digest:
+                raise ValueError("GPS mission changed or lacks provenance. Regenerate and review it.")
+            if not cfg["use_sim_time"] and body.get("mission_sha256") != digest:
+                raise ValueError("Hardware dispatch requires the reviewed mission digest")
             exec_dir = sdir / "execution"
-            exec_dir.mkdir(parents=True, exist_ok=True)
-            for stale in ("execution_progress.json", "execution_result.json"):
-                p = exec_dir / stale
-                if p.exists():
-                    p.unlink()
+            if exec_dir.exists():
+                exec_dir.rename(sdir / f"execution-{uuid.uuid4().hex}")
+            exec_dir.mkdir()
+            snapshot = exec_dir / "waypoints.yaml"
+            snapshot.write_bytes(yaml_path.read_bytes())
+            if hashlib.sha256(snapshot.read_bytes()).hexdigest() != digest:
+                raise ValueError("Mission changed during dispatch")
             _write_json_atomic(
                 exec_dir / "execution_progress.json",
                 {
@@ -664,7 +698,7 @@ class AutoReconManager:
                     "trace_wgs84": [],
                 },
             )
-            proc = self._exec_starter_fn(yaml_path, exec_dir, cfg)
+            proc = self._exec_starter_fn(snapshot, exec_dir, cfg)
             if proc is not None:
                 self._exec_procs[sid] = proc
         return self.get_execution(sid)
@@ -741,8 +775,8 @@ class AutoReconManager:
             _write_json_atomic(
                 exec_dir / "execution_progress.json",
                 {
-                    "status": "cancelled",
-                    "reason": "cancelled_by_operator",
+                    "status": "failed",
+                    "reason": "Nav2 stop unconfirmed. Verify emergency stop.",
                     "executor": "nav2_gps",
                 },
             )

@@ -110,6 +110,9 @@ def _validate_anchor(anchor: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError(
             "Reconnaissance lacks a geographic_anchor (GNSS+IMU fix required for WGS84 georeferencing)."
         )
+    for key, expected in (("datum", "WGS84"), ("frame", "ENU"), ("pose_source", "gnss_imu")):
+        if anchor.get(key, expected) != expected:
+            raise ValueError(f"Unsupported geographic_anchor.{key}, expected {expected}")
     origin = anchor.get("origin_wgs84")
     if (
         not isinstance(origin, (list, tuple))

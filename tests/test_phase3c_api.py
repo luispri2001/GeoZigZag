@@ -228,3 +228,51 @@ def test_phase3c_http_api_full_lifecycle_and_exports():
             server.shutdown()
             server.server_close()
             SemanticRequestHandler.auto_recon_manager = prev_mgr
+
+
+def test_recon_dispatch_bound_to_session_and_reviewed_yaml(tmp_path):
+    import pytest
+    calls = []
+    def recon(folder, meta):
+        (folder / "decision.json").write_text(json.dumps(_fake_decision()))
+    manager = AutoReconManager(tmp_path, recon_starter_fn=recon,
+                               exec_starter_fn=lambda *args: calls.append(args))
+    sid = manager.start_session({})["session_id"]
+    mission = manager.plan_session_mission(sid)
+    with pytest.raises(ValueError):
+        manager.start_execution(sid, {"use_sim_time": False})
+    with pytest.raises(ValueError):
+        manager.start_execution(sid, {"robot_ns": "/different"})
+    with pytest.raises(ValueError):
+        manager.start_execution(sid, {"mission_sha256": "wrong"})
+    path = tmp_path / sid / "mission" / "waypoints.yaml"
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(ValueError):
+        manager.start_execution(sid)
+    decision = _fake_decision()
+    decision["status"] = "abstained"
+    (tmp_path / sid / "recon" / "decision.json").write_text(json.dumps(decision))
+    with pytest.raises(ValueError):
+        manager.plan_session_mission(sid)
+    assert not calls
+
+
+def test_reject_incompatible_geographic_metadata_and_clock_override(tmp_path):
+    import pytest
+    for key, value in (("datum", "NAD83"), ("frame", "NED"), ("pose_source", "wheel_imu")):
+        decision = _fake_decision()
+        decision["geographic_anchor"][key] = value
+        with pytest.raises(ValueError):
+            build_geographic_reconstruction(decision)
+    manager = AutoReconManager(tmp_path, default_use_sim_time=False,
+                               default_robot_ns="/example", default_ros_domain_id=42,
+                               recon_starter_fn=lambda *args: None)
+    with pytest.raises(ValueError):
+        manager.start_session({"use_sim_time": True})
+
+
+def test_hardware_rejects_external_http_listener():
+    import pytest
+    from geozigzag.web_server import serve
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        serve(port=0, use_sim_time=False, host="0.0.0.0")

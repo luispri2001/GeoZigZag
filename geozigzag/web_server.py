@@ -1170,6 +1170,8 @@ def serve(
 ) -> None:
     from geozigzag.auto_recon_api import AutoReconManager, DEFAULT_AUTO_RECON_ROOT
 
+    if not use_sim_time and host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("Hardware Studio requires --host 127.0.0.1")
     SemanticRequestHandler.auto_recon_manager = AutoReconManager(
         sessions_root=auto_recon_dir or DEFAULT_AUTO_RECON_ROOT,
         default_robot_ns=robot_ns,

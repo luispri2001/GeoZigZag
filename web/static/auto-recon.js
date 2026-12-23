@@ -44,6 +44,7 @@
     mission: null,
     execution: null,
     editedPitches: null,
+    planDirty: false,
     disabledAisles: new Set(),
     busyPlan: false,
     pollTimer: null,
@@ -224,6 +225,7 @@
     container.innerHTML = rowsHtml;
 
     container.querySelectorAll(".ar-pitch-input").forEach(input => {
+      input.addEventListener("input", invalidateMission);
       input.addEventListener("change", () => {
         const idx = Number(input.dataset.aisleIdx);
         const val = Number(input.value);
@@ -234,6 +236,7 @@
       });
     });
     container.querySelectorAll(".ar-aisle-toggle").forEach(box => {
+      box.addEventListener("change", invalidateMission);
       box.addEventListener("change", () => {
         const idx = Number(box.dataset.aisleIdx);
         if (box.checked) state.disabledAisles.delete(idx);
@@ -298,7 +301,7 @@
     const ex = state.execution;
     const execRunning = Boolean(ex && ex.running);
     const reconRunning = Boolean(state.session && state.session.running);
-    execBtn.disabled = !m || execRunning || reconRunning;
+    execBtn.disabled = state.busyPlan || !m || execRunning || reconRunning;
     cancelExecBtn.disabled = !execRunning;
 
     if (!ex || ex.status === "idle") {
@@ -525,7 +528,8 @@
     state.sessionId = data.session_id;
     state.session = data;
     state.geometry = data.geometry || null;
-    state.mission = data.mission || null;
+    if (resetEdits) state.planDirty = false;
+    state.mission = state.planDirty ? null : data.mission || null;
     state.execution = data.execution || null;
     if (state.geometry && (resetEdits || !hadGeo)) {
       syncGeometryInputsFromState(state.geometry, { resetEdits: true });
@@ -607,6 +611,12 @@
           body: JSON.stringify(reqBody),
         }
       );
+      const latest = collectPlanRequest();
+      delete latest._baseRows;
+      if (JSON.stringify(reqBody) !== JSON.stringify(latest)) {
+        throw new Error("Planning inputs changed. Generate the mission again.");
+      }
+      state.planDirty = false;
       state.mission = mission;
       state.geometry = mission.geometry || state.geometry;
       if (state.hooks && state.hooks.applyMission) {
@@ -631,6 +641,7 @@
     try {
       const payload = {
         executor: "nav2",
+        mission_sha256: state.mission.mission_sha256,
         robot_ns: ($("arRobotNs")?.value || "/wildboar_sim").trim(),
         ros_domain_id: Number($("arRosDomain")?.value ?? 221),
         use_sim_time: Boolean($("arUseSimTime")?.checked),
@@ -690,7 +701,18 @@
     };
   }
 
+  function invalidateMission() {
+    state.planDirty = true;
+    state.mission = null;
+    renderExportsAndExecution();
+  }
+
   function bindUiEvents() {
+    for (const id of ["arDirectionDeg", "arRowLengthM", "arPointSpacingM", "arHeadlandM",
+      "arClearanceM", "arExitMarginM", "arRobotKind", "arStartCorner"]) {
+      $(id)?.addEventListener("input", invalidateMission);
+    }
+    $("arRestoreDetectedBtn")?.addEventListener("click", invalidateMission);
     $("arConnectBtn")?.addEventListener("click", () => connectRobot());
     $("arRefreshBtn")?.addEventListener("click", () => {
       connectRobot();

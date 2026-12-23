@@ -288,6 +288,12 @@ test("Phase 3C Studio auto-recon end-to-end flow: connect, cancel, recon, edit i
       assert.match(text, regex);
     }
 
+    await page.locator("#arRowLengthM").fill("7.3");
+    assert.ok(await page.locator("#arExecuteBtn").isDisabled());
+    await page.locator("#arRowLengthM").fill("7.2");
+    await page.locator("#arGeneratePlanBtn").click();
+    await page.locator("#arExportLinks a.download").first().waitFor();
+
     // Step 5: Execute GPS mission via Nav2
     await page.locator("#arExecuteBtn").click();
     await page.locator("#arExecStatus.ok").waitFor({ timeout: 10000 });
