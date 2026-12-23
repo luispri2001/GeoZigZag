@@ -237,6 +237,16 @@ def audit(run):
     flu = np.array([o["pose"][:2] for o in history])
     georef = project(anchor["origin_wgs84"], [o["pose_wgs84"] for o in history])
     flu_err = np.linalg.norm(georef - flu @ rotation, axis=1)
+    # Compare each blind observation against the nearest recorded base pose.
+    obs_t = np.array([o["stamp_s"] for o in history])
+    obs_idx = np.array([np.argmin(abs(t - stamp)) for stamp in obs_t])
+    base = pose[obs_idx]
+    obs_xy = project(ref, [o["pose_wgs84"] for o in history])
+    obs_error = np.linalg.norm(obs_xy - base[:, 1:3], axis=1)
+    bx, by, bz, bw = base[:, 3:].T
+    truth_yaw = np.arctan2(2 * (bw * bz + bx * by), 1 - 2 * (by**2 + bz**2))
+    yaw_delta = np.array([o["yaw_enu_rad"] for o in history]) - truth_yaw
+    obs_yaw_error = np.degrees(np.abs(np.arctan2(np.sin(yaw_delta), np.cos(yaw_delta))))
     contact_count = hits = incomplete = 0
     with (run / "world/contacts.csv").open() as fp:
         for record in csv.DictReader(fp):
@@ -264,6 +274,10 @@ def audit(run):
         nav_log_max_m=float(np.max(np.linalg.norm(targets - mp, axis=1))),
         map_relative_max_m=float(np.linalg.norm(delta, axis=1).max()),
         flu_max_m=float(flu_err.max()),
+        observations=len(obs_t),
+        observation_time_max_ms=float(np.max(abs(t[obs_idx] - obs_t)) * 1000),
+        observation_position_max_m=float(obs_error.max()),
+        observation_yaw_max_deg=float(obs_yaw_error.max()),
         rows=len(rows),
         row_mean_m=float(mean_row),
         bearing_deg=bearing,
