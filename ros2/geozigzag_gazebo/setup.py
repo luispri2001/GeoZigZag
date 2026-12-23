@@ -17,6 +17,7 @@ setup(
         (f"{share_dir}/config/scenarios", glob("config/scenarios/*.yaml")),
         (f"{share_dir}/config/mappings", glob("config/mappings/*.yaml")),
         (f"{share_dir}/config/observations", glob("config/observations/*.yaml")),
+        (f"{share_dir}/config/nav2", glob("config/nav2/*.yaml")),
     ],
     scripts=["scripts/in_sim_domain.sh"],
     install_requires=["setuptools"],

@@ -654,6 +654,7 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
     phase2_runs_dir: Path | None = None
     phase2_bag_roots: list[Path] | None = None
     phase2_job_manager: Any | None = None
+    auto_recon_manager: Any | None = None
 
     def end_headers(self) -> None:
         if not urlparse(self.path).path.startswith("/api/"):
@@ -687,6 +688,19 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
         if self.phase2_job_manager is None:
             raise RuntimeError("Phase 2 background jobs are not configured on this server.")
         return self.phase2_job_manager
+
+    def _effective_auto_recon_manager(self) -> Any:
+        if self.auto_recon_manager is None:
+            from geozigzag.auto_recon_api import AutoReconManager
+
+            SemanticRequestHandler.auto_recon_manager = AutoReconManager()
+        return self.auto_recon_manager
+
+    def _read_optional_json_body(self, *, max_bytes: int = 128_000) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length == 0:
+            return {}
+        return self._read_json_body(max_bytes=max_bytes)
 
     def _read_json_body(self, *, max_bytes: int = 128_000) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
@@ -810,10 +824,115 @@ class SemanticRequestHandler(SimpleHTTPRequestHandler):
                     500, {"error": "Phase 2 planning failed. Check the server log."}
                 )
             return
+        if path == "/api/auto-recon/robot/connect":
+            try:
+                body = self._read_optional_json_body(max_bytes=16_000)
+                status = self._effective_auto_recon_manager().connect_robot(body)
+                self._json_response(200, status)
+            except (ValueError, TypeError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Auto-recon robot connect failed: %s", exc)
+                self._json_response(500, {"error": f"Robot connection probe failed: {exc}"})
+            return
+        if path == "/api/auto-recon/sessions":
+            try:
+                body = self._read_optional_json_body(max_bytes=16_000)
+                session = self._effective_auto_recon_manager().start_session(body)
+                self._json_response(202, session)
+            except (ValueError, TypeError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(409, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Auto-recon session start failed: %s", exc)
+                self._json_response(500, {"error": f"Failed to start automatic reconnaissance: {exc}"})
+            return
+        if path.startswith("/api/auto-recon/sessions/"):
+            suffix = path[len("/api/auto-recon/sessions/") :]
+            parts = [unquote(part) for part in suffix.split("/") if part]
+            try:
+                mgr = self._effective_auto_recon_manager()
+                if len(parts) == 2 and parts[1] == "cancel":
+                    self._json_response(200, mgr.cancel_session(parts[0]))
+                    return
+                if len(parts) == 2 and parts[1] == "plan":
+                    body = self._read_optional_json_body(max_bytes=256_000)
+                    self._json_response(200, mgr.plan_session_mission(parts[0], body))
+                    return
+                if len(parts) == 2 and parts[1] == "execute":
+                    body = self._read_optional_json_body(max_bytes=32_000)
+                    self._json_response(202, mgr.start_execution(parts[0], body))
+                    return
+                if len(parts) == 3 and parts[1] == "execution" and parts[2] == "cancel":
+                    self._json_response(200, mgr.cancel_execution(parts[0]))
+                    return
+                self._json_response(404, {"error": "Unknown auto-recon action."})
+            except KeyError as exc:
+                self._json_response(404, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                self._json_response(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._json_response(409, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Auto-recon session POST failed: %s", exc)
+                self._json_response(500, {"error": f"Auto-recon request failed: {exc}"})
+            return
         self._json_response(404, {"error": "Unknown endpoint."})
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/auto-recon/robot/status":
+            try:
+                query = parse_qs(parsed.query)
+                refresh = query.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+                status = self._effective_auto_recon_manager().get_robot_status(refresh=refresh)
+                self._json_response(200, status)
+            except Exception as exc:
+                self.log_error("Auto-recon robot status failed: %s", exc)
+                self._json_response(500, {"error": f"Robot status unavailable: {exc}"})
+            return
+        if parsed.path == "/api/auto-recon/sessions":
+            try:
+                sessions = self._effective_auto_recon_manager().list_sessions()
+                self._json_response(200, {"sessions": sessions, "count": len(sessions)})
+            except Exception as exc:
+                self.log_error("Auto-recon session list failed: %s", exc)
+                self._json_response(500, {"error": f"Failed to list sessions: {exc}"})
+            return
+        if parsed.path.startswith("/api/auto-recon/sessions/"):
+            suffix = parsed.path[len("/api/auto-recon/sessions/") :]
+            parts = [unquote(seg) for seg in suffix.split("/") if seg]
+            try:
+                mgr = self._effective_auto_recon_manager()
+                if len(parts) == 1:
+                    self._json_response(200, mgr.get_session(parts[0]))
+                    return
+                if len(parts) == 2 and parts[1] == "execution":
+                    self._json_response(200, mgr.get_execution(parts[0]))
+                    return
+                if len(parts) == 3 and parts[1] == "export":
+                    export_path, content_type = mgr.resolve_export_file(parts[0], parts[2])
+                    raw = export_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header(
+                        "Content-Disposition", f'attachment; filename="{export_path.name}"'
+                    )
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self._json_response(404, {"error": "Unknown auto-recon session endpoint."})
+            except ValueError as exc:
+                self._json_response(400, {"error": str(exc)})
+            except (KeyError, FileNotFoundError) as exc:
+                self._json_response(404, {"error": str(exc)})
+            except Exception as exc:
+                self.log_error("Auto-recon GET failed: %s", exc)
+                self._json_response(500, {"error": f"Auto-recon lookup failed: {exc}"})
+            return
         if parsed.path == "/api/phase2/recordings":
             try:
                 from geozigzag.phase2_recordings import discover_recordings
@@ -1042,8 +1161,22 @@ def serve(
     phase2_runs_dir: str | Path | None = None,
     phase2_bag_roots: list[str | Path] | None = None,
     phase2_jobs_dir: str | Path | None = None,
+    auto_recon_dir: str | Path | None = None,
+    robot_ns: str = "/wildboar_sim",
+    ros_domain_id: int = 221,
+    use_sim_time: bool = True,
+    sim_setup_script: str | Path | None = None,
     host: str = "0.0.0.0",
 ) -> None:
+    from geozigzag.auto_recon_api import AutoReconManager, DEFAULT_AUTO_RECON_ROOT
+
+    SemanticRequestHandler.auto_recon_manager = AutoReconManager(
+        sessions_root=auto_recon_dir or DEFAULT_AUTO_RECON_ROOT,
+        default_robot_ns=robot_ns,
+        default_ros_domain_id=ros_domain_id,
+        default_use_sim_time=use_sim_time,
+        sim_setup_script=sim_setup_script,
+    )
     if phase2_runs_dir is not None:
         SemanticRequestHandler.phase2_runs_dir = Path(phase2_runs_dir).expanduser()
     else:
@@ -1173,6 +1306,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory for web-initiated Phase 2 job metadata and logs (defaults to ~/.local/share/geozigzag/phase2/web_jobs).",
     )
+    parser.add_argument(
+        "--auto-recon-dir",
+        default=None,
+        help="Directory for Phase 3C automatic reconnaissance sessions (defaults to ~/.local/share/geozigzag/phase3c/sessions).",
+    )
+    parser.add_argument(
+        "--robot-ns",
+        default="/wildboar_sim",
+        help="Default ROS 2 robot namespace for automatic reconnaissance (e.g. /wildboar_sim or /wildboar2).",
+    )
+    parser.add_argument(
+        "--ros-domain-id",
+        type=int,
+        default=221,
+        help="Default ROS_DOMAIN_ID for live robot probes, reconnaissance, and Nav2 GPS execution.",
+    )
+    parser.add_argument(
+        "--use-sim-time",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use simulated ROS clock (default: enabled; pass --no-use-sim-time on the real Jabalí robot).",
+    )
+    parser.add_argument(
+        "--sim-setup-script",
+        default=None,
+        help="Optional ROS 2 workspace setup.bash to source before launching robot nodes.",
+    )
     return parser
 
 
@@ -1194,6 +1354,11 @@ def main() -> None:
         phase2_runs_dir=args.phase2_runs_dir,
         phase2_bag_roots=args.phase2_bag_root,
         phase2_jobs_dir=args.phase2_jobs_dir,
+        auto_recon_dir=args.auto_recon_dir,
+        robot_ns=args.robot_ns,
+        ros_domain_id=args.ros_domain_id,
+        use_sim_time=args.use_sim_time,
+        sim_setup_script=args.sim_setup_script,
     )
 
 
