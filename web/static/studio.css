@@ -616,6 +616,19 @@ button.primary.busy::before { content: ""; width: 14px; height: 14px; border-rad
   white-space: normal;
   word-break: break-word;
 }
+.auto-recon-workflow .check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: .82rem;
+  margin: 4px 0 8px;
+}
+.auto-recon-workflow .check-row input[type="checkbox"] {
+  width: auto;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+}
 .ar-pills {
   display: flex;
   flex-wrap: wrap;

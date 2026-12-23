@@ -182,7 +182,7 @@ def execute_nav2_gps_mission(
     from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
     from rclpy.node import Node
     from rclpy.parameter import Parameter
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
     from robot_localization.srv import FromLL
     from sensor_msgs.msg import NavSatFix
 
@@ -218,7 +218,12 @@ def execute_nav2_gps_mission(
                 if math.hypot(dx, dy) >= 0.08:
                     trace_wgs84.append(pt)
 
-    helper.create_subscription(NavSatFix, gnss_topic, _on_gnss, qos_profile_sensor_data)
+    gnss_qos = QoSProfile(
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+    )
+    helper.create_subscription(NavSatFix, gnss_topic, _on_gnss, gnss_qos)
     fromll_client = helper.create_client(FromLL, fromll_service)
 
     cancelled = [False]
@@ -322,7 +327,9 @@ def execute_nav2_gps_mission(
         last_wp = 0
         last_emit = 0.0
         while not navigator.isTaskComplete():
-            rclpy.spin_once(helper, timeout_sec=0.1)
+            rclpy.spin_once(helper, timeout_sec=0.05)
+            for _ in range(10):
+                rclpy.spin_once(helper, timeout_sec=0.0)
             if cancelled[0]:
                 navigator.cancelTask()
                 time.sleep(0.3)
@@ -355,6 +362,12 @@ def execute_nav2_gps_mission(
             if now - last_emit >= 0.4:
                 _emit("running", last_wp, f"Executing GPS waypoint {last_wp + 1}/{len(goals)}", map_goals_meta)
                 last_emit = now
+
+        # Drain final GNSS fix so trace reaches the terminal waypoint cleanly
+        for _ in range(15):
+            rclpy.spin_once(helper, timeout_sec=0.02)
+        if last_fix is not None and (not trace_wgs84 or trace_wgs84[-1] != last_fix):
+            trace_wgs84.append(last_fix)
 
         res = navigator.getResult()
         if res == TaskResult.SUCCEEDED:
