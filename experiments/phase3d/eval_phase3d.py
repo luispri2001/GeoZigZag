@@ -491,10 +491,17 @@ def evaluate_phase3d_run(
             outcome_class = "RECON_ABSTAINED"
             failure_category = "RECONNAISSANCE"
             note = f"Recon did not achieve reliable bilateral geometry ({recon_st}): {recon_metrics['reason']}"
+    elif decision.get("geographic_anchor") is None:
+        outcome_class = "RECON_MISSING_GNSS_ANCHOR"
+        failure_category = "RECON_GEOREF_RACE"
+        note = (
+            "Recon achieved provisional_geometry on wheel_imu fallback (View-0 GNSS lock race), "
+            "leaving geographic_anchor=None; Studio failed closed without inventing WGS84 coordinates."
+        )
     elif not gps_metrics["planned"]:
         outcome_class = "GPS_PLAN_REJECTED"
         failure_category = "GPS_PLANNING"
-        note = "Recon succeeded, but original geographic coverage planner rejected mission."
+        note = "Recon succeeded with WGS84 anchor, but original geographic coverage planner rejected mission."
     elif crop_events > 0:
         dom = contacts["dominant_location_class"]
         if dom == "TRUNCATED_SPAN_TURN" or (recon_metrics["range_truncated"] and not operator_edits):
