@@ -36,7 +36,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 def prepare_nav2_gps_goals(
     waypoints: list[dict[str, Any]],
     *,
-    min_spacing_m: float = 1.8,
+    min_spacing_m: float = 3.5,
 ) -> list[dict[str, Any]]:
     """Collapse stationary duplicate-XY rotate entries and thin interior straight legs.
 

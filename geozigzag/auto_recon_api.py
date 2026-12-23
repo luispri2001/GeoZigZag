@@ -75,6 +75,12 @@ def _ros_subprocess_env(
 ) -> dict[str, str]:
     env = os.environ.copy()
     env["ROS_DOMAIN_ID"] = str(int(ros_domain_id))
+    if use_sim_time:
+        env["ROS_LOCALHOST_ONLY"] = "1"
+        env["GAZEBO_MASTER_URI"] = os.environ.get(
+            "GEOZIGZAG_EXPECTED_GAZEBO_MASTER_URI", "http://127.0.0.1:11566"
+        )
+        env["GAZEBO_IP"] = "127.0.0.1"
     env["GZZ_ROBOT_NS"] = robot_ns.rstrip("/")
     env["GZZ_USE_SIM_TIME"] = "1" if use_sim_time else "0"
     py_path = env.get("PYTHONPATH", "")
@@ -89,7 +95,7 @@ def _ros_subprocess_env(
 
 
 def _build_ros_shell_cmd(python_args: list[str], *, sim_setup_script: Path | None = None) -> list[str]:
-    """Run a ROS 2 python module cleanly with ROS 2 Humble sourced."""
+    """Run a ROS 2 python module cleanly with ROS 2 Humble sourced (no login shell override)."""
     import shlex
 
     setup_cmds = ["source /opt/ros/humble/setup.bash"]
@@ -97,7 +103,7 @@ def _build_ros_shell_cmd(python_args: list[str], *, sim_setup_script: Path | Non
         setup_cmds.append(f"source {shlex.quote(str(sim_setup_script))}")
     py_cmd = " ".join(shlex.quote(arg) for arg in ["/usr/bin/python3", *python_args])
     script = " && ".join([*setup_cmds, f"exec {py_cmd}"])
-    return ["bash", "-lc", script]
+    return ["bash", "-c", script]
 
 
 def probe_ros2_robot(
@@ -332,7 +338,7 @@ class AutoReconManager:
                 "/fromLL",
                 sim_flag,
                 "--min-spacing-m",
-                f"{float(config.get('min_spacing_m', 1.8)):.3f}",
+                f"{float(config.get('min_spacing_m', 3.5)):.3f}",
                 "--timeout-s",
                 f"{float(config.get('timeout_s', 420.0)):.1f}",
             ],
@@ -638,7 +644,7 @@ class AutoReconManager:
                 "ros_domain_id": int(body.get("ros_domain_id", meta.get("ros_domain_id", self._robot_config["ros_domain_id"]))),
                 "use_sim_time": bool(body.get("use_sim_time", meta.get("use_sim_time", self._robot_config["use_sim_time"]))),
                 "executor": str(body.get("executor") or "nav2"),
-                "min_spacing_m": float(body.get("min_spacing_m", 1.8)),
+                "min_spacing_m": float(body.get("min_spacing_m", 3.5)),
                 "timeout_s": float(body.get("timeout_s", 420.0)),
             }
             exec_dir = sdir / "execution"
