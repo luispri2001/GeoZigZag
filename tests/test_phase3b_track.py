@@ -17,3 +17,13 @@ def test_isolated_empty_terrain(tmp_path, monkeypatch):
     models = ET.parse(world).findall("world/model")
     assert [m.get("name") for m in models] == ["soil"]
     assert models[0].find("link/collision") is not None
+
+
+def test_survey_preserves_static_crop_only_for_explicit_survey(tmp_path,monkeypatch):
+    s=tmp_path/'scene'
+    field=generate(Field(length_m=1),s)
+    monkeypatch.setenv('ROS_LOCALHOST_ONLY','1')
+    monkeypatch.setenv('GAZEBO_MASTER_URI','http://127.0.0.1:11566')
+    monkeypatch.setenv('GZZ3_CONTACTS',__file__)
+    world=calibration_world(s,tmp_path/'survey',221,'/wildboar_sim',survey=True)
+    assert len(ET.parse(world).findall('world/model'))==field['emerged']+2

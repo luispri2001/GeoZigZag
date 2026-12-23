@@ -1,4 +1,4 @@
-"""Simulation-only calibration track. No crop geometry enters the drive process."""
+"""Isolated test and survey launch. Only the simulator receives the scene path."""
 
 import argparse
 import fcntl
@@ -16,7 +16,7 @@ from experiments.phase26.viewpoints.capture import stop, wait_for
 from .benchmark import _host_gzservers, _lock
 
 
-def calibration_world(source, output, domain, namespace):
+def calibration_world(source, output, domain, namespace, *, survey=False):
     if (
         domain,
         namespace,
@@ -27,15 +27,15 @@ def calibration_world(source, output, domain, namespace):
     source_tree = ET.parse(source / "field.world")
     world = source_tree.find("world")
     for model in world.findall("model"):
-        if model.get("name") != "soil":
+        if not survey and model.get("name") != "soil":
             world.remove(model)
     if (
-        len(world.findall("model")) != 1
-        or world.find("model/static").text != "true"
+        len(world.findall("model[@name='soil']")) != 1
+        or any(m.findtext("static")!="true" for m in world.findall("model"))
         or world.findall(".//plugin")
         or world.findall(".//include")
     ):
-        raise ValueError("Expected only the static soil fixture")
+        raise ValueError("Expected a static local fixture")
     plugin = ET.SubElement(
         world,
         "plugin",
@@ -49,7 +49,7 @@ def calibration_world(source, output, domain, namespace):
     return path
 
 
-def run(scene, output, base):
+def run(scene, output, base, *, survey=None):
     lock = _lock()
     lease = Path("/tmp/geozigzag-221.lock").open("a")
     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -60,9 +60,9 @@ def run(scene, output, base):
         raise RuntimeError("Simulator busy or storage reserve unavailable")
     output.mkdir()
     scene_info = json.loads((scene / "scene.json").read_text())
-    if scene_info["heading_deg"] != 17:
+    if survey is None and scene_info["heading_deg"] != 17:
         raise ValueError("Dynamics calibration uses the 17 degree fixture")
-    status = dict(scene=str(scene), terrain=scene_info["terrain"], budget_bytes=1024**3)
+    status = dict(scene=str(scene), terrain=scene_info.get("terrain",{"level":"T0"}),survey=str(survey) if survey else None, budget_bytes=1024**3)
     env = dict(
         HOME=os.environ["HOME"],
         USER=os.environ["USER"],
@@ -73,6 +73,9 @@ def run(scene, output, base):
     def start(action):
         child = env.copy()
         if action == "launch":
+            if survey:
+                child["GZZ3B_SURVEY"]="1"
+                child["GZZ3B_SPAWN"]=str(survey.resolve(strict=True))
             child.update(
                 GZZ3B_TRACK=str(scene),
                 GZZ_POSE_PLUGIN=str(base / "libgzz_pose.so"),
@@ -92,7 +95,7 @@ def run(scene, output, base):
                 start_new_session=True,
             )
 
-    sim = drive = display = None
+    sim = drive = display = video = None
     try:
         display = sp.Popen(
             [
@@ -114,11 +117,14 @@ def run(scene, output, base):
         sim = start("launch")
         wait_for(sim, output / "launch.log", "Publishing odom transforms", 65)
         time.sleep(3)
-        drive = start("drive")
+        if survey:
+            video=start("video")
+            time.sleep(2)
+        drive = start("active" if survey else "drive")
         deadline = time.monotonic() + 265
         while drive.poll() is None:
             if (
-                sim.poll() is not None
+                sim.poll() is not None or (video is not None and video.poll() is not None)
                 or time.monotonic() > deadline
                 or shutil.disk_usage(output).free < 15.5 * 1024**3
             ):
@@ -127,7 +133,7 @@ def run(scene, output, base):
         if drive.returncode:
             raise RuntimeError("Drive failed, see drive.log")
     finally:
-        for name, proc in [("drive", drive), ("launch", sim), ("display", display)]:
+        for name, proc in [("drive", drive), ("video",video), ("launch", sim), ("display", display)]:
             status[name] = stop(proc)
         (output / "capture.json").write_text(json.dumps(status, indent=2))
         lease.close()
@@ -138,5 +144,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("scene", "output", "base"):
         parser.add_argument(key, type=Path)
+    parser.add_argument("--survey", type=Path,help="Simulator-only spawn YAML for a blind headland survey")
     args = parser.parse_args()
-    run(args.scene.resolve(), args.output.resolve(), args.base.resolve())
+    run(args.scene.resolve(), args.output.resolve(), args.base.resolve(),survey=args.survey)

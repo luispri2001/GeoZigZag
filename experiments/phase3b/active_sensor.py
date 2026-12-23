@@ -1,0 +1,409 @@
+"""Passive, blind RGB-D observations for Phase 3B active exploration.
+
+Only simulated ROS topics and TF are consumed. This module has no command
+publisher and does not import, read, or infer ground truth. Call ``Sensor``
+after ``rclpy.init`` and while the simulator is active; ``observe`` waits for
+a new stationary, synchronized RGB-D observation and writes one NPZ archive.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections import deque
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import Quaternion
+from nav_msgs.msg import Odometry
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image, Imu
+from tf2_ros import Buffer, TransformException, TransformListener
+
+
+RGB_TOPIC = "/wildboar_sim/camera/rgb/image_rect_color"
+DEPTH_TOPIC = "/wildboar_sim/camera/depth/depth_registered"
+RGB_INFO_TOPIC = "/wildboar_sim/camera/rgb/camera_info"
+DEPTH_INFO_TOPIC = "/wildboar_sim/camera/depth/camera_info"
+ODOM_TOPIC = "/wildboar_sim/odom"
+IMU_TOPIC = "/wildboar_sim/imu/data"
+BASE_FRAME = "base_link"
+MAX_SYNC_NS = 40_000_000
+MAX_POSE_AGE_NS = 200_000_000
+MAX_SENSOR_AGE_NS = 500_000_000
+MAX_WALL_WAIT_S = 15.0
+MAX_STATIONARY_SPEED_MPS = 0.03
+MAX_STATIONARY_YAW_RATE_RADPS = 0.05
+DEPTH_MIN_M = 0.05
+DEPTH_MAX_M = 15.0
+STRIDE = 3
+# GeoZigZag's stock Wildboar grounded base_link is 0.20755 m above flat soil.
+BASE_LINK_GROUND_HEIGHT_M = 0.20755
+
+
+def _stamp_ns(message: Any) -> int:
+    stamp = message.header.stamp
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def _wrap(angle: float) -> float:
+    return math.remainder(angle, math.tau)
+
+
+def _quat_matrix(q: Quaternion) -> np.ndarray:
+    values = np.asarray((q.x, q.y, q.z, q.w), dtype=np.float64)
+    norm = float(np.linalg.norm(values))
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise ValueError("invalid or zero quaternion")
+    x, y, z, w = values / norm
+    return np.asarray([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+def _yaw(rotation: np.ndarray) -> float:
+    return math.atan2(float(rotation[1, 0]), float(rotation[0, 0]))
+
+
+def _level_rotation(world_from_base: np.ndarray) -> np.ndarray:
+    """Remove yaw from world<-base rotation to keep roll/pitch gravity leveling in heading frame."""
+    yaw = _yaw(world_from_base)
+    c, s = math.cos(-yaw), math.sin(-yaw)
+    rz_neg = np.asarray([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz_neg @ world_from_base
+
+
+def _signed_odom_delta(
+    prev_xy_yaw: tuple[float, float, float] | None,
+    curr_xy_yaw: tuple[float, float, float],
+    dt_s: float,
+) -> float:
+    """Signed longitudinal displacement from consecutive odom poses (avoids unsigned diff_drive twist)."""
+    if prev_xy_yaw is None or not (0.0 < dt_s <= 0.25):
+        return 0.0
+    dx = curr_xy_yaw[0] - prev_xy_yaw[0]
+    dy = curr_xy_yaw[1] - prev_xy_yaw[1]
+    dyaw = _wrap(curr_xy_yaw[2] - prev_xy_yaw[2])
+    yaw_mid = prev_xy_yaw[2] + 0.5 * dyaw
+    return dx * math.cos(yaw_mid) + dy * math.sin(yaw_mid)
+
+
+def _camera_matrix(info: CameraInfo) -> tuple[float, float, float, float]:
+    fx, fy, cx, cy = map(float, (info.k[0], info.k[4], info.k[2], info.k[5]))
+    if not all(math.isfinite(x) for x in (fx, fy, cx, cy)) or fx <= 0 or fy <= 0:
+        raise ValueError("CameraInfo contains invalid pinhole intrinsics")
+    return fx, fy, cx, cy
+
+
+def _decode_rgb(message: Image) -> np.ndarray:
+    if message.encoding not in {"rgb8", "bgr8"}:
+        raise ValueError(f"unsupported RGB encoding: {message.encoding}")
+    width, height = int(message.width), int(message.height)
+    if width <= 0 or height <= 0 or message.step < width * 3:
+        raise ValueError("invalid RGB image dimensions or row stride")
+    dtype = np.uint8
+    rows = np.frombuffer(message.data, dtype=dtype)
+    rows = np.ndarray((height, message.step), dtype=dtype, buffer=rows)
+    rgb = rows[:, :width * 3].reshape(height, width, 3)
+    if message.encoding == "bgr8":
+        rgb = rgb[..., ::-1]
+    return np.ascontiguousarray(rgb[::STRIDE, ::STRIDE])
+
+
+def _decode_depth(message: Image) -> np.ndarray:
+    width, height, step = int(message.width), int(message.height), int(message.step)
+    if width <= 0 or height <= 0:
+        raise ValueError("invalid depth image dimensions")
+    encoding = message.encoding.upper()
+    if encoding in {"32FC1", "TYPE_32FC1"}:
+        item_size = 4
+        dtype = np.dtype(">f4" if message.is_bigendian else "<f4")
+        scale = 1.0
+    elif encoding in {"16UC1", "MONO16"}:
+        item_size = 2
+        dtype = np.dtype(">u2" if message.is_bigendian else "<u2")
+        scale = 0.001
+    else:
+        raise ValueError(f"unsupported registered-depth encoding: {message.encoding}")
+    if step < width * item_size or len(message.data) < height * step:
+        raise ValueError("invalid depth image row stride or truncated buffer")
+    buffer = np.frombuffer(message.data, dtype=np.uint8)
+    matrix = np.ndarray((height, width), dtype=dtype, buffer=buffer, strides=(step, item_size))
+    return np.asarray(matrix[::STRIDE, ::STRIDE], dtype=np.float32) * scale
+
+
+def _unproject(depth_m: np.ndarray, k: tuple[float, float, float, float],
+               min_m: float = DEPTH_MIN_M, max_m: float = DEPTH_MAX_M) -> tuple[np.ndarray, np.ndarray]:
+    """Unproject a strided depth image to optical-frame xyz and retain valid near-ground returns."""
+    fx, fy, cx, cy = k
+    rows, cols = np.indices(depth_m.shape, dtype=np.float64)
+    u = cols * STRIDE
+    v = rows * STRIDE
+    valid = np.isfinite(depth_m) & (depth_m >= min_m) & (depth_m <= max_m)
+    z = depth_m[valid].astype(np.float64)
+    x = (u[valid] - cx) * z / fx
+    y = (v[valid] - cy) * z / fy
+    return np.column_stack((x, y, z)), valid
+
+
+def _tf_transform_points(points: np.ndarray, translation: tuple[float, float, float],
+                         rotation: np.ndarray) -> np.ndarray:
+    if points.size == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    return points @ rotation.T + np.asarray(translation, dtype=np.float64)
+
+
+class Sensor(Node):
+    """Passive simulated RGB-D and causal planar-pose sensor.
+
+    The caller must initialize rclpy before construction and should continue
+    spinning the node between calls. ``observe`` also spins while waiting.
+    ``observe(index)`` returns one archive-backed view or raises on timeout,
+    stale data, inconsistent frames, or missing exact TF.
+    """
+
+    def __init__(self, output_dir: str | Path) -> None:
+        super().__init__("phase3b_active_sensor")
+        self.output_dir = Path(output_dir).resolve()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._rgb: deque[tuple[int, float, Image]] = deque(maxlen=12)
+        self._depth: deque[tuple[int, float, Image]] = deque(maxlen=12)
+        self._rgb_info: deque[tuple[int, float, CameraInfo]] = deque(maxlen=12)
+        self._depth_info: deque[tuple[int, float, CameraInfo]] = deque(maxlen=12)
+        self._odom: deque[tuple[int, float, Odometry]] = deque(maxlen=512)
+        self._imu: deque[tuple[int, float, Imu]] = deque(maxlen=512)
+        self._pose_history: deque[tuple[int, float, float, float]] = deque(maxlen=50000)
+        self._prev_odom_state: tuple[int, float, float, float] | None = None
+        self._odom_imu_offset: float | None = None
+        self._int_x = 0.0
+        self._int_y = 0.0
+        self._int_yaw = 0.0
+        self._last_observation_ns = -1
+        self._origin_pose: tuple[float, float, float] | None = None
+        self._imu_mount: np.ndarray | None = None
+        self._tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
+        self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=False)
+        for message_type, topic, callback in (
+            (Image, RGB_TOPIC, self._on_rgb),
+            (Image, DEPTH_TOPIC, self._on_depth),
+            (CameraInfo, RGB_INFO_TOPIC, self._on_rgb_info),
+            (CameraInfo, DEPTH_INFO_TOPIC, self._on_depth_info),
+            (Odometry, ODOM_TOPIC, self._on_odom),
+            (Imu, IMU_TOPIC, self._on_imu),
+        ):
+            self.create_subscription(message_type, topic, callback, qos_profile_sensor_data)
+
+    @staticmethod
+    def _append(store: deque, message: Any) -> None:
+        store.append((_stamp_ns(message), time.monotonic(), message))
+
+    def _on_rgb(self, message: Image) -> None:
+        self._append(self._rgb, message)
+
+    def _on_depth(self, message: Image) -> None:
+        self._append(self._depth, message)
+
+    def _on_rgb_info(self, message: CameraInfo) -> None:
+        self._append(self._rgb_info, message)
+
+    def _on_depth_info(self, message: CameraInfo) -> None:
+        self._append(self._depth_info, message)
+
+    def _on_odom(self, message: Odometry) -> None:
+        if message.header.frame_id != "odom" or message.child_frame_id != BASE_FRAME:
+            return
+        self._append(self._odom, message)
+        stamp_ns = _stamp_ns(message)
+        p = message.pose.pose.position
+        odom_yaw = _yaw(_quat_matrix(message.pose.pose.orientation))
+        curr = (float(p.x), float(p.y), odom_yaw)
+        imu_item = self._nearest_before(self._imu, stamp_ns)
+        if self._imu_mount is None and imu_item is not None:
+            try:
+                self._ensure_imu_mount(imu_item[2].header.frame_id)
+            except TransformException:
+                pass
+        if imu_item is not None and self._imu_mount is not None and stamp_ns - imu_item[0] <= MAX_POSE_AGE_NS:
+            imu_yaw = self._imu_base_yaw(imu_item[2])
+            if self._odom_imu_offset is None:
+                self._odom_imu_offset = _wrap(odom_yaw - imu_yaw)
+                self._int_x, self._int_y, self._int_yaw = curr[0], curr[1], odom_yaw
+            else:
+                new_yaw = _wrap(imu_yaw + self._odom_imu_offset)
+                if self._prev_odom_state is not None and stamp_ns > self._prev_odom_state[0]:
+                    dt_s = (stamp_ns - self._prev_odom_state[0]) / 1e9
+                    ds = _signed_odom_delta(self._prev_odom_state[1:], curr, dt_s)
+                    mid_yaw = self._int_yaw + 0.5 * _wrap(new_yaw - self._int_yaw)
+                    self._int_x += ds * math.cos(mid_yaw)
+                    self._int_y += ds * math.sin(mid_yaw)
+                self._int_yaw = new_yaw
+            self._pose_history.append((stamp_ns, self._int_x, self._int_y, self._int_yaw))
+        self._prev_odom_state = (stamp_ns, *curr)
+
+    def _on_imu(self, message: Imu) -> None:
+        self._append(self._imu, message)
+
+    @staticmethod
+    def _nearest_before(items: deque, stamp_ns: int) -> tuple[int, float, Any] | None:
+        candidates = [item for item in items if item[0] <= stamp_ns]
+        return candidates[-1] if candidates else None
+
+    def _select_bundle(self) -> tuple[Any, Any, Any, Any, Any, Any] | None:
+        now_ns = self.get_clock().now().nanoseconds
+        for rgb_ns, rgb_wall, rgb in reversed(self._rgb):
+            if rgb_ns <= self._last_observation_ns or now_ns - rgb_ns > MAX_SENSOR_AGE_NS:
+                continue
+            depth_candidates = [item for item in self._depth
+                                if item[0] > self._last_observation_ns
+                                and abs(item[0] - rgb_ns) <= MAX_SYNC_NS
+                                and 0 <= now_ns - item[0] <= MAX_SENSOR_AGE_NS]
+            if not depth_candidates:
+                continue
+            depth_ns, depth_wall, depth = min(depth_candidates, key=lambda x: abs(x[0] - rgb_ns))
+            target_ns = max(rgb_ns, depth_ns)
+            rgb_info = self._nearest_before(self._rgb_info, target_ns)
+            depth_info = self._nearest_before(self._depth_info, target_ns)
+            odom = self._nearest_before(self._odom, target_ns)
+            if not (rgb_info and depth_info and odom):
+                continue
+            imu = self._nearest_before(self._imu, odom[0])
+            if not imu or target_ns - odom[0] > MAX_POSE_AGE_NS or odom[0] - imu[0] > MAX_POSE_AGE_NS:
+                continue
+            if any(time.monotonic() - item[1] > 1.0 for item in (rgb_info, depth_info, odom, imu)):
+                continue
+            odom_msg = odom[2]
+            twist = odom_msg.twist.twist
+            if math.hypot(twist.linear.x, twist.linear.y) > MAX_STATIONARY_SPEED_MPS:
+                continue
+            if abs(twist.angular.z) > MAX_STATIONARY_YAW_RATE_RADPS:
+                continue
+            return rgb, depth, rgb_info[2], depth_info[2], odom, imu
+        return None
+
+    def _ensure_imu_mount(self, imu_frame: str) -> None:
+        if self._imu_mount is not None:
+            return
+        transform = self._tf_buffer.lookup_transform(BASE_FRAME, imu_frame, Time(), timeout=Duration(seconds=0.5))
+        self._imu_mount = _quat_matrix(transform.transform.rotation)
+
+    def _imu_base_yaw(self, imu: Imu) -> float:
+        if self._imu_mount is None:
+            raise RuntimeError("IMU mount transform is not initialized")
+        # orientation is world<-imu; static TF is base<-imu. Convert to
+        # world<-base exactly as the Phase 2.8 causal estimator does.
+        return _yaw(_quat_matrix(imu.orientation) @ self._imu_mount.T)
+
+    def _causal_global_pose(self, target_ns: int) -> tuple[float, float, float]:
+        if self._pose_history:
+            candidates = [item for item in self._pose_history if item[0] <= target_ns]
+            if candidates and target_ns - candidates[-1][0] <= MAX_POSE_AGE_NS:
+                _, x, y, yaw = candidates[-1]
+                return x, y, yaw
+        # Fallback if TF became available only on the very first observation.
+        odom_item = self._nearest_before(self._odom, target_ns)
+        imu_item = self._nearest_before(self._imu, odom_item[0]) if odom_item is not None else None
+        if odom_item is None or imu_item is None or target_ns - odom_item[0] > MAX_POSE_AGE_NS:
+            raise RuntimeError("causal wheel/IMU pose is stale at RGB-D exposure")
+        p = odom_item[2].pose.pose.position
+        odom_yaw = _yaw(_quat_matrix(odom_item[2].pose.pose.orientation))
+        imu_yaw = self._imu_base_yaw(imu_item[2])
+        self._odom_imu_offset = _wrap(odom_yaw - imu_yaw)
+        self._int_x, self._int_y, self._int_yaw = float(p.x), float(p.y), odom_yaw
+        self._pose_history.append((odom_item[0], self._int_x, self._int_y, self._int_yaw))
+        return self._int_x, self._int_y, self._int_yaw
+
+    def observe(self, index: int) -> dict[str, Any]:
+        if type(index) is not int or index < 0:
+            raise ValueError("observation index must be a nonnegative integer")
+        archive = self.output_dir / f"view_{index:02d}.npz"
+        if archive.exists():
+            raise FileExistsError(f"refusing to overwrite observation archive: {archive}")
+        deadline = time.monotonic() + MAX_WALL_WAIT_S
+        bundle = None
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            bundle = self._select_bundle()
+            if bundle is not None:
+                break
+        if bundle is None:
+            raise TimeoutError("no fresh stationary synchronized RGB-D/CameraInfo/odom/IMU bundle")
+        rgb, depth, rgb_info, depth_info, odom_item, imu_item = bundle
+        target_ns = max(_stamp_ns(rgb), _stamp_ns(depth))
+        if rgb.header.frame_id != depth.header.frame_id:
+            raise ValueError("RGB and registered depth frame IDs do not match")
+        if rgb_info.header.frame_id and rgb_info.header.frame_id != rgb.header.frame_id:
+            raise ValueError("RGB CameraInfo frame does not match RGB image")
+        if depth_info.header.frame_id and depth_info.header.frame_id != depth.header.frame_id:
+            raise ValueError("depth CameraInfo frame does not match registered depth")
+        if rgb_info.width != rgb.width or rgb_info.height != rgb.height:
+            raise ValueError("RGB CameraInfo dimensions differ from image dimensions")
+        if depth_info.width != depth.width or depth_info.height != depth.height:
+            raise ValueError("depth CameraInfo dimensions differ from registered depth")
+        try:
+            camera_tf = self._tf_buffer.lookup_transform(
+                BASE_FRAME, depth.header.frame_id,
+                Time(nanoseconds=target_ns), timeout=Duration(seconds=0.5),
+            ).transform
+            self._ensure_imu_mount(imu_item[2].header.frame_id)
+        except TransformException as exc:
+            raise RuntimeError(f"exact sensor/base TF unavailable at exposure: {exc}") from exc
+        global_pose = self._causal_global_pose(target_ns)
+        if self._origin_pose is None:
+            self._origin_pose = global_pose
+        ox, oy, oyaw = self._origin_pose
+        dx, dy = global_pose[0] - ox, global_pose[1] - oy
+        c0, s0 = math.cos(oyaw), math.sin(oyaw)
+        pose_x = c0 * dx + s0 * dy
+        pose_y = -s0 * dx + c0 * dy
+        pose_yaw = _wrap(global_pose[2] - oyaw)
+
+        rgb_small = _decode_rgb(rgb)
+        depth_small = _decode_depth(depth)
+        if rgb_small.shape[:2] != depth_small.shape:
+            raise ValueError("RGB and depth resolution differ after sampling")
+        k = _camera_matrix(depth_info)
+        points_camera, valid = _unproject(depth_small, k)
+        tf_rotation = _quat_matrix(camera_tf.rotation)
+        translation = (camera_tf.translation.x, camera_tf.translation.y, camera_tf.translation.z)
+        local = _tf_transform_points(points_camera, translation, tf_rotation)
+        # Level roll/pitch via IMU so ground plane remains horizontal on ridged/sloped terrain
+        # while staying exact identity on flat T0 ground.
+        world_from_base = _quat_matrix(imu_item[2].orientation) @ self._imu_mount.T
+        level_rot = _level_rotation(world_from_base)
+        if local.size:
+            local = local @ level_rot.T
+            local[:, 2] += BASE_LINK_GROUND_HEIGHT_M
+        points = np.empty_like(local)
+        cp, sp = math.cos(pose_yaw), math.sin(pose_yaw)
+        points[:, 0] = pose_x + cp * local[:, 0] - sp * local[:, 1]
+        points[:, 1] = pose_y + sp * local[:, 0] + cp * local[:, 1]
+        points[:, 2] = local[:, 2]
+        stamp_s = target_ns / 1e9
+        np.savez_compressed(
+            archive,
+            rgb=rgb_small,
+            depth_m=depth_small,
+            valid_depth=valid,
+            points=points.astype(np.float32),
+            local=local.astype(np.float32),
+            pose=np.asarray((pose_x, pose_y, pose_yaw), dtype=np.float64),
+            stamp_s=np.asarray(stamp_s, dtype=np.float64),
+            rgb_stamp_s=np.asarray(_stamp_ns(rgb) / 1e9, dtype=np.float64),
+            depth_stamp_s=np.asarray(_stamp_ns(depth) / 1e9, dtype=np.float64),
+            depth_intrinsics=np.asarray(k, dtype=np.float64),
+            stride=np.asarray(STRIDE, dtype=np.int32),
+            points_frame=np.asarray("first_observation_base_link_FLU_ground_relative"),
+            local_frame=np.asarray("current_base_link_FLU_ground_relative"),
+        )
+        self._last_observation_ns = target_ns
+        return {"points": points.astype(np.float32), "pose": np.asarray((pose_x, pose_y, pose_yaw), dtype=np.float64),
+                "local": local.astype(np.float32), "stamp_s": float(stamp_s), "archive": archive}
+

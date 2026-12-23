@@ -16,7 +16,11 @@ export GEOZIGZAG_EXPECTED_ROS_DOMAIN_ID=221 GEOZIGZAG_EXPECTED_GAZEBO_MASTER_URI
 export GEOZIGZAG_ARTIFACT_ROOT="$2" OPENBLAS_NUM_THREADS=1
 case "$1" in
 launch)
-  exec ros2 launch "$PWD/ros2/geozigzag_gazebo/launch/phase2.launch.py" scenario:="$PWD/experiments/phase3b/configs/track.yaml" output_dir:="$2/world" ros_domain_id:=221 namespace:=wildboar_sim camera_sensors:=true ;;
+  exec ros2 launch "$PWD/ros2/geozigzag_gazebo/launch/phase2.launch.py" scenario:="${GZZ3B_SPAWN:-$PWD/experiments/phase3b/configs/track.yaml}" output_dir:="$2/world" ros_domain_id:=221 namespace:=wildboar_sim camera_sensors:=true ;;
+video)
+  exec python3 -m experiments.phase3a.video_recorder --out-mp4 "$2/pov.mp4" --key-dir "$2/frames" --fps 10 --key-interval-s 8 ;;
+active)
+  exec python3 -m experiments.phase3b.active "$2/survey" ;;
 drive)
   exec python3 -m experiments.phase3b.terrain_drive "$PWD/experiments/phase3b/configs/track.yaml" "$2/drive" ;;
 esac
