@@ -629,6 +629,18 @@ button.primary.busy::before { content: ""; width: 14px; height: 14px; border-rad
   padding: 0;
   margin: 0;
 }
+.ar-budgets {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.ar-budgets > summary {
+  cursor: pointer;
+  font-size: .80rem;
+  font-weight: 650;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
 .ar-pills {
   display: flex;
   flex-wrap: wrap;
