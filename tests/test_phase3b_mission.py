@@ -71,3 +71,25 @@ def test_narrow_unnavigable_aisle_is_skipped_and_unreliable_abstains():
     abstained = plan_variable_pitch_mission(dict(fit_result, reliable=False, reason="low support"))
     assert abstained["status"] == "ABSTAINED"
     assert abstained["waypoints_live"] == []
+
+
+def test_outer_headland_approach_avoids_180_deg_in_place_reversal():
+    fit_result = {
+        "reliable": True,
+        "angle_rad": 0.0,
+        "offsets_m": [-1.745, -0.745, 0.275, 1.745],
+        "spans_m": [[1.5, 8.5]] * 4,
+    }
+    # Robot ended at s=-0.3 m (1.8 m clear before crop start=1.5), while s_near=-0.95 (headland=2.45).
+    plan = plan_variable_pitch_mission(
+        fit_result,
+        live_pose_in_survey=(-0.3, 0.8, 0.0),
+        headland_m=2.45,
+    )
+    assert plan["status"] == "PLANNED"
+    prev_yaw = 0.0
+    for w in plan["waypoints_live"]:
+        if w["action"] == "rotate":
+            turn = abs(math.remainder(w["yaw_rad"] - prev_yaw, math.tau))
+            assert turn <= math.radians(110.0), f"Excessive turn {math.degrees(turn):.1f} deg at WP{w['sequence']}"
+        prev_yaw = w["yaw_rad"]

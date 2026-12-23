@@ -163,7 +163,17 @@ def fit(observations):
     for offset in sorted(float(x) for x in offsets):
         mask=low&(np.abs(q-offset)<=.18)
         if not np.any(mask): continue
-        span=[float(np.min(along[mask])),float(np.max(along[mask]))]
+        along_pts=np.sort(along[mask])
+        # Guard longitudinal row span against isolated distant noise/slope outliers (> 1.5 m gap).
+        if len(along_pts)>=6:
+            gaps=np.diff(along_pts)
+            breaks=np.where(gaps>1.5)[0]
+            if len(breaks):
+                starts_idx=np.concatenate(([0],breaks+1))
+                ends_idx=np.concatenate((breaks,[len(along_pts)-1]))
+                best_seg=int(np.argmax(ends_idx-starts_idx))
+                along_pts=along_pts[starts_idx[best_seg]:ends_idx[best_seg]+1]
+        span=[float(along_pts[0]),float(along_pts[-1])]
         medians=[]; left_m=[]; right_m=[]; center_m=[]; support=0
         for x,z,_,pose in clouds:
             valid=_low_band_mask(z)

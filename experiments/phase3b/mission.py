@@ -192,24 +192,27 @@ def plan_variable_pitch_mission(
 
     # Step 1: Safe open-headland approach from live robot pose -> first aisle near headland entry.
     first_q = ordered[0]["center_q_m"]
-    # Keep approach corridor strictly behind crop tips (never cross s > s_start - headland_m).
-    approach_s = min(s_near, live_s)
+    # Keep approach corridor strictly behind crop tips while avoiding unnecessary 180 deg
+    # reversals when the robot already sits comfortably in the near headland (s <= s_start - 0.85).
+    safe_entry_s = min(live_s, s_start - 0.85) if live_s <= s_start - 0.85 else s_near
+    approach_s = min(s_near, live_s) if live_s <= s_near else safe_entry_s
     cur = (float(live_xy[0]), float(live_xy[1]))
-    target_entry = sq_to_survey(s_near, first_q)
+    target_entry = sq_to_survey(approach_s, first_q)
 
-    # First move laterally in headland to first_q at current s (if safely behind crop),
-    # then longitudinally to s_near so all approach turns are ~90 deg (never >120 deg).
+    # First move laterally in headland to first_q (~90 deg turn), then straight down the aisle
+    # (~90 deg turn) so no approach waypoint ever commands a ~180 deg in-place reversal.
     if math.hypot(target_entry[0] - cur[0], target_entry[1] - cur[1]) > min_drive_leg_m:
-        if live_s > s_near + 0.15:
-            # Back off longitudinally first if robot ended closer to rows than s_near.
-            corner1 = sq_to_survey(s_near, live_q)
-            cur = _drive_segment(cur, corner1, "approach")
-            cur = _drive_segment(cur, target_entry, "approach")
-        else:
-            corner_lat = sq_to_survey(approach_s, first_q)
+        if live_s > s_start - 0.85:
+            # Robot is closer than 0.85 m to crop tips: move laterally first if needed, else back to s_near.
+            corner_lat = sq_to_survey(live_s, first_q)
             if abs(first_q - live_q) > min_drive_leg_m:
                 cur = _drive_segment(cur, corner_lat, "approach")
-            if abs(s_near - approach_s) > min_drive_leg_m:
+            cur = _drive_segment(cur, sq_to_survey(s_near, first_q), "approach")
+        else:
+            corner_lat = sq_to_survey(live_s, first_q)
+            if abs(first_q - live_q) > min_drive_leg_m:
+                cur = _drive_segment(cur, corner_lat, "approach")
+            if abs(approach_s - live_s) > min_drive_leg_m:
                 cur = _drive_segment(cur, target_entry, "approach")
 
     # Step 2: Serpentine traversal across all navigable aisles with exact variable-pitch headlands.
@@ -218,7 +221,7 @@ def plan_variable_pitch_mission(
         q_a = aisle["center_q_m"]
         a_idx = aisle["aisle_index"]
         if going_forward:
-            p_start = sq_to_survey(s_near, q_a)
+            p_start = sq_to_survey(approach_s if k == 0 else s_near, q_a)
             p_end = sq_to_survey(s_far, q_a)
         else:
             p_start = sq_to_survey(s_far, q_a)
