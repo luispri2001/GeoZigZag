@@ -11,6 +11,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import deque
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -28,7 +29,10 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, Imu, NavSatFix
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from geozigzag.geometry import xy_to_ll
 
+
+DEFAULT_ROBOT_NS = "/wildboar_sim"
 RGB_TOPIC = "/wildboar_sim/camera/rgb/image_rect_color"
 DEPTH_TOPIC = "/wildboar_sim/camera/depth/depth_registered"
 RGB_INFO_TOPIC = "/wildboar_sim/camera/rgb/camera_info"
@@ -37,6 +41,25 @@ ODOM_TOPIC = "/wildboar_sim/odom"
 IMU_TOPIC = "/wildboar_sim/imu/data"
 GNSS_TOPIC = "/wildboar_sim/gnss/fix"
 BASE_FRAME = "base_link"
+
+
+def resolve_robot_topics(robot_ns: str | None = None) -> dict[str, str]:
+    ns = (robot_ns if robot_ns is not None else os.environ.get("GZZ_ROBOT_NS", DEFAULT_ROBOT_NS)).rstrip("/")
+    return {
+        "rgb": os.environ.get("GZZ_RGB_TOPIC", f"{ns}/camera/rgb/image_rect_color"),
+        "depth": os.environ.get("GZZ_DEPTH_TOPIC", f"{ns}/camera/depth/depth_registered"),
+        "rgb_info": os.environ.get("GZZ_RGB_INFO_TOPIC", f"{ns}/camera/rgb/camera_info"),
+        "depth_info": os.environ.get("GZZ_DEPTH_INFO_TOPIC", f"{ns}/camera/depth/camera_info"),
+        "odom": os.environ.get("GZZ_ODOM_TOPIC", f"{ns}/odom"),
+        "imu": os.environ.get("GZZ_IMU_TOPIC", f"{ns}/imu/data"),
+        "gnss": os.environ.get("GZZ_GNSS_TOPIC", f"{ns}/gnss/fix"),
+        "cmd_vel": os.environ.get("GZZ_CMD_VEL_TOPIC", f"{ns}/cmd_vel"),
+    }
+
+
+def _env_use_sim_time() -> bool:
+    raw = os.environ.get("GZZ_USE_SIM_TIME", "1").strip().lower()
+    return raw not in {"0", "false", "no"}
 GEOD = Geod(ellps="WGS84")
 MAX_SYNC_NS = 40_000_000
 MAX_POSE_AGE_NS = 200_000_000
@@ -174,10 +197,18 @@ class Sensor(Node):
     stale data, inconsistent frames, or missing exact TF.
     """
 
-    def __init__(self, output_dir: str | Path) -> None:
+    def __init__(
+        self,
+        output_dir: str | Path,
+        *,
+        robot_ns: str | None = None,
+        use_sim_time: bool | None = None,
+    ) -> None:
+        self._use_sim_time = _env_use_sim_time() if use_sim_time is None else bool(use_sim_time)
+        self._topics = resolve_robot_topics(robot_ns)
         super().__init__(
             "phase3b_active_sensor",
-            parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
+            parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, self._use_sim_time)],
         )
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -200,16 +231,17 @@ class Sensor(Node):
         self._gnss_origin_ll: tuple[float, float] | None = None
         self._gnss_lever: np.ndarray | None = None
         self._imu_mount: np.ndarray | None = None
+        self.geographic_anchor: dict[str, Any] | None = None
         self._tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=False)
         for message_type, topic, callback in (
-            (Image, RGB_TOPIC, self._on_rgb),
-            (Image, DEPTH_TOPIC, self._on_depth),
-            (CameraInfo, RGB_INFO_TOPIC, self._on_rgb_info),
-            (CameraInfo, DEPTH_INFO_TOPIC, self._on_depth_info),
-            (Odometry, ODOM_TOPIC, self._on_odom),
-            (Imu, IMU_TOPIC, self._on_imu),
-            (NavSatFix, GNSS_TOPIC, self._on_gnss),
+            (Image, self._topics["rgb"], self._on_rgb),
+            (Image, self._topics["depth"], self._on_depth),
+            (CameraInfo, self._topics["rgb_info"], self._on_rgb_info),
+            (CameraInfo, self._topics["depth_info"], self._on_depth_info),
+            (Odometry, self._topics["odom"], self._on_odom),
+            (Imu, self._topics["imu"], self._on_imu),
+            (NavSatFix, self._topics["gnss"], self._on_gnss),
         ):
             self.create_subscription(message_type, topic, callback, qos_profile_sensor_data)
 
@@ -387,7 +419,7 @@ class Sensor(Node):
         deadline = time.monotonic() + MAX_WALL_WAIT_S
         # On the first observation, if a GNSS publisher exists, wait briefly so View 0
         # does not race ahead on wheel_imu (odom frame) before gnss_imu (ENU frame).
-        if self._pose_mode is None and self.count_publishers(GNSS_TOPIC) > 0:
+        if self._pose_mode is None and self.count_publishers(self._topics["gnss"]) > 0:
             gnss_wait = time.monotonic() + 2.5
             while time.monotonic() < gnss_wait and len(self._gnss) < 2:
                 rclpy.spin_once(self, timeout_sec=0.05)
@@ -432,12 +464,33 @@ class Sensor(Node):
             pose_source = "wheel_imu"
         if self._origin_pose is None:
             self._origin_pose = global_pose
+            if pose_source == "gnss_imu" and self._gnss_origin_ll is not None:
+                origin_lat, origin_lon = xy_to_ll(
+                    float(global_pose[0]),
+                    float(global_pose[1]),
+                    self._gnss_origin_ll[0],
+                    self._gnss_origin_ll[1],
+                )
+                self.geographic_anchor = {
+                    "datum": "WGS84",
+                    "frame": "ENU",
+                    "origin_wgs84": [float(origin_lat), float(origin_lon)],
+                    "origin_yaw_enu_rad": float(global_pose[2]),
+                    "pose_source": pose_source,
+                    "gnss_topic": self._topics["gnss"],
+                    "imu_topic": self._topics["imu"],
+                }
         ox, oy, oyaw = self._origin_pose
         dx, dy = global_pose[0] - ox, global_pose[1] - oy
         c0, s0 = math.cos(oyaw), math.sin(oyaw)
         pose_x = c0 * dx + s0 * dy
         pose_y = -s0 * dx + c0 * dy
         pose_yaw = _wrap(global_pose[2] - oyaw)
+        pose_wgs84: list[float] | None = None
+        if self.geographic_anchor is not None:
+            o_lat, o_lon = self.geographic_anchor["origin_wgs84"]
+            p_lat, p_lon = xy_to_ll(float(dx), float(dy), o_lat, o_lon)
+            pose_wgs84 = [float(p_lat), float(p_lon)]
 
         rgb_small = _decode_rgb(rgb)
         depth_small = _decode_depth(depth)
@@ -461,8 +514,7 @@ class Sensor(Node):
         points[:, 1] = pose_y + sp * local[:, 0] + cp * local[:, 1]
         points[:, 2] = local[:, 2]
         stamp_s = target_ns / 1e9
-        np.savez_compressed(
-            archive,
+        save_kwargs: dict[str, Any] = dict(
             rgb=rgb_small,
             depth_m=depth_small,
             valid_depth=valid,
@@ -478,8 +530,25 @@ class Sensor(Node):
             local_frame=np.asarray("current_base_link_FLU_ground_relative"),
             pose_source=np.asarray(pose_source),
         )
+        if self.geographic_anchor is not None and pose_wgs84 is not None:
+            save_kwargs["origin_wgs84"] = np.asarray(
+                self.geographic_anchor["origin_wgs84"], dtype=np.float64
+            )
+            save_kwargs["origin_yaw_enu_rad"] = np.asarray(
+                self.geographic_anchor["origin_yaw_enu_rad"], dtype=np.float64
+            )
+            save_kwargs["pose_wgs84"] = np.asarray(pose_wgs84, dtype=np.float64)
+            save_kwargs["yaw_enu_rad"] = np.asarray(float(global_pose[2]), dtype=np.float64)
+        np.savez_compressed(archive, **save_kwargs)
         self._last_observation_ns = target_ns
-        return {"points": points.astype(np.float32), "pose": np.asarray((pose_x, pose_y, pose_yaw), dtype=np.float64),
-                "local": local.astype(np.float32), "stamp_s": float(stamp_s), "archive": archive,
-                "pose_source": pose_source}
+        return {
+            "points": points.astype(np.float32),
+            "pose": np.asarray((pose_x, pose_y, pose_yaw), dtype=np.float64),
+            "pose_wgs84": pose_wgs84,
+            "yaw_enu_rad": float(global_pose[2]) if pose_source == "gnss_imu" else None,
+            "local": local.astype(np.float32),
+            "stamp_s": float(stamp_s),
+            "archive": archive,
+            "pose_source": pose_source,
+        }
 

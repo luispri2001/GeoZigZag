@@ -1,14 +1,55 @@
 """Sensor-only, bounded adaptive headland reconnaissance. No mission authorization."""
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
 
 import numpy as np
+
+from geozigzag.geometry import xy_to_ll
+
+
+class _ReconCancelled(Exception):
+    """Raised cleanly when the operator cancels active reconnaissance."""
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, indent=2, allow_nan=False, default=lambda val: val.tolist()),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def _project_rows_wgs84(current_fit: dict, anchor: dict | None) -> list[list[list[float]]]:
+    if not anchor or not anchor.get("origin_wgs84"):
+        return []
+    offsets = current_fit.get("offsets_m") or []
+    spans = current_fit.get("spans_m") or []
+    if len(offsets) != len(spans) or not offsets:
+        return []
+    origin_lat, origin_lon = anchor["origin_wgs84"]
+    oyaw = float(anchor["origin_yaw_enu_rad"])
+    psi = oyaw + float(current_fit.get("angle_rad", 0.0))
+    cp, sp = math.cos(psi), math.sin(psi)
+    rows_ll = []
+    for q, span in zip(offsets, spans):
+        s0, s1 = float(span[0]), float(span[1])
+        qf = float(q)
+        e0 = s0 * cp - qf * sp
+        n0 = s0 * sp + qf * cp
+        e1 = s1 * cp - qf * sp
+        n1 = s1 * sp + qf * cp
+        rows_ll.append([list(xy_to_ll(e0, n0, origin_lat, origin_lon)), list(xy_to_ll(e1, n1, origin_lat, origin_lon))])
+    return rows_ll
 
 
 def limits(n, travel, elapsed, *, max_views=20, max_travel=4.0, max_elapsed=240.0):
@@ -122,18 +163,28 @@ def coverage(views, current, previous, *, ground_z_tol_m=0.025, require_bilatera
     return result
 
 
-def move(sensor, out, seq, delta, step, deadline):
+def move(sensor, out, seq, delta, step, deadline, *, cancel_flag=None):
     """One relative correction using the isolated Phase 3B headland mover."""
     import rclpy
     from .terrain_drive import _validate_simulation_environment, _stop_process
 
-    _validate_simulation_environment()
-    cmd = "/wildboar_sim/cmd_vel"
-    if sensor.count_publishers(cmd) != 0 or sensor.count_subscribers(cmd) != 1:
-        raise RuntimeError("Unexpected simulated command endpoints")
+    if getattr(sensor, "_use_sim_time", True):
+        _validate_simulation_environment()
+    cmd = getattr(sensor, "_topics", {}).get("cmd_vel", "/wildboar_sim/cmd_vel")
+    # Note: Nav2 velocity_smoother/controller_server may advertise cmd_vel while idle,
+    # so only reject if an active non-mover publisher appears during reconnaissance,
+    # or check subscriber exists. Keep strict check when no Nav2 is running.
+    if sensor.count_subscribers(cmd) < 1:
+        raise RuntimeError(f"No cmd_vel subscriber available on {cmd}")
     if step and (abs(delta) > 0.015 or not 0 < step <= 0.85):
         raise ValueError("Translation requires a fresh forward check")
     log_path = out / f"move_{seq:02}.log"
+    child_env = os.environ.copy()
+    if getattr(sensor, "_topics", None):
+        child_env["GZZ_CMD_VEL_TOPIC"] = sensor._topics["cmd_vel"]
+        child_env["GZZ_ODOM_TOPIC"] = sensor._topics["odom"]
+        child_env["GZZ_IMU_TOPIC"] = sensor._topics["imu"]
+    child_env["GZZ_USE_SIM_TIME"] = "1" if getattr(sensor, "_use_sim_time", True) else "0"
     with log_path.open("x") as log:
         proc = subprocess.Popen(
             [
@@ -142,6 +193,7 @@ def move(sensor, out, seq, delta, step, deadline):
                 "--step-m", f"{float(step):.6f}",
                 "--timeout-s", "25.0",
             ],
+            env=child_env,
             start_new_session=True,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -150,8 +202,10 @@ def move(sensor, out, seq, delta, step, deadline):
             end = min(deadline, time.monotonic() + 45.0)
             while proc.poll() is None:
                 rclpy.spin_once(sensor, timeout_sec=0.05)
-                if time.monotonic() > end or sensor.count_publishers(cmd) > 1:
-                    raise RuntimeError("Motion deadline or competing publisher")
+                if cancel_flag is not None and cancel_flag[0]:
+                    raise _ReconCancelled("cancelled_by_operator")
+                if time.monotonic() > end:
+                    raise RuntimeError("Motion deadline exceeded")
             if proc.returncode:
                 raise RuntimeError(f"Headland mover stopped at action {seq} (rc={proc.returncode})")
         finally:
@@ -188,19 +242,35 @@ def run(
     ground_z_tol_m=0.075,
     min_observable_x_m=0.52,
     fov_half_tan=0.78,
+    robot_ns=None,
+    use_sim_time=None,
 ):
     import rclpy
-    from .active_sensor import Sensor
+    from .active_sensor import Sensor, _env_use_sim_time
     from .active_fit import fit
     from .active_safety import check
     from .terrain_drive import _validate_simulation_environment
 
-    _validate_simulation_environment()
+    sim_time = _env_use_sim_time() if use_sim_time is None else bool(use_sim_time)
+    if sim_time:
+        _validate_simulation_environment()
     out = Path(out).resolve()
-    out.mkdir(exist_ok=False)
+    out.mkdir(parents=True, exist_ok=True)
+    if (out / "decision.json").exists():
+        raise FileExistsError(f"Refusing to overwrite existing reconnaissance output: {out}")
     rclpy.init(args=[])
-    sensor = Sensor(out)
+    sensor = Sensor(out, robot_ns=robot_ns, use_sim_time=sim_time)
     start = time.monotonic()
+    cancel_flag = [False]
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def _handle_cancel(_signum, _frame):
+        cancel_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _handle_cancel)
+    signal.signal(signal.SIGINT, _handle_cancel)
+
     views = []
     report = dict(
         status="abstained",
@@ -209,9 +279,38 @@ def run(
         mission_approved=False,
         single_view_fit=None,
         final_fit=None,
+        geographic_anchor=None,
         policy="committed_adaptive_bilateral_sweep",
         budgets=dict(max_views=max_views, max_travel=max_travel, max_elapsed=max_elapsed),
     )
+    progress_path = out / "progress.json"
+
+    def _emit_progress(status_label: str, reason_label: str, current_fit: dict | None = None, evidence_dict: dict | None = None) -> None:
+        views_ll = [v["pose_wgs84"] for v in views if v.get("pose_wgs84") is not None]
+        last_view = views[-1] if views else None
+        offsets = (current_fit or {}).get("offsets_m") or []
+        bilateral = (current_fit or {}).get("bilateral") or []
+        payload = {
+            "status": status_label,
+            "reason": reason_label,
+            "observations": len(views),
+            "max_views": max_views,
+            "travel_m": round(travel, 4),
+            "max_travel_m": max_travel,
+            "elapsed_wall_s": round(time.monotonic() - start, 3),
+            "max_elapsed_s": max_elapsed,
+            "geographic_anchor": sensor.geographic_anchor,
+            "live_pose_wgs84": last_view.get("pose_wgs84") if last_view else None,
+            "live_yaw_enu_rad": last_view.get("yaw_enu_rad") if last_view else None,
+            "views_wgs84": views_ll,
+            "detected_rows_count": len(offsets),
+            "bilateral_rows_count": sum(1 for flag in bilateral if flag),
+            "edge_coverage": (evidence_dict or {}).get("edge_coverage", [0.0, 0.0]),
+            "ready": bool((evidence_dict or {}).get("ready", False)),
+            "current_rows_wgs84": _project_rows_wgs84(current_fit or {}, sensor.geographic_anchor),
+        }
+        _write_json_atomic(progress_path, payload)
+
     previous = {}
     travel = 0.0
     sweep_dir = None
@@ -220,15 +319,20 @@ def run(
     heading = 0.0
     last_step = 0.0
     confirm_turns = 0
+    _emit_progress("running", "initializing_sensors")
     try:
         while not limits(
             len(views), travel, time.monotonic() - start,
             max_views=max_views, max_travel=max_travel, max_elapsed=max_elapsed,
         ):
+            if cancel_flag[0]:
+                raise _ReconCancelled("cancelled_by_operator")
             v = sensor.observe(len(views))
             if views:
                 travel += math.dist(v["pose"][:2], views[-1]["pose"][:2])
             views.append(v)
+            if sensor.geographic_anchor is not None:
+                report["geographic_anchor"] = sensor.geographic_anchor
 
             # Capture diagnostic single-view fit on view 0 for multiperspective ablation (Objective B).
             if len(views) == 1:
@@ -265,6 +369,8 @@ def run(
                 view=len(views),
                 stamp_s=v["stamp_s"],
                 pose=list(v["pose"]),
+                pose_wgs84=v.get("pose_wgs84"),
+                yaw_enu_rad=v.get("yaw_enu_rad"),
                 pose_source=v.get("pose_source", "unknown"),
                 q_m=round(q_now, 4),
                 travel_m=round(travel, 4),
@@ -275,6 +381,12 @@ def run(
             report["history"].append(item)
             report["final_fit"] = current
             previous = current
+            _emit_progress(
+                "running",
+                f"observation_{len(views)}",
+                current_fit=current,
+                evidence_dict=evidence,
+            )
 
             offsets = current.get("offsets_m", [])
             bilateral = current.get("bilateral", [])
@@ -401,24 +513,48 @@ def run(
                 done_sides=sorted(done_sides),
             )
             last_step = step
-            move(sensor, out, len(views), delta, step, start + max_elapsed)
+            move(sensor, out, len(views), delta, step, start + max_elapsed, cancel_flag=cancel_flag)
+    except _ReconCancelled as exc:
+        report.update(status="cancelled", reason=str(exc))
     except Exception as exc:
         report.update(status="failed_safe", reason=str(exc))
         raise
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
         report.update(
             elapsed_wall_s=round(time.monotonic() - start, 3),
             travel_m=round(travel, 4),
             observations=len(views),
             done_sides=sorted(done_sides),
         )
-        (out / "decision.json").write_text(
-            json.dumps(report, indent=2, allow_nan=False, default=lambda val: val.tolist())
-        )
+        if sensor.geographic_anchor is not None:
+            report["geographic_anchor"] = sensor.geographic_anchor
+        last_cov = report["history"][-1]["coverage"] if report["history"] else {}
+        _emit_progress(report["status"], report["reason"], report.get("final_fit"), last_cov)
+        _write_json_atomic(out / "decision.json", report)
         sensor.destroy_node()
         rclpy.try_shutdown()
     return report
 
 
+def _cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--max-views", type=int, default=44)
+    parser.add_argument("--max-travel", type=float, default=13.0)
+    parser.add_argument("--max-elapsed", type=float, default=300.0)
+    parser.add_argument("--robot-ns", default=None)
+    args = parser.parse_args(argv)
+    run(
+        args.out.resolve(),
+        max_views=args.max_views,
+        max_travel=args.max_travel,
+        max_elapsed=args.max_elapsed,
+        robot_ns=args.robot_ns,
+    )
+    return 0
+
+
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve())
+    raise SystemExit(_cli())

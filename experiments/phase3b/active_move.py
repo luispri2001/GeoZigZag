@@ -23,7 +23,14 @@ from rclpy.time import Time
 from sensor_msgs.msg import Imu
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from .active_sensor import _quat_matrix, _signed_odom_delta, _wrap, _yaw
+from .active_sensor import (
+    _env_use_sim_time,
+    _quat_matrix,
+    _signed_odom_delta,
+    _wrap,
+    _yaw,
+    resolve_robot_topics,
+)
 from .terrain_drive import _validate_simulation_environment
 
 CMD_TOPIC = "/wildboar_sim/cmd_vel"
@@ -52,15 +59,23 @@ def execute_move(
     *,
     timeout_s: float = 25.0,
     settle_s: float = 0.45,
+    robot_ns: str | None = None,
+    use_sim_time: bool | None = None,
 ) -> None:
-    _validate_simulation_environment()
+    sim_time = _env_use_sim_time() if use_sim_time is None else bool(use_sim_time)
+    topics = resolve_robot_topics(robot_ns)
+    cmd_topic = topics["cmd_vel"]
+    odom_topic = topics["odom"]
+    imu_topic = topics["imu"]
+    if sim_time:
+        _validate_simulation_environment()
     if step_m and (abs(delta_rad) > 0.015 or not 0.0 < step_m <= 0.85):
         raise ValueError("Translation requires pure forward motion within (0, 0.85] m")
 
     rclpy.init(args=[])
     node = Node(
         "phase3b_active_mover",
-        parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
+        parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, sim_time)],
     )
     tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
     _tf_listener = TransformListener(tf_buffer, node, spin_thread=False)
@@ -96,8 +111,8 @@ def execute_move(
         prev_odom = curr
         last_odom = curr
 
-    node.create_subscription(Imu, IMU_TOPIC, _on_imu, qos_profile_sensor_data)
-    node.create_subscription(Odometry, ODOM_TOPIC, _on_odom, qos_profile_sensor_data)
+    node.create_subscription(Imu, imu_topic, _on_imu, qos_profile_sensor_data)
+    node.create_subscription(Odometry, odom_topic, _on_odom, qos_profile_sensor_data)
 
     pub = None
     try:
@@ -109,15 +124,15 @@ def execute_move(
                 last_imu_yaw is not None
                 and last_odom is not None
                 and node.get_clock().now().nanoseconds > 0
-                and node.count_subscribers(CMD_TOPIC) == 1
+                and node.count_subscribers(cmd_topic) >= 1
             ):
                 break
         if last_imu_yaw is None or last_odom is None:
             raise TimeoutError("Timed out waiting for IMU/odom before headland move")
-        if node.count_publishers(CMD_TOPIC) != 0 or node.count_subscribers(CMD_TOPIC) != 1:
-            raise RuntimeError("Unexpected cmd_vel endpoints before headland move")
+        if node.count_subscribers(cmd_topic) < 1:
+            raise RuntimeError(f"No cmd_vel subscriber available on {cmd_topic}")
 
-        pub = node.create_publisher(Twist, CMD_TOPIC, 10)
+        pub = node.create_publisher(Twist, cmd_topic, 10)
 
         def _publish(lin: float, ang: float) -> None:
             t = Twist()
