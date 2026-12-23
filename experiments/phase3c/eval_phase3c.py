@@ -102,6 +102,21 @@ def _load_crop_contacts(contacts_csv: Path) -> dict[str, Any]:
     }
 
 
+def _stem_clearance(path, centers, radii):
+    """Minimum signed gap from the swept robot disk to finite stem cylinders."""
+    starts = path[:-1] if len(path) > 1 else path
+    legs = np.diff(path, axis=0) if len(path) > 1 else np.zeros_like(path)
+    length = np.hypot(*legs.T)
+    unit = legs / np.where(length > 0, length, 1)[:, None]
+    gap = math.inf
+    for center, radius in zip(centers, radii, strict=True):
+        delta = center - starts
+        along = np.clip(np.sum(delta * unit, axis=1), 0, length)
+        distance = np.hypot(*(delta - along[:, None] * unit).T)
+        gap = min(gap, float(distance.min()) - radius - ROBOT_RADIUS_M)
+    return float(gap)
+
+
 def evaluate_phase3c_run(
     run_dir: Path,
     scene_dir: Path,
@@ -126,6 +141,7 @@ def evaluate_phase3c_run(
     half_len = float(scene["length_m"]) / 2.0
     plants_xy = np.asarray([[float(p["x_m"]), float(p["y_m"])] for p in gt["plants"]], dtype=float)
 
+    radii = np.array([float(p["radius_m"]) for p in gt["plants"]])
     decision_path = session_dir / "recon" / "decision.json"
     mission_path = session_dir / "mission" / "mission.json"
     yaml_path = session_dir / "mission" / "waypoints.yaml"
@@ -207,22 +223,22 @@ def evaluate_phase3c_run(
     for i, (r0, r1) in enumerate(zip(true_offsets, true_offsets[1:])):
         cy = 0.5 * (r0 + r1)
         width_m = r1 - r0
-        in_aisle = exec_xy[
+        mask = (
             (exec_xy[:, 0] >= -half_len)
             & (exec_xy[:, 0] <= half_len)
             & (exec_xy[:, 1] >= r0)
             & (exec_xy[:, 1] <= r1)
-        ] if len(exec_xy) else np.empty((0, 2), dtype=float)
+        )
+        in_aisle = exec_xy[mask]
         if len(in_aisle) >= 3:
             errs = in_aisle[:, 1] - cy
             rmse = float(np.sqrt(np.mean(errs ** 2)))
             max_abs = float(np.max(np.abs(errs)))
             span_cov = float((np.max(in_aisle[:, 0]) - np.min(in_aisle[:, 0])) / max(0.1, 2.0 * half_len))
-            d_stems = np.min(
-                np.hypot(in_aisle[:, 0:1] - plants_xy[:, 0:1].T, in_aisle[:, 1:2] - plants_xy[:, 1:2].T),
-                axis=1,
-            )
-            min_clr = float(np.min(d_stems) - ROBOT_RADIUS_M)
+            # Never connect disjoint visits with an artificial segment.
+            indices = np.flatnonzero(mask)
+            visits = np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+            min_clr = min(_stem_clearance(exec_xy[v], plants_xy, radii) for v in visits)
             visited = span_cov >= 0.80
         else:
             rmse = max_abs = min_clr = None
@@ -242,14 +258,7 @@ def evaluate_phase3c_run(
 
     min_overall_clr: float | None = None
     if len(exec_xy) and len(plants_xy):
-        # Compute min distance from robot center to any physical maize stem over the whole execution
-        step = max(1, len(exec_xy) // 1500)
-        sub = exec_xy[::step]
-        d_all = np.min(
-            np.hypot(sub[:, 0:1] - plants_xy[:, 0:1].T, sub[:, 1:2] - plants_xy[:, 1:2].T),
-            axis=1,
-        )
-        min_overall_clr = round(float(np.min(d_all) - ROBOT_RADIUS_M), 4)
+        min_overall_clr = round(_stem_clearance(exec_xy, plants_xy, radii), 4)
 
     contacts = _load_crop_contacts(run_dir / "world" / "contacts.csv")
 
@@ -330,6 +339,7 @@ def evaluate_phase3c_run(
                 if any(a["centering_rmse_m"] is not None for a in per_aisle)
                 else None
             ),
+            "clearance_model": "swept_disk_r0.30_minus_stem_radius_v2",
             "min_overall_stem_clearance_m": min_overall_clr,
             "contacts": contacts,
             "per_aisle": per_aisle,

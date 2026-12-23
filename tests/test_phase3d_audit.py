@@ -64,3 +64,12 @@ def test_cancel_requires_terminal_state():
     assert not nav._cancel_confirmed(fake, "CANCELED", timeout_s=0)
     fake.isTaskComplete = lambda: True
     assert nav._cancel_confirmed(fake, "CANCELED")
+
+
+def test_phase3c_evaluator_sweep_matches_independent_reference():
+    from experiments.phase3c.eval_phase3c import _stem_clearance
+    path = np.array([[-1., 0.], [1., 0.], [1., 0.]])
+    centers = np.array([[0., .31], [1., .32]])
+    radii = np.array([.02, .04])
+    assert _stem_clearance(path, centers, radii) == pytest.approx(clearance(path, centers, radii)[0])
+    assert _stem_clearance(path[:1], centers, radii) == pytest.approx(np.hypot(1, .31) - .32)
