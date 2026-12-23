@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from geozigzag.geometry import xy_to_ll
+from geozigzag.auto_recon import row_sq_to_wgs84, survey_angle_to_enu_rad
 
 
 class _ReconCancelled(Exception):
@@ -36,20 +36,13 @@ def _project_rows_wgs84(current_fit: dict, anchor: dict | None) -> list[list[lis
     spans = current_fit.get("spans_m") or []
     if len(offsets) != len(spans) or not offsets:
         return []
-    origin_lat, origin_lon = anchor["origin_wgs84"]
-    oyaw = float(anchor["origin_yaw_enu_rad"])
-    psi = oyaw + float(current_fit.get("angle_rad", 0.0))
-    cp, sp = math.cos(psi), math.sin(psi)
-    rows_ll = []
-    for q, span in zip(offsets, spans):
-        s0, s1 = float(span[0]), float(span[1])
-        qf = float(q)
-        e0 = s0 * cp - qf * sp
-        n0 = s0 * sp + qf * cp
-        e1 = s1 * cp - qf * sp
-        n1 = s1 * sp + qf * cp
-        rows_ll.append([list(xy_to_ll(e0, n0, origin_lat, origin_lon)), list(xy_to_ll(e1, n1, origin_lat, origin_lon))])
-    return rows_ll
+    psi = survey_angle_to_enu_rad(
+        float(current_fit.get("angle_rad", 0.0)), float(anchor["origin_yaw_enu_rad"])
+    )
+    return [
+        [row_sq_to_wgs84(float(s), float(q), anchor["origin_wgs84"], psi) for s in span]
+        for q, span in zip(offsets, spans)
+    ]
 
 
 def limits(n, travel, elapsed, *, max_views=20, max_travel=4.0, max_elapsed=240.0):

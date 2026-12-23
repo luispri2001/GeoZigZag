@@ -76,6 +76,7 @@ def audit(run):
     )
     assert len(stems) > 0
     plants = {p["id"]: p for p in read(scene / "ground_truth.json")["plants"]}
+    assert len(plants) == len(stems)
     for m, p, r in zip(models, stems, radii):
         gt = plants[m.get("name")]
         assert (
@@ -131,7 +132,19 @@ def audit(run):
         abs(math.remainder(g["yaw"] - s["yaw"], math.tau)) < 6e-6
         for g, s in zip(goals, saved)
     )
+    yaw_error_deg = max(
+        abs(
+            math.degrees(
+                math.remainder(g["yaw"] - raw[g["source_indices"][-1]]["yaw"], math.tau)
+            )
+        )
+        for g in goals
+    )
     idx = [g["source_indices"][0] for g in goals]
+    assert idx[0] == 0 and goals[-1]["source_indices"][-1] == len(raw) - 1
+    assert {i for i, w in enumerate(raw) if w["action"] == "rotate"} == {
+        i for g in goals for i in g["source_indices"][1:]
+    }
     errors = []
     for i, j in zip(idx, idx[1:]):
         p = route[i : j + 1]
@@ -241,6 +254,8 @@ def audit(run):
         ).hexdigest(),
         exports_max_m=diffs,
         raw=len(raw),
+        goals_at_1_8_m=len(prepare_nav2_gps_goals(raw, min_spacing_m=1.8)),
+        yaw_change_deg=yaw_error_deg,
         merged=sum(len(g["source_indices"]) - 1 for g in goals),
         goals=len(goals),
         skipped=len(raw) - sum(len(g["source_indices"]) for g in goals),
@@ -283,6 +298,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
     root = parser.parse_args().archive
-    for run in sorted((root / "e2e").glob("E*")):
-        if "_try" not in run.name:
-            print(json.dumps(audit(run), allow_nan=False), flush=True)
+    if not __debug__:
+        parser.error("Replay requires enabled assertions")
+    cases = [
+        "E01_reg3_v6_t0",
+        "E03_irreg3_v6_t0",
+        "E04_real_rep_t0",
+        "E05_juvenile_v3_t0",
+        "E06_flowering_vt_t0",
+        "E10_unseen_5row_irreg",
+    ]
+    for case in cases:
+        result = audit(root / "e2e" / case)
+        assert (
+            result["nav_log_max_m"] < 0.0072
+        )  # two coordinates rounded to centimetres
+        assert result["max_chord_error_m"] < 1e-5
+        assert max(result["exports_max_m"].values()) < 1e-5
+        print(json.dumps(result, allow_nan=False), flush=True)

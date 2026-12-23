@@ -73,3 +73,14 @@ def test_phase3c_evaluator_sweep_matches_independent_reference():
     radii = np.array([.02, .04])
     assert _stem_clearance(path, centers, radii) == pytest.approx(clearance(path, centers, radii)[0])
     assert _stem_clearance(path[:1], centers, radii) == pytest.approx(np.hypot(1, .31) - .32)
+
+
+def test_preview_preserves_individual_row_spans_and_flu_axes():
+    from experiments.phase3b.active import _project_rows_wgs84
+    from experiments.phase3d.audit import project
+    origin = [42.6, -5.57]
+    anchor = dict(origin_wgs84=origin, origin_yaw_enu_rad=np.pi/2)
+    fit = dict(angle_rad=0, offsets_m=[-1., 1.], spans_m=[[0., 4.], [1., 5.]])
+    points = _project_rows_wgs84(fit, anchor)
+    assert np.allclose(project(origin, np.reshape(points, (-1, 2))),
+                       [[1, 0], [1, 4], [-1, 1], [-1, 5]], atol=1e-5)

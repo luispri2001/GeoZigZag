@@ -89,11 +89,7 @@ def bearing_deg_to_enu_rad(
 
 def row_sq_to_enu(s_m: float, q_m: float, psi_enu_rad: float) -> tuple[float, float]:
     """Convert row coordinates (along s_m, lateral q_m) to local ENU (east_m, north_m)."""
-    cp = math.cos(psi_enu_rad)
-    sp = math.sin(psi_enu_rad)
-    east_m = float(s_m) * cp - float(q_m) * sp
-    north_m = float(s_m) * sp + float(q_m) * cp
-    return east_m, north_m
+    return survey_xy_to_enu(s_m, q_m, psi_enu_rad)
 
 
 def row_sq_to_wgs84(
