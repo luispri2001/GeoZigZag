@@ -183,6 +183,7 @@ def move(sensor, out, seq, delta, step, deadline, *, cancel_flag=None):
     if getattr(sensor, "_topics", None):
         child_env["GZZ_CMD_VEL_TOPIC"] = sensor._topics["cmd_vel"]
         child_env["GZZ_ODOM_TOPIC"] = sensor._topics["odom"]
+        child_env["GZZ_GNSS_TOPIC"] = sensor._topics["gnss"]
         child_env["GZZ_IMU_TOPIC"] = sensor._topics["imu"]
     child_env["GZZ_USE_SIM_TIME"] = "1" if getattr(sensor, "_use_sim_time", True) else "0"
     with log_path.open("x") as log:

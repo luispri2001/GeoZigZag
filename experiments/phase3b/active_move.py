@@ -20,7 +20,8 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import Imu
+from sensor_msgs.msg import Imu, NavSatFix
+from geozigzag.motion_health import fresh, sample_time, valid_fix
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .active_sensor import (
@@ -87,6 +88,11 @@ def execute_move(
     travel_s = 0.0
     tracking = False
 
+    samples = {}
+
+    def _on_fix(msg):
+        samples["gnss"] = sample_time(msg) if valid_fix(msg) else None
+
     def _on_imu(msg: Imu) -> None:
         nonlocal imu_mount, last_imu_yaw
         if imu_mount is None:
@@ -97,6 +103,7 @@ def execute_move(
                 imu_mount = _quat_matrix(tr.transform.rotation)
             except TransformException:
                 return
+        samples["imu"] = sample_time(msg)
         last_imu_yaw = _yaw(_quat_matrix(msg.orientation) @ imu_mount.T)
 
     def _on_odom(msg: Odometry) -> None:
@@ -104,6 +111,7 @@ def execute_move(
         p = msg.pose.pose.position
         oyaw = _yaw(_quat_matrix(msg.pose.pose.orientation))
         st_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+        samples["odom"] = sample_time(msg)
         curr = (st_ns, float(p.x), float(p.y), oyaw)
         if tracking and prev_odom is not None and st_ns > prev_odom[0]:
             dt_s = (st_ns - prev_odom[0]) / 1e9
@@ -111,6 +119,7 @@ def execute_move(
         prev_odom = curr
         last_odom = curr
 
+    node.create_subscription(NavSatFix, topics["gnss"], _on_fix, qos_profile_sensor_data)
     node.create_subscription(Imu, imu_topic, _on_imu, qos_profile_sensor_data)
     node.create_subscription(Odometry, odom_topic, _on_odom, qos_profile_sensor_data)
 
@@ -123,6 +132,7 @@ def execute_move(
             if (
                 last_imu_yaw is not None
                 and last_odom is not None
+                and (sim_time or samples.get("gnss") is not None)
                 and node.get_clock().now().nanoseconds > 0
                 and node.count_subscribers(cmd_topic) >= 1
             ):
@@ -135,6 +145,14 @@ def execute_move(
         pub = node.create_publisher(Twist, cmd_topic, 10)
 
         def _publish(lin: float, ang: float) -> None:
+            if lin or ang:
+                now = node.get_clock().now().nanoseconds
+                required = ("imu", "odom") if sim_time else ("imu", "odom", "gnss")
+                for name in required:
+                    if not fresh(samples.get(name), now, time.monotonic()):
+                        raise RuntimeError(f"Stale or invalid {name} during reconnaissance")
+                if not all(math.isfinite(v) for v in (lin, ang, last_imu_yaw, *last_odom, travel_s)):
+                    raise RuntimeError("Non-finite motion state")
             t = Twist()
             t.linear.x = float(lin)
             t.angular.z = float(ang)
@@ -158,7 +176,7 @@ def execute_move(
                 if abs(_wrap(last_imu_yaw - last_prog_yaw)) >= 0.04:
                     last_prog_ns = now_ns
                     last_prog_yaw = last_imu_yaw
-                elif (now_ns - last_prog_ns) > 2_500_000_000 and now_ns >= nudge_until_ns:
+                elif sim_time and (now_ns - last_prog_ns) > 2_500_000_000 and now_ns >= nudge_until_ns:
                     # Break 4-wheel high-center stall on convex terrain ridges via a brief low-speed arc.
                     nudge_until_ns = now_ns + 700_000_000
                     last_prog_ns = now_ns

@@ -30,6 +30,7 @@ from sensor_msgs.msg import CameraInfo, Image, Imu, NavSatFix
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from geozigzag.geometry import xy_to_ll
+from geozigzag.motion_health import valid_fix
 
 
 DEFAULT_ROBOT_NS = "/wildboar_sim"
@@ -296,8 +297,10 @@ class Sensor(Node):
         self._append(self._imu, message)
 
     def _on_gnss(self, message: NavSatFix) -> None:
-        if message.status.status >= 0 and math.isfinite(message.latitude) and math.isfinite(message.longitude):
+        if valid_fix(message):
             self._append(self._gnss, message)
+        else:
+            self._gnss.clear()
 
     @staticmethod
     def _nearest_before(items: deque, stamp_ns: int) -> tuple[int, float, Any] | None:
@@ -452,6 +455,8 @@ class Sensor(Node):
         except TransformException as exc:
             raise RuntimeError(f"exact sensor/base TF unavailable at exposure: {exc}") from exc
         gnss_pose = self._gnss_imu_global_pose(target_ns, imu_item[2])
+        if not self._use_sim_time and gnss_pose is None:
+            raise RuntimeError("Real reconnaissance requires a fresh GNSS+IMU pose and antenna TF")
         if self._pose_mode is None:
             self._pose_mode = "gnss_imu" if gnss_pose is not None else "wheel_imu"
         if self._pose_mode == "gnss_imu":

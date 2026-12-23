@@ -24,6 +24,7 @@ from typing import Any
 
 import yaml
 
+from .motion_health import fresh, sample_time, valid_fix
 from .geometry import ll_to_xy, normalize_angle, yaw_to_quaternion
 
 
@@ -63,10 +64,12 @@ def prepare_nav2_gps_goals(
         yaw = float(wp["yaw"])
         phase = str(wp.get("phase") or "row")
         action = str(wp.get("action") or "drive")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180 and math.isfinite(yaw)):
+            raise ValueError(f"Invalid coordinate or yaw at waypoint {idx}")
         if merged:
             prev = merged[-1]
             dx, dy = ll_to_xy(lat, lon, prev["latitude"], prev["longitude"])
-            if math.hypot(dx, dy) < 0.02:
+            if lat == prev["latitude"] and lon == prev["longitude"]:
                 prev["yaw"] = yaw
                 prev["source_indices"].append(idx)
                 prev["is_corner"] = True
@@ -119,6 +122,11 @@ def prepare_nav2_gps_goals(
         h2 = math.atan2(dy2, dx2)
         turn = abs(normalize_angle(h2 - h1))
         is_corner = curr["is_corner"] or turn > math.radians(15.0) or curr["phase"] != prev["phase"] or nxt["phase"] != curr["phase"]
+        # A turn below 15 degrees can still cut across a crop wall.
+        if not is_corner and (turn > 1e-5 or curr["action"] != "drive"):
+            goals.append(curr)
+            last_kept = curr
+            continue
         if is_corner:
             # Orient corner toward the outgoing leg so RotationShim + GoalChecker align cleanly.
             curr_copy = dict(curr)
@@ -165,6 +173,26 @@ def load_yaml_waypoints(yaml_path: str | Path) -> list[dict[str, Any]]:
     return doc["waypoints"]
 
 
+def _dispatch(navigator, poses):
+    if not navigator.followWaypoints(poses):
+        raise RuntimeError("Nav2 rejected FollowWaypoints")
+
+
+def _check_waypoint_result(navigator):
+    missed = list(navigator.result_future.result().result.missed_waypoints)
+    if missed:
+        raise RuntimeError(f"Nav2 missed waypoints {missed}")
+
+
+def _cancel_confirmed(navigator, canceled, timeout_s=2.0):
+    navigator.cancelTask()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if navigator.isTaskComplete():
+            return navigator.getResult() == canceled
+    return False
+
+
 def execute_nav2_gps_mission(
     yaml_path: str | Path,
     output_dir: str | Path,
@@ -179,6 +207,7 @@ def execute_nav2_gps_mission(
     """Convert a GeoZigZag WGS84 YAML mission via /fromLL and execute it with stock Nav2."""
     import rclpy
     from geometry_msgs.msg import PoseStamped
+    from lifecycle_msgs.srv import GetState
     from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
     from rclpy.node import Node
     from rclpy.parameter import Parameter
@@ -191,6 +220,8 @@ def execute_nav2_gps_mission(
     progress_path = out_dir / "execution_progress.json"
     result_path = out_dir / "execution_result.json"
 
+    if not all(math.isfinite(v) and v > 0 for v in (timeout_s, fromll_timeout_s, min_spacing_m)):
+        raise ValueError("Timeouts and spacing must be positive and finite")
     raw_waypoints = load_yaml_waypoints(yaml_path)
     goals = prepare_nav2_gps_goals(raw_waypoints, min_spacing_m=min_spacing_m)
 
@@ -206,18 +237,22 @@ def execute_nav2_gps_mission(
     trace_wgs84: list[list[float]] = []
     last_fix: list[float] | None = None
 
-    def _on_gnss(msg: NavSatFix) -> None:
-        nonlocal last_fix
-        if msg.status.status >= 0 and math.isfinite(msg.latitude) and math.isfinite(msg.longitude):
-            pt = [float(msg.latitude), float(msg.longitude)]
-            last_fix = pt
-            if not trace_wgs84:
-                trace_wgs84.append(pt)
-            else:
-                dx, dy = ll_to_xy(pt[0], pt[1], trace_wgs84[-1][0], trace_wgs84[-1][1])
-                if math.hypot(dx, dy) >= 0.08:
-                    trace_wgs84.append(pt)
+    fix_time = None
 
+    def _on_gnss(msg: NavSatFix) -> None:
+        nonlocal last_fix, fix_time
+        if not valid_fix(msg):
+            last_fix = fix_time = None
+            return
+        fix_time = sample_time(msg)
+        pt = [float(msg.latitude), float(msg.longitude)]
+        last_fix = pt
+        if not trace_wgs84:
+            trace_wgs84.append(pt)
+        else:
+            dx, dy = ll_to_xy(pt[0], pt[1], trace_wgs84[-1][0], trace_wgs84[-1][1])
+            if math.hypot(dx, dy) >= 0.08:
+                trace_wgs84.append(pt)
     gnss_qos = QoSProfile(
         history=HistoryPolicy.KEEP_LAST,
         depth=1,
@@ -238,7 +273,7 @@ def execute_nav2_gps_mission(
 
     start_wall = time.monotonic()
 
-    def _emit(status: str, current_wp: int, reason: str = "", map_goals: list[dict[str, float]] | None = None) -> None:
+    def _emit(status: str, current_wp: int, reason: str = "", map_goals: list[dict[str, Any]] | None = None) -> None:
         payload: dict[str, Any] = {
             "status": status,
             "reason": reason,
@@ -265,7 +300,19 @@ def execute_nav2_gps_mission(
         "nav2_goal_count": len(goals),
         "completed_goals": 0,
     }
-    map_goals_meta: list[dict[str, float]] = []
+    map_goals_meta: list[dict[str, Any]] = []
+
+    active = False
+    last_wp = 0
+
+    def check_stop():
+        if cancelled[0]:
+            raise RuntimeError("cancelled_by_operator")
+        if time.monotonic() - start_wall >= timeout_s:
+            raise TimeoutError("Mission wall timeout")
+
+    def healthy():
+        return fresh(fix_time, helper.get_clock().now().nanoseconds, time.monotonic())
 
     try:
         _emit("connecting", 0, "Waiting for Nav2 and /fromLL service")
@@ -277,13 +324,36 @@ def execute_nav2_gps_mission(
             if time.monotonic() > wait_deadline:
                 raise TimeoutError(f"Timed out waiting for {fromll_service} service")
 
-        navigator.waitUntilNav2Active(localizer="controller_server")
+        # Humble waitUntilNav2Active blocks indefinitely, including after SIGTERM.
+        for server in ("controller_server", "bt_navigator", "waypoint_follower"):
+            client = helper.create_client(GetState, f"{server}/get_state")
+            while True:
+                check_stop()
+                if time.monotonic() > wait_deadline:
+                    raise TimeoutError(f"{server} not active")
+                if not client.wait_for_service(timeout_sec=0.2):
+                    continue
+                state = client.call_async(GetState.Request())
+                while not state.done():
+                    check_stop()
+                    if time.monotonic() > wait_deadline:
+                        raise TimeoutError(f"{server} state unavailable")
+                    rclpy.spin_once(helper, timeout_sec=0.05)
+                if state.result().current_state.label == "active":
+                    break
+                time.sleep(0.1)
+            helper.destroy_client(client)
+        while not navigator.follow_waypoints_client.wait_for_server(timeout_sec=0.2):
+            check_stop()
+            if time.monotonic() > wait_deadline:
+                raise TimeoutError("FollowWaypoints server unavailable")
         if cancelled[0]:
             raise RuntimeError("cancelled_by_operator")
 
         # Convert every WGS84 goal via /fromLL exactly like Wildboar's logged_waypoint_follower.py
         pose_goals: list[PoseStamped] = []
         for g in goals:
+            check_stop()
             req = FromLL.Request()
             req.ll_point.latitude = float(g["latitude"])
             req.ll_point.longitude = float(g["longitude"])
@@ -291,6 +361,7 @@ def execute_nav2_gps_mission(
             future = fromll_client.call_async(req)
             req_deadline = time.monotonic() + 5.0
             while not future.done():
+                check_stop()
                 rclpy.spin_once(helper, timeout_sec=0.05)
                 if time.monotonic() > req_deadline:
                     raise TimeoutError(f"/fromLL timed out on goal {g['goal_index']}")
@@ -313,6 +384,7 @@ def execute_nav2_gps_mission(
             map_goals_meta.append(
                 {
                     "goal_index": g["goal_index"],
+                    "source_indices": g["source_indices"],
                     "latitude": g["latitude"],
                     "longitude": g["longitude"],
                     "map_x": round(float(resp.map_point.x), 4),
@@ -322,7 +394,15 @@ def execute_nav2_gps_mission(
             )
 
         _emit("running", 0, "Following GPS waypoints via Nav2", map_goals_meta)
-        navigator.followWaypoints(pose_goals)
+        deadline = time.monotonic() + fromll_timeout_s
+        while not healthy():
+            check_stop()
+            if time.monotonic() > deadline:
+                raise TimeoutError("No fresh GNSS fix before dispatch")
+            rclpy.spin_once(helper, timeout_sec=0.05)
+        check_stop()
+        _dispatch(navigator, pose_goals)
+        active = True
 
         last_wp = 0
         last_emit = 0.0
@@ -330,31 +410,9 @@ def execute_nav2_gps_mission(
             rclpy.spin_once(helper, timeout_sec=0.05)
             for _ in range(10):
                 rclpy.spin_once(helper, timeout_sec=0.0)
-            if cancelled[0]:
-                navigator.cancelTask()
-                time.sleep(0.3)
-                summary.update(
-                    status="CANCELLED",
-                    reason="cancelled_by_operator",
-                    completed_goals=last_wp,
-                    elapsed_wall_s=round(time.monotonic() - start_wall, 3),
-                    goals_map=map_goals_meta,
-                    trace_wgs84=trace_wgs84,
-                )
-                _emit("cancelled", last_wp, "cancelled_by_operator", map_goals_meta)
-                return summary
-            if time.monotonic() - start_wall > timeout_s:
-                navigator.cancelTask()
-                summary.update(
-                    status="TIMEOUT",
-                    reason=f"Nav2 mission exceeded {timeout_s:.0f} s wall timeout at goal {last_wp}/{len(goals)}",
-                    completed_goals=last_wp,
-                    elapsed_wall_s=round(time.monotonic() - start_wall, 3),
-                    goals_map=map_goals_meta,
-                    trace_wgs84=trace_wgs84,
-                )
-                _emit("failed", last_wp, summary["reason"], map_goals_meta)
-                return summary
+            check_stop()
+            if not healthy():
+                raise RuntimeError("Invalid or stale GNSS during navigation")
             fb = navigator.getFeedback()
             if fb is not None and hasattr(fb, "current_waypoint"):
                 last_wp = int(fb.current_waypoint)
@@ -363,6 +421,7 @@ def execute_nav2_gps_mission(
                 _emit("running", last_wp, f"Executing GPS waypoint {last_wp + 1}/{len(goals)}", map_goals_meta)
                 last_emit = now
 
+        active = False
         # Drain final GNSS fix so trace reaches the terminal waypoint cleanly
         for _ in range(15):
             rclpy.spin_once(helper, timeout_sec=0.02)
@@ -371,6 +430,7 @@ def execute_nav2_gps_mission(
 
         res = navigator.getResult()
         if res == TaskResult.SUCCEEDED:
+            _check_waypoint_result(navigator)
             summary.update(
                 status="MISSION_COMPLETE",
                 reason="All GPS waypoints completed via Nav2 followWaypoints",
@@ -402,6 +462,16 @@ def execute_nav2_gps_mission(
             _emit("failed", last_wp, summary["reason"], map_goals_meta)
     except Exception as exc:
         status_out = "CANCELLED" if str(exc) == "cancelled_by_operator" else "FAILED"
+        if isinstance(exc, TimeoutError):
+            status_out = "TIMEOUT"
+        if active:
+            try:
+                confirmed = _cancel_confirmed(navigator, TaskResult.CANCELED)
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                status_out = "FAILED"
+                exc = RuntimeError(f"{exc}. Nav2 stop unconfirmed, check emergency stop")
         summary.update(
             status=status_out,
             reason=str(exc),
@@ -413,7 +483,6 @@ def execute_nav2_gps_mission(
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
-        _write_json_atomic(result_path, summary)
         try:
             helper.destroy_node()
         except Exception:
@@ -423,6 +492,7 @@ def execute_nav2_gps_mission(
         except Exception:
             pass
         rclpy.try_shutdown()
+        _write_json_atomic(result_path, summary)
     return summary
 
 

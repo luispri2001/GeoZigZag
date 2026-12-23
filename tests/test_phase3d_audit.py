@@ -1,0 +1,66 @@
+"""Offline regression checks. Never create ROS nodes."""
+
+from types import SimpleNamespace as NS
+import pytest
+import numpy as np
+from experiments.phase3d.audit import clearance
+from geozigzag.geometry import xy_to_ll
+from geozigzag import nav2_gps_executor as nav
+
+
+def test_sweep_between_samples_includes_stem_radius():
+    assert clearance(
+        np.array([[-1.0, 0.0], [1.0, 0.0]]), np.array([[0.0, 0.31]]), np.array([0.02])
+    )[0] == pytest.approx(-0.01)
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [(0, 0), (1, 0.1), (2, 0)],
+        [(0, 0), (0.01, 0), (0.01, 1)],
+        [(0, 0), (1, 0), (0.99, 0), (2, 0)],
+    ],
+)
+def test_keep_shallow_bends_and_short_corners(points):
+    raw = []
+    for x, y in points:
+        lat, lon = xy_to_ll(x, y, 42.6, -5.57)
+        raw.append(dict(latitude=lat, longitude=lon, yaw=0))
+    assert [g["source_indices"] for g in nav.prepare_nav2_gps_goals(raw)] == [
+        [i] for i in range(len(points))
+    ]
+
+
+def test_freshness_requires_both_clocks_and_valid_position():
+    from geozigzag.motion_health import fresh, valid_fix
+
+    assert fresh((10**9, 1.0), 1100000000, 1.2)
+    for stamp, now, wall in [
+        (0, 0, 1),
+        (10**9, 3 * 10**9, 1),
+        (10**9, 10**9, 4),
+        (3 * 10**9, 10**9, 1),
+    ]:
+        assert not fresh((stamp, 1.0), now, wall)
+    for status, lat in [(-1, 42.0), (0, 91.0), (0, float("nan"))]:
+        assert not valid_fix(NS(status=NS(status=status), latitude=lat, longitude=0.0))
+
+
+def test_rejection_and_partial_success():
+    with pytest.raises(RuntimeError, match="rejected"):
+        nav._dispatch(NS(followWaypoints=lambda poses: False), [1])
+    fake = NS(result_future=NS(result=lambda: NS(result=NS(missed_waypoints=[3]))))
+    with pytest.raises(RuntimeError, match="missed.*3"):
+        nav._check_waypoint_result(fake)
+
+
+def test_cancel_requires_terminal_state():
+    fake = NS(
+        cancelTask=lambda: None,
+        isTaskComplete=lambda: False,
+        getResult=lambda: "CANCELED",
+    )
+    assert not nav._cancel_confirmed(fake, "CANCELED", timeout_s=0)
+    fake.isTaskComplete = lambda: True
+    assert nav._cancel_confirmed(fake, "CANCELED")
