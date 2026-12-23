@@ -31,12 +31,12 @@ ODOM_TOPIC = "/wildboar_sim/odom"
 IMU_TOPIC = "/wildboar_sim/imu/data"
 BASE_FRAME = "base_link"
 
-YAW_TOL_RAD = 0.030
-POS_TOL_M = 0.020
-MIN_OMEGA_RAD_S = 0.16
-MAX_OMEGA_RAD_S = 0.65
-MIN_SPEED_MPS = 0.09
-MAX_SPEED_MPS = 0.25
+YAW_TOL_RAD = 0.035
+POS_TOL_M = 0.025
+MIN_OMEGA_RAD_S = 0.50
+MAX_OMEGA_RAD_S = 0.80
+MIN_SPEED_MPS = 0.14
+MAX_SPEED_MPS = 0.28
 
 
 def bounded_angular_cmd(err_rad: float, max_omega: float = MAX_OMEGA_RAD_S) -> float:
