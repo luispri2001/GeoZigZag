@@ -308,7 +308,24 @@ function setDownloadsEnabled(enabled) {
     }
   }
 }
+function isAutoReconActive() {
+  return appMode === "coverage" && acquisitionSource === "auto_recon";
+}
 function renderGenerateControl() {
+  if (isAutoReconActive()) {
+    const ar = window.GeoZigZagAutoRecon?.getState() || { hasGeometry: false, busy: false, reconRunning: false };
+    const btn = $("generateBtn");
+    const cancel = $("cancelGenerateBtn");
+    btn.disabled = ar.busy || ar.reconRunning || !ar.hasGeometry;
+    btn.classList.toggle("busy", ar.busy);
+    btn.textContent = ar.busy ? "Generating…" : "Generate GPS mission";
+    btn.title = !ar.hasGeometry
+      ? "Complete automatic field reconnaissance to enable GPS mission generation."
+      : "";
+    $("fitBtn").classList.remove("hidden");
+    cancel.classList.add("hidden");
+    return;
+  }
   const phase2 = window.GeoZigZagPhase2Workflow.getGenerationState();
   const manual = !isPhase2Active();
   const busy = manual ? manualGenerationBusy : phase2.busy;
@@ -331,6 +348,7 @@ function setGenerateBusy(isBusy) {
 }
 const surveyMapLayer = L.featureGroup();
 const surveyHighlightLayer = L.layerGroup();
+const autoReconMapLayer = L.featureGroup();
 const coverageMapLayers = [fieldLayer, resultLayer, markerLayer];
 const missionMapLayers = [missionLayer, resultLayer, manualObstacleLayer, publicSemanticLayer, terrainCostLayer];
 const manualMapLayers = [fieldLayer, resultLayer, missionLayer, publicSemanticLayer, manualObstacleLayer, terrainCostLayer, markerLayer];
@@ -630,12 +648,12 @@ function renderAcquisitionControls() {
   renderGenerateControl();
 }
 function applyCoverageSourceUi(source, { saveOutgoing = true } = {}) {
-  if (source !== "manual" && source !== "phase2") return;
+  if (source !== "manual" && source !== "phase2" && source !== "auto_recon") return;
   const previous = acquisitionSource;
   if (saveOutgoing) {
-    if (previous === "manual" && source === "phase2" && workspaceInitialized.coverage) {
+    if (previous === "manual" && source !== "manual" && workspaceInitialized.coverage) {
       saveWorkspaceSnapshot("coverage");
-    } else if (previous === "phase2" && source === "manual") {
+    } else if (previous === "phase2" && source !== "phase2") {
       if (!$("mapWorkspace").classList.contains("hidden")) {
         surveyMapView = {
           center: map.getCenter(),
@@ -644,28 +662,36 @@ function applyCoverageSourceUi(source, { saveOutgoing = true } = {}) {
         };
       }
       window.GeoZigZagSurvey.cancelAnchorPick();
+    } else if (previous === "auto_recon" && source !== "auto_recon") {
+      window.GeoZigZagAutoRecon?.onDeactivate();
+      setMapLayersActive([autoReconMapLayer], false);
     }
   }
   coverageSource = source;
-  planningState.setActiveSource(source);
+  planningState.setActiveSource(source === "phase2" ? "phase2" : "manual");
   acquisitionSource = source;
   const manual = source === "manual";
+  const autoRecon = source === "auto_recon";
+  const phase2 = source === "phase2";
   setPressed("manualSourceBtn", manual);
-  setPressed("surveyTab", !manual);
+  setPressed("autoReconTab", autoRecon);
+  setPressed("surveyTab", phase2);
   $("drawerToggle").classList.add("hidden");
   $("missionPanel").classList.add("hidden");
   $("mapRoutingPanel").classList.add("hidden");
   $("coveragePanel").classList.toggle("hidden", !manual);
+  $("autoReconPanel").classList.toggle("hidden", !autoRecon);
   for (const id of ["manualRouteStats", "manualDownloads", "manualExportNote", "manualRouteDetails"]) {
-    $(id).classList.toggle("hidden", !manual);
+    $(id).classList.toggle("hidden", phase2);
   }
   for (const id of ["surveyPanel", "surveyRouteStats", "surveyDownloads"]) {
-    $(id).classList.toggle("hidden", manual);
+    $(id).classList.toggle("hidden", !phase2);
   }
   setMapLayersActive([missionLayer, manualObstacleLayer, publicSemanticLayer, terrainCostLayer], false);
   if (manual) {
     window.GeoZigZagSurvey.cancelAnchorPick();
-    setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+    window.GeoZigZagAutoRecon?.onDeactivate();
+    setMapLayersActive([surveyMapLayer, surveyHighlightLayer, autoReconMapLayer], false);
     setMapLayersActive(coverageMapLayers, true);
     if (fieldMode === "rect") {
       map.off("click", onPolyClick);
@@ -689,11 +715,30 @@ function applyCoverageSourceUi(source, { saveOutgoing = true } = {}) {
     }
     updateLegend();
     renderAcquisitionControls();
+  } else if (autoRecon) {
+    if (isDrawingRect) cancelRectDraw(false);
+    map.off("click", onPolyClick);
+    map.off("dblclick", onPolyDblClick);
+    window.GeoZigZagSurvey.cancelAnchorPick();
+    setMapLayersActive([...manualMapLayers, surveyMapLayer, surveyHighlightLayer], false);
+    setMapLayersActive([autoReconMapLayer], true);
+    map.closePopup();
+    setDrawer(false);
+    workspaceInitialized.coverage = true;
+    $("metricWorkspace").classList.add("hidden");
+    $("mapWorkspace").classList.remove("hidden");
+    $("surveyBoundaryControls").classList.add("hidden");
+    $("surveyGeoStatus").classList.add("hidden");
+    window.GeoZigZagAutoRecon?.onActivate();
+    renderGenerateControl();
+    updateLegend();
+    requestAnimationFrame(() => map.invalidateSize({ animate: false }));
   } else {
     if (isDrawingRect) cancelRectDraw(false);
     map.off("click", onPolyClick);
     map.off("dblclick", onPolyDblClick);
-    setMapLayersActive(manualMapLayers, false);
+    window.GeoZigZagAutoRecon?.onDeactivate();
+    setMapLayersActive([...manualMapLayers, autoReconMapLayer], false);
     map.closePopup();
     setDrawer(false);
     workspaceInitialized.coverage = true;
@@ -3468,6 +3513,14 @@ function updateStats(points, measurement, label, rows, measurementLabel = "Dista
   $("statRows").textContent = String(rows);
 }
 function fitMap() {
+  if (isAutoReconActive()) {
+    const bounds = autoReconMapLayer.getBounds();
+    if (map.hasLayer(autoReconMapLayer) && bounds.isValid()) {
+      map.invalidateSize(false);
+      map.fitBounds(bounds.pad(.22), { animate: false, maxZoom: 21 });
+    }
+    return;
+  }
   if (isPhase2Active()) {
     const bounds = surveyMapLayer.getBounds();
     if (map.hasLayer(surveyMapLayer) && bounds.isValid()) {
@@ -3526,6 +3579,7 @@ function updateDownloads() {
   setDownloadsEnabled(currentWaypoints.length > 0 && !routeDirty);
 }
 async function generate() {
+  if (isAutoReconActive()) return window.GeoZigZagAutoRecon.generateMission();
   if (isPhase2Active()) return window.GeoZigZagPhase2Workflow.generateMission();
 
   const startedMode = appMode;
@@ -3606,6 +3660,9 @@ function setMode(mode) {
         }
         window.GeoZigZagSurvey.cancelAnchorPick();
         setMapLayersActive([surveyMapLayer, surveyHighlightLayer], false);
+      } else if (acquisitionSource === "auto_recon") {
+        window.GeoZigZagAutoRecon?.onDeactivate();
+        setMapLayersActive([autoReconMapLayer], false);
       } else {
         saveWorkspaceSnapshot("coverage");
       }
@@ -3628,13 +3685,14 @@ function setMode(mode) {
   if (mode === "mission") {
     acquisitionSource = "manual";
     planningState.setActiveSource("manual");
-    for (const id of ["coveragePanel", "surveyPanel", "surveyBoundaryControls", "surveyRouteStats", "surveyDownloads", "surveyGeoStatus", "metricWorkspace"]) {
+    window.GeoZigZagAutoRecon?.onDeactivate();
+    for (const id of ["coveragePanel", "autoReconPanel", "surveyPanel", "surveyBoundaryControls", "surveyRouteStats", "surveyDownloads", "surveyGeoStatus", "metricWorkspace"]) {
       $(id).classList.add("hidden");
     }
     for (const id of ["mapWorkspace", "missionPanel", "manualRouteStats", "manualDownloads", "manualExportNote", "manualRouteDetails"]) {
       $(id).classList.remove("hidden");
     }
-    setMapLayersActive([fieldLayer, markerLayer, surveyMapLayer, surveyHighlightLayer], false);
+    setMapLayersActive([fieldLayer, markerLayer, surveyMapLayer, surveyHighlightLayer, autoReconMapLayer], false);
     setMapLayersActive(missionMapLayers, true);
     updateVisibleMissionSettings();
     syncMissionDrawer();
@@ -3848,6 +3906,7 @@ function bindEvents() {
   $("coverageTab").addEventListener("click", () => setMode("coverage"));
   $("missionTab").addEventListener("click", () => setMode("mission"));
   $("surveyTab").addEventListener("click", () => setAcquisitionSource("phase2"));
+  $("autoReconTab").addEventListener("click", () => setAcquisitionSource("auto_recon"));
   $("manualSourceBtn").addEventListener("click", () => setAcquisitionSource("manual"));
   window.addEventListener("geozigzag:phase2state", () => {
     if (isPhase2Active()) renderAcquisitionControls();
@@ -4128,10 +4187,54 @@ function init() {
   updateLiveStats();
   updateDownloads();
   setInitialReadyState();
+  if (window.GeoZigZagAutoRecon) {
+    window.GeoZigZagAutoRecon.init({
+      layer: autoReconMapLayer,
+      fitBounds(bounds) {
+        if (bounds && bounds.isValid()) {
+          map.invalidateSize(false);
+          map.fitBounds(bounds.pad(0.22), { animate: false, maxZoom: 21 });
+        }
+      },
+      applyMission(mission) {
+        const cov = mission?.coverage;
+        if (!cov || !Array.isArray(cov.waypoints)) return;
+        currentWaypoints = cov.waypoints.slice();
+        currentPlan = mission;
+        routeDirty = false;
+        updateStats(
+          cov.waypoints.length,
+          Number(cov.distance_m || 0),
+          "Aisles",
+          cov.rows,
+          "Distance"
+        );
+        const pitches = (mission.geometry?.pitches_m || []).map(p => `${Number(p).toFixed(2)} m`).join(", ");
+        setRunState("ok", "GPS mission ready", `${cov.rows} aisles · ${cov.waypoints.length} WGS84 waypoints`);
+        setStatus(`WGS84 GPS mission generated from automatic reconnaissance (spacings: ${pitches}).`, "ok");
+        setRouteDetails([
+          `Coordinate system: WGS84 (${cov.waypoints.length} waypoints via original GeoZigZag planner)`,
+          `Reconstructed crop rows: ${mission.geometry?.total_rows ?? "?"}; variable spacings: ${pitches}`,
+          `Minimum crop wall clearance: ${cov.metrics?.minimum_wall_clearance_m != null ? `${(cov.metrics.minimum_wall_clearance_m * 100).toFixed(1)} cm` : "—"}`,
+          `Start corner: ${mission.start_corner} · kinematics: ${cov.robot?.kind || "skid_steer"}`,
+        ]);
+        updateDownloads();
+      },
+      onStateChange() {
+        if (isAutoReconActive()) renderGenerateControl();
+      },
+      onError(message) {
+        setRunState("err", "GPS mission error", message);
+        setStatus(message, "err");
+      },
+    });
+  }
   if (params.get("mode") === "coverage" || params.get("mode") === "survey") {
     setMode("coverage");
     if (params.get("mode") === "survey" || params.get("source") === "phase2") {
       setAcquisitionSource("phase2");
+    } else if (params.get("source") === "auto_recon") {
+      setAcquisitionSource("auto_recon");
     }
   } else {
     setMode("mission");

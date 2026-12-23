@@ -605,7 +605,120 @@ button.primary.busy::before { content: ""; width: 14px; height: 14px; border-rad
   margin-bottom: 10px;
   border-bottom: 1px solid var(--line);
 }
-.acquisition-source .mode-tabs { margin: 0; }
+.acquisition-source .mode-tabs {
+  margin: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.acquisition-source .mode-tabs .mtab {
+  padding: 7px 5px;
+  font-size: .74rem;
+  line-height: 1.2;
+  white-space: normal;
+  word-break: break-word;
+}
+.ar-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.ar-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: .72rem;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink);
+}
+.ar-pill.ok {
+  border-color: #86efac;
+  background: #dcfce7;
+  color: #166534;
+}
+.ar-pill.warn {
+  border-color: #fde68a;
+  background: #fef3c7;
+  color: #92400e;
+}
+.ar-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  margin: 6px 0;
+}
+.ar-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--field);
+  transition: width .25s ease;
+}
+.ar-progress-bar.exec {
+  background: #2563eb;
+}
+.ar-aisles-table {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+.ar-aisle-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--soft);
+}
+.ar-aisle-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .80rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.ar-aisle-check input[type="checkbox"] {
+  width: auto;
+  min-height: 0;
+  padding: 0;
+}
+.ar-aisle-pitch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ar-aisle-pitch input.ar-pitch-input {
+  width: 72px;
+  min-height: 30px;
+  padding: 4px 6px;
+  font-size: .82rem;
+}
+.ar-aisle-meta {
+  font-size: .72rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .studio-header #geoModeTabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .studio-header #geoModeTabs .tab { font-size: .82rem; }
 .survey-workflow { display: grid; gap: 10px; padding: 2px 0 16px; }
