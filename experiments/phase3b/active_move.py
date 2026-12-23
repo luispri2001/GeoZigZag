@@ -131,17 +131,29 @@ def execute_move(
 
         if abs(delta_rad) > 0.015:
             target_yaw = _wrap(start_yaw + delta_rad)
+            last_prog_ns = start_sim_ns
+            last_prog_yaw = start_yaw
+            nudge_until_ns = 0
             while True:
                 rclpy.spin_once(node, timeout_sec=0.03)
+                now_ns = node.get_clock().now().nanoseconds
                 err = _wrap(target_yaw - last_imu_yaw)
                 if abs(err) <= YAW_TOL_RAD:
                     break
-                sim_elapsed = (node.get_clock().now().nanoseconds - start_sim_ns) * 1e-9
+                if abs(_wrap(last_imu_yaw - last_prog_yaw)) >= 0.04:
+                    last_prog_ns = now_ns
+                    last_prog_yaw = last_imu_yaw
+                elif (now_ns - last_prog_ns) > 2_500_000_000 and now_ns >= nudge_until_ns:
+                    # Break 4-wheel high-center stall on convex terrain ridges via a brief low-speed arc.
+                    nudge_until_ns = now_ns + 700_000_000
+                    last_prog_ns = now_ns
+                sim_elapsed = (now_ns - start_sim_ns) * 1e-9
                 if sim_elapsed > timeout_s or time.monotonic() > wall_end + 15.0:
                     raise TimeoutError(
                         f"Headland rotate timed out with residual {math.degrees(err):.2f} deg"
                     )
-                _publish(0.0, bounded_angular_cmd(err))
+                lin_cmd = 0.08 if now_ns < nudge_until_ns else 0.0
+                _publish(lin_cmd, bounded_angular_cmd(err))
         elif step_m > 0.0:
             travel_s = 0.0
             tracking = True
