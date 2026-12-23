@@ -1,0 +1,26 @@
+{
+  "scenario": "real_measured_rep",
+  "classification": "representative_synthetic_scenario_grounded_in_measured_layout",
+  "disclaimer": "Representative scenario inspired by real experimental row layout measurements; NOT an exact digital twin or replica of the physical plot.",
+  "measured_parameters": {
+    "rows": {"value": 4, "source": "real experimental field measurement"},
+    "length_m": {"value": 7.0, "source": "real experimental field measurement (~7 m)"},
+    "pitches_m": {
+      "value": [1.0, 1.02, 1.47],
+      "source": "real experimental field measurement (standard 1.00-1.02 m aisles plus one irregular ~1.47 m aisle)"
+    }
+  },
+  "estimated_or_synthetic_parameters": {
+    "stage": {"value": "V6", "basis": "synthetic growth stage hypothesis from maize.py"},
+    "seed": {"value": 701, "basis": "reproducible PRNG seed"},
+    "in_row_m": {"value": 0.22, "basis": "estimated agronomic in-row plant spacing"},
+    "heading_deg": {"value": 22.0, "basis": "synthetic non-cardinal field azimuth for heading-generalization test"},
+    "headland_m": {"value": [3.0, 3.0], "basis": "synthetic simulation headland allowance"},
+    "side_m": {"value": 2.5, "basis": "synthetic lateral buffer outside outer rows"},
+    "missing_fraction": {"value": 0.08, "basis": "synthetic emergence omission rate"},
+    "jitter_m": {"value": 0.025, "basis": "synthetic per-plant placement scatter"},
+    "drift_m": {"value": 0.02, "basis": "synthetic low-frequency row curvature"},
+    "variation": {"value": 0.16, "basis": "synthetic plant-to-plant morphological variability"},
+    "scatter_deg": {"value": 16.0, "basis": "synthetic leaf azimuth scatter"}
+  }
+}

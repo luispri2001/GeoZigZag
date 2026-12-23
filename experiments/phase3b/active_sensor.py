@@ -16,14 +16,16 @@ import time
 from typing import Any
 
 import numpy as np
+from pyproj import Geod
 import rclpy
 from geometry_msgs.msg import Quaternion
 from nav_msgs.msg import Odometry
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image, Imu
+from sensor_msgs.msg import CameraInfo, Image, Imu, NavSatFix
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
@@ -33,7 +35,9 @@ RGB_INFO_TOPIC = "/wildboar_sim/camera/rgb/camera_info"
 DEPTH_INFO_TOPIC = "/wildboar_sim/camera/depth/camera_info"
 ODOM_TOPIC = "/wildboar_sim/odom"
 IMU_TOPIC = "/wildboar_sim/imu/data"
+GNSS_TOPIC = "/wildboar_sim/gnss/fix"
 BASE_FRAME = "base_link"
+GEOD = Geod(ellps="WGS84")
 MAX_SYNC_NS = 40_000_000
 MAX_POSE_AGE_NS = 200_000_000
 MAX_SENSOR_AGE_NS = 500_000_000
@@ -171,7 +175,10 @@ class Sensor(Node):
     """
 
     def __init__(self, output_dir: str | Path) -> None:
-        super().__init__("phase3b_active_sensor")
+        super().__init__(
+            "phase3b_active_sensor",
+            parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
+        )
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._rgb: deque[tuple[int, float, Image]] = deque(maxlen=12)
@@ -180,6 +187,7 @@ class Sensor(Node):
         self._depth_info: deque[tuple[int, float, CameraInfo]] = deque(maxlen=12)
         self._odom: deque[tuple[int, float, Odometry]] = deque(maxlen=512)
         self._imu: deque[tuple[int, float, Imu]] = deque(maxlen=512)
+        self._gnss: deque[tuple[int, float, NavSatFix]] = deque(maxlen=256)
         self._pose_history: deque[tuple[int, float, float, float]] = deque(maxlen=50000)
         self._prev_odom_state: tuple[int, float, float, float] | None = None
         self._odom_imu_offset: float | None = None
@@ -188,6 +196,8 @@ class Sensor(Node):
         self._int_yaw = 0.0
         self._last_observation_ns = -1
         self._origin_pose: tuple[float, float, float] | None = None
+        self._gnss_origin_ll: tuple[float, float] | None = None
+        self._gnss_lever: np.ndarray | None = None
         self._imu_mount: np.ndarray | None = None
         self._tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=False)
@@ -198,6 +208,7 @@ class Sensor(Node):
             (CameraInfo, DEPTH_INFO_TOPIC, self._on_depth_info),
             (Odometry, ODOM_TOPIC, self._on_odom),
             (Imu, IMU_TOPIC, self._on_imu),
+            (NavSatFix, GNSS_TOPIC, self._on_gnss),
         ):
             self.create_subscription(message_type, topic, callback, qos_profile_sensor_data)
 
@@ -251,6 +262,10 @@ class Sensor(Node):
     def _on_imu(self, message: Imu) -> None:
         self._append(self._imu, message)
 
+    def _on_gnss(self, message: NavSatFix) -> None:
+        if message.status.status >= 0 and math.isfinite(message.latitude) and math.isfinite(message.longitude):
+            self._append(self._gnss, message)
+
     @staticmethod
     def _nearest_before(items: deque, stamp_ns: int) -> tuple[int, float, Any] | None:
         candidates = [item for item in items if item[0] <= stamp_ns]
@@ -258,6 +273,8 @@ class Sensor(Node):
 
     def _select_bundle(self) -> tuple[Any, Any, Any, Any, Any, Any] | None:
         now_ns = self.get_clock().now().nanoseconds
+        if now_ns <= 0:
+            return None
         for rgb_ns, rgb_wall, rgb in reversed(self._rgb):
             if rgb_ns <= self._last_observation_ns or now_ns - rgb_ns > MAX_SENSOR_AGE_NS:
                 continue
@@ -277,7 +294,7 @@ class Sensor(Node):
             imu = self._nearest_before(self._imu, odom[0])
             if not imu or target_ns - odom[0] > MAX_POSE_AGE_NS or odom[0] - imu[0] > MAX_POSE_AGE_NS:
                 continue
-            if any(time.monotonic() - item[1] > 1.0 for item in (rgb_info, depth_info, odom, imu)):
+            if any(time.monotonic() - item[1] > 2.5 for item in (rgb_info, depth_info, odom, imu)):
                 continue
             odom_msg = odom[2]
             twist = odom_msg.twist.twist
@@ -300,6 +317,46 @@ class Sensor(Node):
         # orientation is world<-imu; static TF is base<-imu. Convert to
         # world<-base exactly as the Phase 2.8 causal estimator does.
         return _yaw(_quat_matrix(imu.orientation) @ self._imu_mount.T)
+
+    def _gnss_imu_global_pose(self, target_ns: int, imu_msg: Imu) -> tuple[float, float, float] | None:
+        """Stationary GNSS+IMU base_link pose in local ENU (eliminates skid-steer turn creep)."""
+        if self._imu_mount is None:
+            return None
+        recent = [
+            item for item in self._gnss
+            if 0 <= target_ns - item[0] <= 500_000_000
+        ]
+        if not recent or target_ns - recent[-1][0] > 250_000_000:
+            return None
+        # Average up to 5 recent stationary fixes (robot is stationary during observe()).
+        selected = recent[-5:]
+        frame_id = selected[-1][2].header.frame_id
+        if self._gnss_lever is None and frame_id:
+            try:
+                tr = self._tf_buffer.lookup_transform(
+                    BASE_FRAME, frame_id, Time(), timeout=Duration(seconds=0.3),
+                ).transform.translation
+                self._gnss_lever = np.asarray((float(tr.x), float(tr.y), float(tr.z)), dtype=np.float64)
+            except TransformException:
+                return None
+        if self._gnss_lever is None:
+            return None
+        if self._gnss_origin_ll is None:
+            self._gnss_origin_ll = (float(selected[-1][2].latitude), float(selected[-1][2].longitude))
+        lat0, lon0 = self._gnss_origin_ll
+        world_from_base = _quat_matrix(imu_msg.orientation) @ self._imu_mount.T
+        lever_enu = world_from_base @ self._gnss_lever
+        enus = []
+        for _, _, fix in selected:
+            az, _, dist = GEOD.inv(lon0, lat0, float(fix.longitude), float(fix.latitude))
+            az_rad = math.radians(az)
+            enus.append((
+                dist * math.sin(az_rad) - float(lever_enu[0]),
+                dist * math.cos(az_rad) - float(lever_enu[1]),
+            ))
+        e_med = float(np.median([p[0] for p in enus]))
+        n_med = float(np.median([p[1] for p in enus]))
+        return e_med, n_med, _yaw(world_from_base)
 
     def _causal_global_pose(self, target_ns: int) -> tuple[float, float, float]:
         if self._pose_history:
@@ -355,7 +412,13 @@ class Sensor(Node):
             self._ensure_imu_mount(imu_item[2].header.frame_id)
         except TransformException as exc:
             raise RuntimeError(f"exact sensor/base TF unavailable at exposure: {exc}") from exc
-        global_pose = self._causal_global_pose(target_ns)
+        gnss_pose = self._gnss_imu_global_pose(target_ns, imu_item[2])
+        if gnss_pose is not None:
+            global_pose = gnss_pose
+            pose_source = "gnss_imu"
+        else:
+            global_pose = self._causal_global_pose(target_ns)
+            pose_source = "wheel_imu"
         if self._origin_pose is None:
             self._origin_pose = global_pose
         ox, oy, oyaw = self._origin_pose
@@ -402,8 +465,10 @@ class Sensor(Node):
             stride=np.asarray(STRIDE, dtype=np.int32),
             points_frame=np.asarray("first_observation_base_link_FLU_ground_relative"),
             local_frame=np.asarray("current_base_link_FLU_ground_relative"),
+            pose_source=np.asarray(pose_source),
         )
         self._last_observation_ns = target_ns
         return {"points": points.astype(np.float32), "pose": np.asarray((pose_x, pose_y, pose_yaw), dtype=np.float64),
-                "local": local.astype(np.float32), "stamp_s": float(stamp_s), "archive": archive}
+                "local": local.astype(np.float32), "stamp_s": float(stamp_s), "archive": archive,
+                "pose_source": pose_source}
 

@@ -138,10 +138,10 @@ def move(sensor, out, seq, delta, step, deadline):
             dict(type="rotate_to", yaw_deg=math.degrees(delta), speed_rad_s=0.60, timeout_s=16.0)
         )
     if step:
-        if actions or not 0 < step <= 0.80:
+        if actions or not 0 < step <= 0.85:
             raise ValueError("Translation requires a fresh forward check")
         actions.append(
-            dict(type="drive_distance", distance_m=step, speed_mps=0.22, timeout_s=12.0)
+            dict(type="drive_distance", distance_m=step, speed_mps=0.25, timeout_s=12.0)
         )
     actions.append(dict(type="observe", label="settle", duration_s=0.45))
     profile = out / f"move_{seq:02}.yaml"
@@ -203,9 +203,9 @@ def _choose_initial_side(q_now, offsets, edge_cov):
 def run(
     out,
     *,
-    max_views=40,
-    max_travel=11.0,
-    max_elapsed=240.0,
+    max_views=44,
+    max_travel=13.0,
+    max_elapsed=300.0,
     ground_z_tol_m=0.075,
     min_observable_x_m=0.52,
     fov_half_tan=0.78,
@@ -240,6 +240,7 @@ def run(
     crop_view_qs: list[float] = []
     heading = 0.0
     last_step = 0.0
+    confirm_turns = 0
     try:
         while not limits(
             len(views), travel, time.monotonic() - start,
@@ -285,6 +286,7 @@ def run(
                 view=len(views),
                 stamp_s=v["stamp_s"],
                 pose=list(v["pose"]),
+                pose_source=v.get("pose_source", "unknown"),
                 q_m=round(q_now, 4),
                 travel_m=round(travel, 4),
                 crop_views=len(fit_views),
@@ -351,9 +353,19 @@ def run(
                                             missing_side = 1 if q_now < offsets[idx] else -1
                                             break
                                 if missing_side is None or travel >= max_travel - 0.4:
-                                    report["reason"] = "edges_verified_without_full_readiness"
-                                    break
-                                sweep_dir = missing_side
+                                    if (
+                                        current.get("reliable")
+                                        and not evidence["stable"]
+                                        and confirm_turns < 1
+                                    ):
+                                        confirm_turns += 1
+                                        target = math.remainder(heading + math.radians(18.0), math.tau)
+                                        turning_to_crop = True
+                                    else:
+                                        report["reason"] = "edges_verified_without_full_readiness"
+                                        break
+                                else:
+                                    sweep_dir = missing_side
                         elif len(remaining) == 2:
                             sweep_dir = _choose_initial_side(q_now, offsets, edge_cov)
                         else:
@@ -366,11 +378,11 @@ def run(
                         else:
                             target = yaw
                             # Longer stride while transiting back across already-observed headland.
-                            next_q_est = q_now + sweep_dir * 0.65
+                            next_q_est = q_now + sweep_dir * 0.75
                             in_visited = bool(crop_view_qs) and (
                                 min(crop_view_qs) + 0.15 <= next_q_est <= max(crop_view_qs) - 0.15
                             )
-                            desired_steps = (0.75, 0.45) if in_visited else (0.65, 0.35)
+                            desired_steps = (0.85, 0.50) if in_visited else (0.75, 0.40)
                             chosen_step = 0.0
                             gate = None
                             for cand in desired_steps:

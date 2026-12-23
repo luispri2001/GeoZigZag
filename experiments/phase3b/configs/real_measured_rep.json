@@ -1,0 +1,16 @@
+{
+  "stage": "V6",
+  "seed": 701,
+  "rows": 4,
+  "length_m": 7.0,
+  "pitches_m": [1.0, 1.02, 1.47],
+  "in_row_m": 0.22,
+  "heading_deg": 22.0,
+  "headland_m": [3.0, 3.0],
+  "side_m": 2.5,
+  "missing_fraction": 0.08,
+  "jitter_m": 0.025,
+  "drift_m": 0.02,
+  "variation": 0.16,
+  "scatter_deg": 16.0
+}
