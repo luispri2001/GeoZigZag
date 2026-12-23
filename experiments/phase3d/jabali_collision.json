@@ -82,19 +82,5 @@
     "package://wildboar_description/meshes/bearing_support_bogie.stl": "499f84aa1a000d23beb18858fc1ae40b5e281fb157656d63234a5e72d0ad0f39",
     "package://wildboar_description/meshes/bearing.stl": "66ca6cb421988e98c1d0cbafbbacfdef69eb01a48b183756cbecc995b9461665",
     "package://wildboar_description/meshes/balancer.stl": "fe547b4808273420e2974159f5b49a37e57a9f355674005288a4caa9deb5aac7"
-  },
-  "archived": {
-    "E03_irreg3_v6_t0": {
-      "min_gap_m": 0.14504067835091095,
-      "stamp_ns": 104903000000,
-      "plant": "plant_r001_p0024",
-      "max_gap_ms": 5.0
-    },
-    "E10_unseen_5row_irreg": {
-      "min_gap_m": 0.12429243038759719,
-      "stamp_ns": 170104000000,
-      "plant": "plant_r002_p0001",
-      "max_gap_ms": 5.0
-    }
   }
 }

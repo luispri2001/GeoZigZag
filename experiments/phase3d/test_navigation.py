@@ -291,3 +291,21 @@ def test_capture_command_is_isolated_and_snapshots_plan(tmp_path, monkeypatch):
         json.loads((tmp_path / "navigation/capture.json").read_text())["min_spacing_m"]
         == 3.5
     )
+
+
+def test_offline_boundary_only_contains_model():
+    import json
+    from pathlib import Path
+
+    data = json.loads(Path(__file__).with_name("jabali_collision.json").read_text())
+    assert set(data) == {
+        "frame",
+        "xy",
+        "extent_m",
+        "collisions",
+        "parked",
+        "urdf_sha256",
+        "mesh_sha256",
+    }
+    assert data["frame"] == "base_link" and data["collisions"] == 46
+    assert np.ptp(data["xy"], axis=0) == pytest.approx(data["extent_m"])

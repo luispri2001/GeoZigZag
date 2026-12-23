@@ -1,0 +1,14 @@
+{
+  "E03_irreg3_v6_t0": {
+    "min_gap_m": 0.14504067835091095,
+    "stamp_ns": 104903000000,
+    "plant": "plant_r001_p0024",
+    "max_gap_ms": 5.0
+  },
+  "E10_unseen_5row_irreg": {
+    "min_gap_m": 0.12429243038759719,
+    "stamp_ns": 170104000000,
+    "plant": "plant_r002_p0001",
+    "max_gap_ms": 5.0
+  }
+}
