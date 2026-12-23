@@ -221,12 +221,18 @@ def run_phase3d_scenario(
             raise RuntimeError("GeoZigZag Studio server failed to start")
         rec["stages"]["studio_server"] = "ONLINE"
 
-        # 3. Connect robot via Studio API
-        robot_status = _api_json(
-            f"{base_url}/api/auto-recon/robot/connect",
-            method="POST",
-            body={"robot_ns": "/wildboar_sim", "ros_domain_id": 221, "use_sim_time": True},
-        )
+        # 3. Connect robot via Studio API (wait up to 20 s for cold-start Gazebo DDS discovery)
+        robot_status: dict[str, Any] = {}
+        conn_deadline = time.monotonic() + 20.0
+        while time.monotonic() < conn_deadline:
+            robot_status = _api_json(
+                f"{base_url}/api/auto-recon/robot/connect",
+                method="POST",
+                body={"robot_ns": "/wildboar_sim", "ros_domain_id": 221, "use_sim_time": True},
+            )
+            if robot_status.get("connected") and (robot_status.get("sensors") or {}).get("gnss_fix"):
+                break
+            time.sleep(2.0)
         rec["robot_connect_pre_nav2"] = robot_status
         if not robot_status.get("connected"):
             raise RuntimeError(f"Robot sensors not ready: {robot_status.get('message')}")
