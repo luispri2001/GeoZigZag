@@ -106,3 +106,19 @@ slot variation for shared rows. Median wall time and median peak RSS from
 
 These runs establish generation cost at fixed stage. They do not measure sensor
 throughput at the larger sizes. Generated meshes remain outside Git.
+
+## 3B.2 · Synthetic terrain and dynamics (`T0`–`T4`)
+
+Terrain mesh generation (`eb51418`, `terrain.py`) and isolated empty-track dynamics calibration (`d661358`, `track.py`, `terrain_drive.py`, `terrain_score.py`, `terrain_gallery.py`) were executed across all five synthetic terrain levels on `/media/robotica/2TB/geozigzag_phase3b_runs/track03` (17° empty dynamics fixture, 2 m commanded drive, offline scoring only; see [TERRAIN_SOURCES.md](TERRAIN_SOURCES.md)).
+
+| Level | Terrain parameters (`soil02`, `0.045 m` grid, `469,336` tris) | Duration (s) | Horiz. disp. (m) | Base `z` range (mm) | Max roll / RMS (°) | Max pitch (°) | Apparent wheel slip (%) | Non-wheel ground contacts | Wheel-ground rows |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `T0` | Flat control, `μ = 0.85 / 0.75` | 26.82 | 1.963 | 0.1 | 0.009 / 0.003 | 0.021 | +1.65 | 0 | 124,450 |
+| `T1` | Periodic microrelief, `0%` grade | 27.11 | 1.964 | 1.6 | 0.499 / 0.233 | 0.824 | +1.12 | 0 | 74,538 |
+| `T2` | `0.10 m` cosine ridges, `0%` grade | 26.64 | 1.939 | 0.5 | 1.686 / 1.099 | 0.163 | +2.82 | 0 | 72,111 |
+| `T3` | `0.10 m` cosine ridges, `1%` longitudinal grade | 26.45 | 1.933 | 19.4 | 4.080 / 2.837 | 1.155 | +2.70 | 0 | 63,218 |
+| `T4` | `0.10 m` ridges, `1%` grade, low friction `μ = 0.50 / 0.38` | 26.57 | 1.926 | 26.5 | 2.530 / 2.203 | 2.588 | +3.42 | 0 | 86,127 |
+
+- All five levels completed cleanly (`drive=0, launch=0, display=0`) with zero chassis/belly ground contacts, verified RGB8 (`640×480`) and registered depth (`32FC1`) frames, and monotonic progression in body attitude and apparent wheel slip (`1.65% -> 3.42%`).
+- Visual gallery and attitude/elevation plots: `/media/robotica/2TB/geozigzag_phase3b_runs/terrain_gallery01/index.html` (`terrain_dynamics.png`, `t0..t4_rgb.png`, `t0..t4_depth.png`, `depth_summary.json`).
+- **Scope note:** Apparent slip is a synthetic path-vs-wheel-arc proxy (`1 - GT_path / mean_wheel_arc`), not a calibrated field soil slip model; block 3B.2 is closed and verified for integration with full agricultural scenes.
