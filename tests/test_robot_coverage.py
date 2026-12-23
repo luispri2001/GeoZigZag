@@ -558,3 +558,86 @@ class RobotCoverageTests(unittest.TestCase):
                 self.assertEqual(rows[i]["latitude"], rows[i - 1]["latitude"])
                 self.assertEqual(rows[i]["longitude"], rows[i - 1]["longitude"])
         self.assertEqual(len(geojson["features"]), len(rows) + 1)
+
+    def test_lane_anchors_plan_variable_irregular_aisles_with_crop_walls(self):
+        # Representative real-measured field: 4 crop rows at [0.0, 1.00, 2.02, 3.49] m
+        # -> 3 aisles at midpoints [0.50, 1.51, 2.755] m -> inter-aisle spacings [1.01, 1.245] m.
+        origin = (42.5987, -5.5671)
+        row_qs = [0.0, 1.00, 2.02, 3.49]
+        aisle_qs = [(a + b) / 2.0 for a, b in zip(row_qs, row_qs[1:])]
+        clearance_m = 0.30
+        headland_m = 1.15
+        pad = clearance_m + headland_m
+        field = [
+            xy_to_ll(q, s, *origin)
+            for q, s in [
+                (-pad - 0.5, -0.55 - pad),
+                (3.49 + pad + 0.5, -0.55 - pad),
+                (3.49 + pad + 0.5, 7.55 + pad),
+                (-pad - 0.5, 7.55 + pad),
+            ]
+        ]
+        crop_walls = [
+            [xy_to_ll(q, 0.0, *origin), xy_to_ll(q, 7.0, *origin)]
+            for q in row_qs
+        ]
+        lane_anchors = [xy_to_ll(q, 3.5, *origin) for q in aisle_qs]
+        result = coverage_request(
+            {
+                "vertices": field,
+                "row_spacing_m": 1.02,
+                "point_spacing_m": 0.5,
+                "row_direction_deg": 0.0,
+                "start_corner": "sw",
+                "robot": {
+                    "kind": "skid_steer",
+                    "clearance_m": clearance_m,
+                    "headland_m": headland_m,
+                },
+                "lane_anchors": lane_anchors,
+                "crop_walls": crop_walls,
+            }
+        )
+        self.assertEqual(result["rows"], 3)
+        offsets = row_offsets(result, 0.0)
+        self.assertEqual(len(offsets), 3)
+        self.assertAlmostEqual(offsets[1] - offsets[0], 1.01, places=3)
+        self.assertAlmostEqual(offsets[2] - offsets[1], 1.245, places=3)
+        self.assertEqual(len(result["metrics"]["lane_spacings_m"]), 2)
+        self.assertAlmostEqual(result["metrics"]["lane_spacings_m"][0], 1.01, places=3)
+        self.assertAlmostEqual(result["metrics"]["lane_spacings_m"][1], 1.245, places=3)
+        self.assertGreaterEqual(result["metrics"]["minimum_wall_clearance_m"], 0.49)
+        self.assertEqual(result["metrics"]["crop_wall_count"], 4)
+
+    def test_lane_anchors_validation_and_mutual_exclusivity(self):
+        anchor_a = xy_to_ll(10, 30, 42, -5)
+        anchor_b = xy_to_ll(14, 30, 42, -5)
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            generate_robot_coverage(
+                self.field,
+                row_anchor=anchor_a,
+                lane_anchors=[anchor_a, anchor_b],
+                robot=RobotProfile(headland_m=2),
+            )
+        with self.assertRaisesRegex(ValueError, "separated by at least"):
+            generate_robot_coverage(
+                self.field,
+                row_direction_deg=0,
+                lane_anchors=[anchor_a, xy_to_ll(10.01, 30, 42, -5)],
+                robot=RobotProfile(headland_m=2),
+            )
+        with self.assertRaisesRegex(ValueError, "working area"):
+            generate_robot_coverage(
+                self.field,
+                row_direction_deg=0,
+                lane_anchors=[xy_to_ll(100, 100, 42, -5)],
+                robot=RobotProfile(headland_m=2),
+            )
+        with self.assertRaisesRegex(ValueError, "intersects crop wall"):
+            generate_robot_coverage(
+                self.field,
+                row_direction_deg=0,
+                lane_anchors=[anchor_a],
+                crop_walls=[[xy_to_ll(10.05, 10, 42, -5), xy_to_ll(10.05, 50, 42, -5)]],
+                robot=RobotProfile(clearance_m=0.5, headland_m=2),
+            )
