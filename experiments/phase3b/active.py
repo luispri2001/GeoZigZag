@@ -123,58 +123,37 @@ def coverage(views, current, previous, *, ground_z_tol_m=0.025, require_bilatera
 
 
 def move(sensor, out, seq, delta, step, deadline):
-    """One relative correction using the existing simulated observation runner."""
+    """One relative correction using the isolated Phase 3B headland mover."""
     import rclpy
-    import yaml
     from .terrain_drive import _validate_simulation_environment, _stop_process
 
     _validate_simulation_environment()
     cmd = "/wildboar_sim/cmd_vel"
     if sensor.count_publishers(cmd) != 0 or sensor.count_subscribers(cmd) != 1:
         raise RuntimeError("Unexpected simulated command endpoints")
-    actions = []
-    if abs(delta) > 0.015:
-        actions.append(
-            dict(type="rotate_to", yaw_deg=math.degrees(delta), speed_rad_s=0.60, timeout_s=16.0)
-        )
-    if step:
-        if actions or not 0 < step <= 0.85:
-            raise ValueError("Translation requires a fresh forward check")
-        actions.append(
-            dict(type="drive_distance", distance_m=step, speed_mps=0.25, timeout_s=12.0)
-        )
-    actions.append(dict(type="observe", label="settle", duration_s=0.45))
-    profile = out / f"move_{seq:02}.yaml"
-    profile.write_text(
-        yaml.safe_dump(
-            dict(name="headland", initial_pose=dict(x_m=0.0, y_m=0.0, yaw_deg=0.0), actions=actions)
-        )
-    )
-    # Fixed bench limits, independent of the simulator's spawn and crop metadata.
-    bench = Path(__file__).parent / "configs/track.yaml"
-    mapping = Path("ros2/geozigzag_gazebo/config/mappings/simulation.yaml").resolve()
-    with profile.with_suffix(".log").open("x") as log:
+    if step and (abs(delta) > 0.015 or not 0 < step <= 0.85):
+        raise ValueError("Translation requires a fresh forward check")
+    log_path = out / f"move_{seq:02}.log"
+    with log_path.open("x") as log:
         proc = subprocess.Popen(
             [
-                "ros2", "run", "geozigzag_gazebo", "observation_runner", "--ros-args",
-                "-r", "__ns:=/wildboar_sim",
-                "-p", "use_sim_time:=true",
-                "-p", f"profile_path:={profile}",
-                "-p", f"scenario_path:={bench}",
-                "-p", f"mapping_path:={mapping}",
+                sys.executable, "-m", "experiments.phase3b.active_move",
+                "--delta-rad", f"{float(delta):.6f}",
+                "--step-m", f"{float(step):.6f}",
+                "--timeout-s", "25.0",
             ],
             start_new_session=True,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
         try:
-            end = min(deadline, time.monotonic() + 35.0)
+            end = min(deadline, time.monotonic() + 45.0)
             while proc.poll() is None:
                 rclpy.spin_once(sensor, timeout_sec=0.05)
                 if time.monotonic() > end or sensor.count_publishers(cmd) > 1:
                     raise RuntimeError("Motion deadline or competing publisher")
             if proc.returncode:
-                raise RuntimeError(f"Observation runner stopped at action {seq}")
+                raise RuntimeError(f"Headland mover stopped at action {seq} (rc={proc.returncode})")
         finally:
             _stop_process(proc)
 

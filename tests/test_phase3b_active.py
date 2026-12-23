@@ -38,3 +38,12 @@ def test_irregular_pitch_and_bilateral_coverage_requirement():
     assert coverage(views,fit,fit,require_bilateral=True)['ready'] is True
     unilateral_fit=dict(fit,bilateral=[False,False,False,False])
     assert coverage(views,unilateral_fit,unilateral_fit,require_bilateral=True)['ready'] is False
+
+
+def test_headland_mover_angular_stiction_floor():
+    from experiments.phase3b.active_move import bounded_angular_cmd, MIN_OMEGA_RAD_S, YAW_TOL_RAD
+    assert bounded_angular_cmd(0.0) == 0.0
+    assert bounded_angular_cmd(YAW_TOL_RAD * 0.9) == 0.0
+    assert bounded_angular_cmd(0.04) == MIN_OMEGA_RAD_S
+    assert bounded_angular_cmd(-0.04) == -MIN_OMEGA_RAD_S
+    assert bounded_angular_cmd(1.0) > MIN_OMEGA_RAD_S

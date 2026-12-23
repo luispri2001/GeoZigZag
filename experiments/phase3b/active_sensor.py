@@ -196,6 +196,7 @@ class Sensor(Node):
         self._int_yaw = 0.0
         self._last_observation_ns = -1
         self._origin_pose: tuple[float, float, float] | None = None
+        self._pose_mode: str | None = None
         self._gnss_origin_ll: tuple[float, float] | None = None
         self._gnss_lever: np.ndarray | None = None
         self._imu_mount: np.ndarray | None = None
@@ -384,6 +385,12 @@ class Sensor(Node):
         if archive.exists():
             raise FileExistsError(f"refusing to overwrite observation archive: {archive}")
         deadline = time.monotonic() + MAX_WALL_WAIT_S
+        # On the first observation, if a GNSS publisher exists, wait briefly so View 0
+        # does not race ahead on wheel_imu (odom frame) before gnss_imu (ENU frame).
+        if self._pose_mode is None and self.count_publishers(GNSS_TOPIC) > 0:
+            gnss_wait = time.monotonic() + 2.5
+            while time.monotonic() < gnss_wait and len(self._gnss) < 2:
+                rclpy.spin_once(self, timeout_sec=0.05)
         bundle = None
         while time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.05)
@@ -413,7 +420,11 @@ class Sensor(Node):
         except TransformException as exc:
             raise RuntimeError(f"exact sensor/base TF unavailable at exposure: {exc}") from exc
         gnss_pose = self._gnss_imu_global_pose(target_ns, imu_item[2])
-        if gnss_pose is not None:
+        if self._pose_mode is None:
+            self._pose_mode = "gnss_imu" if gnss_pose is not None else "wheel_imu"
+        if self._pose_mode == "gnss_imu":
+            if gnss_pose is None:
+                raise RuntimeError("GNSS+IMU pose lost after locking gnss_imu reconnaissance frame")
             global_pose = gnss_pose
             pose_source = "gnss_imu"
         else:

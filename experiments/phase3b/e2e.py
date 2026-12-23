@@ -64,7 +64,7 @@ def _write_simulator_spawn_yaml(
     y_m = float(spawn_y_m)
     level = scene.get("terrain", {}).get("level", "T0")
     z_ground = terrain_height(scene, level, x_m, y_m) if level != "T0" else 0.0
-    z_m = round(z_ground + (0.025 if level != "T0" else 0.0), 4)
+    z_m = round(max(0.0, z_ground + (0.025 if level != "T0" else 0.0)), 4)
     offsets = scene["offsets_m"]
     width_m = max(6.0, float(offsets[-1] - offsets[0]) + 4.0)
     payload = {
