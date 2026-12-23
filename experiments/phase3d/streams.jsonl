@@ -1,0 +1,6 @@
+{"case": "E01_reg3_v6_t0", "packets": {"pov": 1176, "topdown": 1176, "combined": 1176}, "max_time_delta_ms": 2.0, "aisle_rmse_m": [0.03027512924358161, 0.05051505509138914], "mean_rmse_m": 0.04039509216748538}
+{"case": "E03_irreg3_v6_t0", "packets": {"pov": 1084, "topdown": 1084, "combined": 1084}, "max_time_delta_ms": 2.0, "aisle_rmse_m": [0.06619574441860425, 0.11456201873735174], "mean_rmse_m": 0.09037888157797799}
+{"case": "E04_real_rep_t0", "packets": {"pov": 1693, "topdown": 1693, "combined": 1693}, "max_time_delta_ms": 2.0, "aisle_rmse_m": [0.02192917583181232, 0.03288449616907009, 0.023141413446561378], "mean_rmse_m": 0.02598502848248126}
+{"case": "E05_juvenile_v3_t0", "packets": {"pov": 1576, "topdown": 1576, "combined": 1576}, "max_time_delta_ms": 2.0, "aisle_rmse_m": [0.05249633550210608, 0.0525211569823422, 0.06322581379998272], "mean_rmse_m": 0.05608110209481034}
+{"case": "E06_flowering_vt_t0", "packets": {"pov": 928, "topdown": 928, "combined": 928}, "max_time_delta_ms": 2.0, "aisle_rmse_m": [0.015932982058608273, 0.02801486546217239], "mean_rmse_m": 0.021973923760390333}
+{"case": "E10_unseen_5row_irreg", "packets": {"pov": 2262, "topdown": 2262, "combined": 2262}, "max_time_delta_ms": 2.0, "aisle_rmse_m": [0.09368967164136663, 0.09288687403704829, 0.09119570644349481, 0.06413269851694775], "mean_rmse_m": 0.08547623765971436}
