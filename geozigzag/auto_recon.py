@@ -332,6 +332,9 @@ def build_geographic_reconstruction(
     bilateral_flags = [bool(flag) for flag in (final_fit.get("bilateral") or [])]
     return {
         "schema": "geozigzag-auto-recon-geo-v1",
+        "longitudinal": {**(decision.get("longitudinal") or {
+            "status":"indeterminate","reason":"Missing endpoint evidence. Extend reconnaissance or explicitly confirm length."
+        }), "observed_length_m":s_end_m-s_start_m},
         "ground_truth_used": False,
         "status": str(decision.get("status") or "unknown"),
         "reason": str(decision.get("reason") or ""),
@@ -498,6 +501,19 @@ def plan_gps_mission_from_recon(
         headland_m=headland_m,
         row_exit_margin_m=row_exit_margin_m,
     )
+    evidence=effective.get("longitudinal") or {}
+    review=edits or {}
+    length=effective["row_length_m"]
+    if review.get("confirm_length") is True:
+        if (type(review.get("row_length_m")) not in (int,float) or not math.isfinite(length)
+                or "s_end_m" in review or "s_start_m" in review or length < evidence["observed_length_m"]-.005):
+            raise ValueError("Confirm an explicit finite length covering observed crop support.")
+        evidence.update(status="operator_confirmed",confirmed_length_m=length,
+                        observation_reason=evidence.get("reason"),reason="Explicit operator length confirmation")
+    elif (evidence.get("status")!="confirmed_observed"
+          or abs(length-evidence["observed_length_m"])>.005
+          or "s_start_m" in review or "s_end_m" in review):
+        raise ValueError("Indeterminate row length. Extend reconnaissance or explicitly confirm length before planning.")
     active_aisles = [a for a in effective["aisles"] if a["enabled"]]
     if not active_aisles:
         raise ValueError("No enabled navigable aisles remain for mission generation.")

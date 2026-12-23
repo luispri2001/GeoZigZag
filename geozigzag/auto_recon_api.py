@@ -628,6 +628,8 @@ class AutoReconManager:
             start_corner=body.get("start_corner", "auto"),
             export_dir=mission_dir,
         )
+        mission["reviewed_at_unix_s"] = time.time()
+        mission["decision_sha256"] = hashlib.sha256((mission_dir.parent / "recon/decision.json").read_bytes()).hexdigest()
         mission["mission_sha256"] = hashlib.sha256((mission_dir / "waypoints.yaml").read_bytes()).hexdigest()
         mission["export_urls"] = {
             fname: f"/api/auto-recon/sessions/{sid}/export/{fname}"
@@ -674,6 +676,10 @@ class AutoReconManager:
             if self.get_session(sid)["status"] != "completed":
                 raise ValueError("Reconnaissance did not complete")
             mission = _read_json_safe(sdir / "mission" / "mission.json") or {}
+            evidence=(mission.get("geometry") or {}).get("longitudinal") or {}
+            if (evidence.get("status") not in {"confirmed_observed","operator_confirmed"}
+                or mission.get("decision_sha256") != hashlib.sha256((sdir/"recon/decision.json").read_bytes()).hexdigest()):
+                raise ValueError("Revalidate row length and regenerate this mission before dispatch")
             digest = hashlib.sha256(yaml_path.read_bytes()).hexdigest()
             if mission.get("mission_sha256") != digest or body.get("mission_sha256", digest) != digest:
                 raise ValueError("GPS mission changed or lacks provenance. Regenerate and review it.")

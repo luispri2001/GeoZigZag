@@ -524,6 +524,10 @@ def run(
         )
         if sensor.geographic_anchor is not None:
             report["geographic_anchor"] = sensor.geographic_anchor
+        if (report.get("final_fit") or {}).get("spans_m") and report["status"]=="provisional_geometry":
+            from geozigzag.longitudinal import assess
+            from .active_sensor import DEPTH_MAX_M
+            report["longitudinal"]=assess(report["final_fit"],views,DEPTH_MAX_M)
         last_cov = report["history"][-1]["coverage"] if report["history"] else {}
         _emit_progress(report["status"], report["reason"], report.get("final_fit"), last_cov)
         _write_json_atomic(out / "decision.json", report)

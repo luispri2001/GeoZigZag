@@ -45,6 +45,7 @@ def _sample_decision(
     }
     return {
         "status": "provisional_geometry",
+        "longitudinal": {"status":"confirmed_observed","reason":"Synthetic terminal evidence"},
         "reason": "stable bilateral observed support and confirmed outer edges",
         "observations": 7,
         "travel_m": 6.4,

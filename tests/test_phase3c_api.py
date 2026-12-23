@@ -34,6 +34,7 @@ def _fake_decision() -> dict:
     }
     return {
         "status": "provisional_geometry",
+        "longitudinal": {"status":"confirmed_observed","reason":"Synthetic terminal evidence"},
         "reason": "stable bilateral observed support and confirmed outer edges",
         "observations": 6,
         "travel_m": 5.8,
@@ -181,7 +182,7 @@ def test_phase3c_http_api_full_lifecycle_and_exports():
                 f"{base}/api/auto-recon/sessions/test-e04-session/plan",
                 method="POST",
                 body={
-                    "edits": {"row_length_m": 7.2},
+                    "edits": {"row_length_m": 7.2,"confirm_length":True},
                     "point_spacing_m": 0.5,
                     "headland_m": 1.15,
                     "clearance_m": 0.30,
