@@ -1,0 +1,100 @@
+{
+  "frame": "base_link",
+  "xy": [
+    [
+      -0.2124889351905431,
+      0.09117945448952759
+    ],
+    [
+      -0.21248830339926678,
+      -0.13800077550892254
+    ],
+    [
+      -0.1942826857208262,
+      -0.14900071197423748
+    ],
+    [
+      -0.06568268248614217,
+      -0.14900071197423748
+    ],
+    [
+      0.1943178398684774,
+      -0.14900012914317845
+    ],
+    [
+      0.2125233276816902,
+      -0.13800029163176
+    ],
+    [
+      0.2125233276816902,
+      -0.09117901199074442
+    ],
+    [
+      0.2125223033992667,
+      0.1380007468502355
+    ],
+    [
+      0.19431680948954566,
+      0.149000850086049
+    ],
+    [
+      0.06571655871742231,
+      0.149000850086049
+    ],
+    [
+      -0.19428344128082364,
+      0.1489998950507787
+    ],
+    [
+      -0.2124889351905431,
+      0.13799979181691213
+    ]
+  ],
+  "extent_m": [
+    0.42501226287223326,
+    0.2980015620602865
+  ],
+  "collisions": 46,
+  "parked": [],
+  "urdf_sha256": "0583b3c9a29f64b5966c3db64d17c13094b666f85a4825baca6079a647b09955",
+  "mesh_sha256": {
+    "package://wildboar_description/meshes/connector.stl": "d53da5babb6070410367cc52d9f0e523f330def2f1af05119ac703782b2025e2",
+    "package://wildboar_description/meshes/wheel_support.stl": "6c7eacf870279110b538daacd7d995e9dd64b4b24e954f500b893c5d1bd75826",
+    "package://wildboar_description/meshes/cable_cover.stl": "ab844b0291dbd6a06af78f0336370a1e7d36b26718386990c3ff02262fc6f5b2",
+    "package://wildboar_description/meshes/screw_m8x34.stl": "7fff0e2bd728e0c4b255e2ebfd42351b8ff8a0c703d33e8a54867d922a971171",
+    "package://wildboar_description/meshes/battery_connector.stl": "f0c09d5282bb66f98011706bff7b1a7cafe877857937bb0c7375cbebac4af11d",
+    "package://wildboar_description/meshes/bearing_support.stl": "cfe37aca1ee36e71bc99b68cce85091fab89931ceae605df6228ed4b5229df8b",
+    "package://wildboar_description/meshes/profile_20x20x300.stl": "d8356b7f6a80009d9643e5b1356b4c7c88f1d6819bcbb6806091351064eecd2d",
+    "package://wildboar_description/meshes/imu.stl": "abef38c99d4db6d5d33c684f94b6932a7c4e0fa443e5f7416b5b26e0d1ad0056",
+    "package://wildboar_description/meshes/rear_cover.stl": "6a8f776f81163f4d1c374804f4790d5b2794289d973594f44df464d6561d3939",
+    "package://wildboar_description/meshes/arrow.stl": "629911e1e2ac7f85fced2b7f94ddb44d4190c780f39b26ac6c15592ce823fb71",
+    "package://wildboar_description/meshes/balancer_support.stl": "f3b7f6da4659f2cafcd825b31c7174896bbbb499d8a185d1771a6bb29a609716",
+    "package://wildboar_description/meshes/suspension_support.stl": "ebad7021776630b18f190267040ef741675b9f234179cacd03efa7d810632baa",
+    "package://wildboar_description/meshes/top_cover.stl": "6e891ac284efa3121ca397ca6ab7f72a0b8b8a8d366228d3fe71fa4b8e40923e",
+    "package://wildboar_description/meshes/box.stl": "c358b6b10dbd241e3ea93dc5f7cee3d1871714b001d4443de6c65557afb14016",
+    "package://wildboar_description/meshes/battery_connector_cover.stl": "e38299ff74eef4fb49e69d9933a6d37b8c79f202496aa517fb4d39cbf83617ff",
+    "package://wildboar_description/meshes/switch.stl": "579775b21710d86ef52c9772e578c05f3c375e37fa2faeee0c506757c5699e56",
+    "package://wildboar_description/meshes/battery_cover.stl": "073a3078b886829972d35ccf8aaeb61843aae81758018f1ec328d3f79f011025",
+    "package://wildboar_description/meshes/crystal.stl": "2fb389efd310a6df9e7c16d939e426c200d7145689e4e6aa930e546c907b80eb",
+    "package://wildboar_description/meshes/front_cover.stl": "4139308d86eedc5348817b2f7f0eb5450a371e75c90c1a2bafa763d0297303aa",
+    "package://wildboar_description/meshes/wheel_and_axle.stl": "eb2c5672199c1c3d9612879fe7d9884124256a6dad4917ad218a7d3c17990e71",
+    "package://wildboar_description/meshes/tire.stl": "d96f7ce0e25c79c75e6efb84a258b8dd9b63bf5a22027b2be4196da532b48c77",
+    "package://wildboar_description/meshes/bearing_support_bogie.stl": "499f84aa1a000d23beb18858fc1ae40b5e281fb157656d63234a5e72d0ad0f39",
+    "package://wildboar_description/meshes/bearing.stl": "66ca6cb421988e98c1d0cbafbbacfdef69eb01a48b183756cbecc995b9461665",
+    "package://wildboar_description/meshes/balancer.stl": "fe547b4808273420e2974159f5b49a37e57a9f355674005288a4caa9deb5aac7"
+  },
+  "archived": {
+    "E03_irreg3_v6_t0": {
+      "min_gap_m": 0.14504067835091095,
+      "stamp_ns": 104903000000,
+      "plant": "plant_r001_p0024",
+      "max_gap_ms": 5.0
+    },
+    "E10_unseen_5row_irreg": {
+      "min_gap_m": 0.12429243038759719,
+      "stamp_ns": 170104000000,
+      "plant": "plant_r002_p0001",
+      "max_gap_ms": 5.0
+    }
+  }
+}

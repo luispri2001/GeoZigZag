@@ -1,0 +1,5 @@
+# D-NAV — prospective paired simulation protocol
+
+Question. Does departure from a straight GPS leg appear in the global plan, controller reference, estimated motion or truth? Reject the global-plan-only explanation if the plan stays on the chord within map resolution while the estimated track leaves it by more than that resolution. Examine time-aligned signed errors, controller projection, latency, heading and localization before assigning cause. A local projection is not a measured trajectory.
+
+Compare 3.5 and 1.8 m sampling separately on E03 and E10. Freeze world, seed, spawn, GPS YAML hash, Nav2 parameters, robot description, costmaps and all speed and safety limits within pairs. If independent reconnaissance changes the YAML, report unmatched runs and do not infer a spacing effect. Keep failed runs. No new controller or agricultural plan changes. Record CPU load, simulation clock stalls, slip, recovery behaviors and TF errors as possible confounders. Stop on contact, missing safety signals, recorder failure or loss of the 15 GiB reserve. No real acquisition or concurrent simulator. Initial diagnostics are offline only.
