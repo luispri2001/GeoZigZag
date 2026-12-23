@@ -46,23 +46,29 @@ def _load_poses_csv(path: Path) -> np.ndarray:
     with path.open("r", encoding="utf-8") as fh:
         reader = csv.DictReader(fh)
         for row in reader:
-            if "bx" in row:
-                t_s = float(row["stamp_ns"]) * 1e-9
-                roll, pitch, yaw = _quat_to_rpy(
-                    float(row["bqx"]), float(row["bqy"]), float(row["bqz"]), float(row["bqw"]),
-                )
-                rows.append([t_s, float(row["bx"]), float(row["by"]), float(row["bz"]), roll, pitch, yaw])
-            else:
-                t_key = "sim_time_s" if "sim_time_s" in row else next(iter(row.keys()))
-                rows.append([
-                    float(row[t_key]),
-                    float(row["x_m"]),
-                    float(row["y_m"]),
-                    float(row["z_m"]),
-                    float(row["roll_rad"]),
-                    float(row["pitch_rad"]),
-                    float(row["yaw_rad"]),
-                ])
+            try:
+                if "bx" in row:
+                    t_s = float(row["stamp_ns"]) * 1e-9
+                    roll, pitch, yaw = _quat_to_rpy(
+                        float(row["bqx"]), float(row["bqy"]), float(row["bqz"]), float(row["bqw"]),
+                    )
+                    vals = [t_s, float(row["bx"]), float(row["by"]), float(row["bz"]), roll, pitch, yaw]
+                else:
+                    t_key = "sim_time_s" if "sim_time_s" in row else next(iter(row.keys()))
+                    vals = [
+                        float(row[t_key]),
+                        float(row["x_m"]),
+                        float(row["y_m"]),
+                        float(row["z_m"]),
+                        float(row["roll_rad"]),
+                        float(row["pitch_rad"]),
+                        float(row["yaw_rad"]),
+                    ]
+                if all(math.isfinite(v) for v in vals):
+                    rows.append(vals)
+            except (TypeError, ValueError, KeyError):
+                # Tolerate a partially flushed final line on Gazebo shutdown.
+                continue
     if not rows:
         return np.empty((0, 7), dtype=float)
     return np.asarray(rows, dtype=float)
@@ -229,16 +235,21 @@ def _load_events_summary(events_path: Path, mission_path: Path) -> dict[str, Any
                 continue
             ev = json.loads(line)
             ts = ev.get("sim_time_s")
+            if ts is None and isinstance(ev.get("sim_stamp_ns"), (int, float)):
+                ts = float(ev["sim_stamp_ns"]) * 1e-9
             if isinstance(ts, (int, float)):
                 if t_first is None:
                     t_first = float(ts)
                 t_last = float(ts)
             kind = ev.get("event") or ev.get("type") or ""
-            if kind == "waypoint_reached":
-                completed = max(completed, int(ev.get("waypoint_index", completed)) + 1)
+            if kind in {"waypoint_reached", "waypoint_completed"}:
+                idx_val = ev.get("waypoint_sequence", ev.get("waypoint_index", completed))
+                completed = max(completed, int(idx_val) + 1)
+            if isinstance(ev.get("completed_waypoint_count"), int):
+                completed = max(completed, int(ev["completed_waypoint_count"]))
             if "mission_complete" in kind or ev.get("status") == "MISSION_COMPLETE":
                 final_status = "MISSION_COMPLETE"
-            if kind in {"abort", "safety_stop", "mission_aborted"} or ev.get("abort_reason"):
+            if kind in {"abort", "safety_stop", "mission_aborted", "abort_triggered"} or ev.get("abort_reason"):
                 stop_reason = ev.get("reason") or ev.get("abort_reason") or kind
                 if final_status is None:
                     final_status = "SAFETY_STOP"
@@ -530,10 +541,12 @@ def _plot_recon_compare(
     w = 0.34
     bars1 = ax2.bar(x - w / 2, np.nan_to_num(row_errs_cm, nan=0.0), w, color=["#fb8c00", "#8e24aa", "#0288d1"], label="Mean row offset error (cm)")
     bars2 = ax2.bar(x + w / 2, np.nan_to_num(pitch_errs_cm, nan=0.0), w, color=["#ffcc80", "#ce93d8", "#81d4fa"], label="Mean aisle pitch error (cm)")
+    y_top = max([1.0, *[v for v in (*row_errs_cm, *pitch_errs_cm) if not math.isnan(v)]])
+    ax2.set_ylim(0.0, y_top * 1.22)
     for bars, vals in ((bars1, row_errs_cm), (bars2, pitch_errs_cm)):
         for bar, val in zip(bars, vals):
             txt = "N/A" if math.isnan(val) else f"{val:.1f}"
-            ax2.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.3, txt, ha="center", va="bottom", fontsize=8.5)
+            ax2.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + y_top * 0.025, txt, ha="center", va="bottom", fontsize=8.5)
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels)
     ax2.set_ylabel("Error (cm)")

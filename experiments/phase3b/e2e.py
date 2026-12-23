@@ -220,7 +220,6 @@ def run_e2e(
         GZZ_SIM_INSTALL=str(sim_base / "install"),
         GZZ_POSE_PLUGIN=str(sim_base / "libgzz_pose.so"),
         GZZ3_CONTACTS=str(sim_base / "libcontacts.so"),
-        GZZ3_SCENE="maize",
     )
 
     sim = vid = recon_proc = m_rec = display = None
@@ -236,10 +235,11 @@ def run_e2e(
             )
 
     def _start_p3a(action: str, log_name: str, *args: str) -> sp.Popen:
+        child = dict(env, GZZ3_SCENE="maize")
         with (run_dir / log_name).open("x") as log:
             return sp.Popen(
                 ["bash", str(P3A_HERE / "isolated.sh"), action, str(run_dir), *args],
-                stdout=log, stderr=sp.STDOUT, env=env, start_new_session=True,
+                stdout=log, stderr=sp.STDOUT, env=child, start_new_session=True,
             )
 
     try:
@@ -400,7 +400,7 @@ def run_e2e(
                 mission_cmd = ["bash", str(P3A_HERE / "isolated.sh"), "mission", str(run_dir), mission_sha]
                 rc = run_controller_with_pty(
                     mission_cmd,
-                    env=env,
+                    env=dict(env, GZZ3_SCENE="maize"),
                     log_path=run_dir / "controller.log",
                     recorder_proc=m_rec,
                     sim_proc=sim,
