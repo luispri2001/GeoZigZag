@@ -73,7 +73,9 @@ MAX_STATIONARY_SPEED_MPS = 0.03
 MAX_STATIONARY_YAW_RATE_RADPS = 0.05
 DEPTH_MIN_M = 0.05
 DEPTH_MAX_M = 15.0
-STRIDE = 3
+STRIDE = 1 if (os.environ.get("GZZ_USE_SIM_TIME") == "1"
+               and os.environ.get("ROS_DOMAIN_ID") == "221"
+               and os.environ.get("GZZ_DENSE_DEPTH") == "1") else 3
 # GeoZigZag's stock Wildboar grounded base_link is 0.20755 m above flat soil.
 BASE_LINK_GROUND_HEIGHT_M = 0.20755
 

@@ -47,6 +47,8 @@ def run_phase3d_scenario(
     spacing: float = 3.5,
     frozen: Path | None = None,
     arm: str = "baseline",
+    survey: str = "full",
+    stride: int = 3,
 ) -> dict[str, Any]:
     runs_root = Path(runs_root).resolve()
     sim_base = Path(sim_base).resolve(strict=True)
@@ -106,6 +108,8 @@ def run_phase3d_scenario(
         "frozen_source":str(frozen) if frozen else None,
         "spacing_m":spacing,
         "arm":arm,
+        "survey":survey,
+        "stride":stride,
         "scene_dir": str(scene_dir),
         "session_id": session_id,
         "single_gazebo_no_restart": True,
@@ -178,6 +182,8 @@ def run_phase3d_scenario(
 
     def _start_studio_server() -> sp.Popen:
         srv_env = os.environ.copy()
+        srv_env["GZZ_VIEW_ZERO_ONLY"] = "1" if survey == "anchor" else "0"
+        srv_env["GZZ_DENSE_DEPTH"] = "1" if stride == 1 else "0"
         srv_env["PYTHONPATH"] = f"{ROOT}:{srv_env.get('PYTHONPATH', '')}".rstrip(":")
         srv_env["ROS_DOMAIN_ID"] = "221"
         srv_env["ROS_LOCALHOST_ONLY"] = "1"
@@ -295,6 +301,23 @@ def run_phase3d_scenario(
         rec["stages"]["reconnaissance"] = sess.get("status")
         rec["recon_reason"] = sess.get("reason")
         _save()
+
+        if survey != "full":
+            recon = sessions_dir / session_id / "recon"
+            d = json.loads((recon / "decision.json").read_text())
+            rec["survey_result"] = {k: d.get(k) for k in (
+                "status", "reason", "observations", "travel_m", "elapsed_wall_s", "longitudinal")}
+            rec["status"] = "RECON_" + d["status"].upper()
+            if survey == "anchor":
+                import numpy as np
+                rec["status"] = "ANCHOR_FAILED"
+                if d.get("geographic_anchor") and d["status"] == "diagnostic_only":
+                    with np.load(recon / "view_00.npz") as data:
+                        if (str(data["pose_source"]) == "gnss_imu" and d["observations"] == 1
+                                and np.isfinite(data["pose_wgs84"]).all() and not list(recon.glob("move*"))):
+                            rec["status"] = "ANCHOR_VERIFIED"
+            _save()
+            return rec
 
         # Check strict recon reliability: do NOT force planning if recon abstained/failed!
         if sess.get("status") != "completed" or sess.get("geometry") is None or not (sess.get("geometry") or {}).get("reliable"):
@@ -488,16 +511,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spacing",type=float,choices=[1.8,3.5],default=3.5)
     parser.add_argument("--frozen",type=Path)
     parser.add_argument("--arm",choices=["baseline","zero-cost","recovery","distance"],default="baseline")
+    parser.add_argument("--survey", choices=["full", "anchor", "recon"], default="full")
+    parser.add_argument("--stride", type=int, choices=[1, 3], default=3)
     args = parser.parse_args(argv)
+    if args.frozen and (args.survey != "full" or args.stride != 3):
+        parser.error("Archived navigation cannot be used for a live sensor test")
 
     all_specs = build_phase3d_specs()
     by_id = {s.run_id: s for s in all_specs}
+    from .scenarios import depth_boundary
+    by_id["D10b_depth_boundary"] = depth_boundary()
     selected = all_specs if args.scenarios == ["ALL"] else [by_id[s] for s in args.scenarios]
 
     summaries = []
     for spec in selected:
         print(f"=== PHASE 3D: {spec.run_id} ({spec.title}) ===", flush=True)
-        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen,arm=args.arm)
+        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen,arm=args.arm,survey=args.survey,stride=args.stride)
         ev = rec.get("evaluation") or {}
         summary = {
             "run_name": rec["run_name"],

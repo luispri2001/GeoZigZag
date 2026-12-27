@@ -421,6 +421,9 @@ def run(
                 ):
                     done_sides.add(1)
 
+            if sim_time and os.environ.get("GZZ_VIEW_ZERO_ONLY") == "1":
+                report.update(status="diagnostic_only", reason="stationary_view_zero")
+                break
             if evidence["ready"]:
                 report.update(
                     status="provisional_geometry",

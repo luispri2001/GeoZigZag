@@ -205,3 +205,11 @@ def ensure_phase3d_scene(scenes_root: Path, spec: Scenario3D) -> Path:
     if not scene_dir.exists():
         generate_field(spec.field, scene_dir)
     return scene_dir
+
+
+def depth_boundary():
+    """Change only crop length relative to D10, outside the twelve-run cohort."""
+    from dataclasses import replace
+    source = next(s for s in build_phase3d_specs() if s.run_id.startswith("D10_"))
+    return replace(source, run_id="D10b_depth_boundary", title="13.5 m depth boundary",
+                   field=replace(source.field, length_m=13.5))

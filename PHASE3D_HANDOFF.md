@@ -33,3 +33,13 @@ Use the live key for the 120 s guard. M1b substitutes a one-second Wait at both
 empty local clears only. M1c additionally triggers replanning after 0.15 m of
 translation (the progress radius), retaining the original goal tolerances.
 These simulation-only trees do not apply to a sensor-backed costmap.
+
+## Recovery isolation and GNSS
+
+13a6df2 integrates the C4 anchor gate. M1a completed as a watchdog cancellation
+at 0/40, zero crop events, 574 EKF samples, 0.788 mm registration residual,
+controller exit -9. No matched aisle legs. M1b at 13a6df2 reproduced progress
+failure, then the stock Wait completed and FollowPath resumed accepting plans.
+M4a uses --survey anchor to stop after the first anchored RGB-D frame without
+translation. --survey recon limits tests to perception. D10b_depth_boundary
+shares D10's seed and changes only length, --stride 1 changes sampling only.
