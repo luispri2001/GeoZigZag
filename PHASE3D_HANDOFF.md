@@ -43,3 +43,16 @@ failure, then the stock Wait completed and FollowPath resumed accepting plans.
 M4a uses --survey anchor to stop after the first anchored RGB-D frame without
 translation. --survey recon limits tests to perception. D10b_depth_boundary
 shares D10's seed and changes only length, --stride 1 changes sampling only.
+
+## Frame invariance and recovered components
+
+Integrated C3 as 3bfab15 and Studio as 9e2661e. M1b resumed control after the
+local failure but the next global clear blocked ComputePathToPose instead.
+95 stop deadline errors were from planner_server, exit -9. Isolate global
+clear on empty maps too. M4a running serially from detached 5f28592, then M1c.
+The operator's 18 m translated counterexample reproduced before the fix.
+Seven endpoint tests now pass. On all 14 archived D11_r2 frames the maximum
+absolute XY difference between active_fit(local, pose) preprocessing and the
+survey cloud is 9.45e-7 m. No second pose transform belongs in assess.
+Replayed usable archives D01–D10 remain observed. D11_r2 and D12 have zero
+in-range views and zero ground points beyond. Live flank validation pending.
