@@ -205,8 +205,8 @@
             <li data-ar-step="execute"><span>5</span><strong>Execute</strong></li>
           </ol>
 
-          <section class="survey-step" aria-labelledby="arConnectTitle">
-            <div class="survey-step-head"><div><h3 id="arConnectTitle">1. Connect robot</h3></div></div>
+          <details class="survey-step ar-step" data-ar-panel="arConnectTitle" open>
+            <summary class="survey-step-head"><h3 id="arConnectTitle">1. Connect robot</h3></summary>
             <div class="grid2">
               <div class="field">
                 <label for="arRobotNs">Robot namespace</label>
@@ -227,10 +227,10 @@
             </div>
             <div id="arSensorBadges" class="ar-pills" aria-live="polite"></div>
             <div id="arRobotStatus" class="job-status" role="status" aria-live="polite">Not connected.</div>
-          </section>
+          </details>
 
-          <section class="survey-step" aria-labelledby="arReconTitle">
-            <div class="survey-step-head"><div><h3 id="arReconTitle">2. Automatic reconnaissance</h3></div></div>
+          <details class="survey-step ar-step" data-ar-panel="arReconTitle" open>
+            <summary class="survey-step-head"><h3 id="arReconTitle">2. Automatic reconnaissance</h3></summary>
             <div class="field">
               <label for="arSessionSelect">Reconnaissance session</label>
               <select id="arSessionSelect" aria-label="Reconnaissance session"><option value="">— Select or start a session —</option></select>
@@ -258,10 +258,11 @@
             </div>
             <div class="ar-progress-track" aria-hidden="true"><div id="arReconBar" class="ar-progress-bar"></div></div>
             <div id="arReconStatus" class="job-status" role="status" aria-live="polite">Ready to start adaptive headland reconnaissance.</div>
-          </section>
+            <div id="arAnchorStatus" class="ar-anchor-status" role="status" aria-live="polite" hidden></div>
+          </details>
 
-          <section class="survey-step" aria-labelledby="arReviewTitle">
-            <div class="survey-step-head"><div><h3 id="arReviewTitle">3. Review &amp; edit field geometry</h3></div></div>
+          <details class="survey-step ar-step" data-ar-panel="arReviewTitle" open>
+            <summary class="survey-step-head"><h3 id="arReviewTitle">3. Review &amp; edit field geometry</h3></summary>
             <div class="grid2">
               <div class="field">
                 <label for="arDirectionDeg">Row bearing (° CW N)</label>
@@ -272,14 +273,20 @@
                 <input id="arRowLengthM" type="number" min="0.5" max="500" step="0.1" value="7.0">
               </div>
             </div>
+            <div id="arLongitudinalStatus" class="ar-length-status" role="status" aria-live="polite" hidden></div>
+            <label id="arConfirmLengthRow" class="ar-confirm-length" for="arConfirmLength" hidden>
+              <input id="arConfirmLength" type="checkbox">
+              <span>I confirm the row length shown above from operator-provided field evidence.</span>
+            </label>
+            <p id="arLengthSource" class="compact-note" hidden></p>
             <div id="arAislesTable" class="ar-aisles-table" aria-live="polite">
               <div class="empty-state">Complete automatic reconnaissance to inspect and edit reconstructed crop rows and variable spacings.</div>
             </div>
             <button id="arRestoreDetectedBtn" class="secondary" type="button" disabled>Restore detected geometry</button>
-          </section>
+          </details>
 
-          <section class="survey-step" aria-labelledby="arPlanTitle">
-            <div class="survey-step-head"><div><h3 id="arPlanTitle">4. Generate &amp; export GPS mission</h3></div></div>
+          <details class="survey-step ar-step" data-ar-panel="arPlanTitle" open>
+            <summary class="survey-step-head"><h3 id="arPlanTitle">4. Generate &amp; export GPS mission</h3></summary>
             <div class="grid2">
               <div class="field">
                 <label for="arHeadlandM">Headland depth (m)</label>
@@ -324,10 +331,10 @@
               <button id="arGeneratePlanBtn" class="primary" type="button" disabled>Generate GPS mission</button>
             </div>
             <div id="arExportLinks" class="downloads hidden" aria-label="Server exported GPS mission files"></div>
-          </section>
+          </details>
 
-          <section class="survey-step" aria-labelledby="arExecTitle">
-            <div class="survey-step-head"><div><h3 id="arExecTitle">5. Execute GPS mission (Nav2)</h3></div></div>
+          <details class="survey-step ar-step" data-ar-panel="arExecTitle" open>
+            <summary class="survey-step-head"><h3 id="arExecTitle">5. Execute GPS mission (Nav2)</h3></summary>
             <p class="compact-note">Sends standard WGS84 <code>waypoints.yaml</code> to the robot's existing Nav2 + <code>robot_localization</code> (<code>/fromLL</code> + <code>followWaypoints</code>) navigation stack.</p>
             <div class="survey-step-actions">
               <button id="arExecuteBtn" class="primary" type="button" disabled>Send &amp; execute GPS mission</button>
@@ -335,7 +342,7 @@
             </div>
             <div class="ar-progress-track" aria-hidden="true"><div id="arExecBar" class="ar-progress-bar exec"></div></div>
             <div id="arExecStatus" class="job-status" role="status" aria-live="polite">Generate the WGS84 GPS mission in Step 4 to enable robot execution.</div>
-          </section>
+          </details>
         </div>
         <div id="surveyPanel" class="hidden survey-workflow" aria-label="Field survey workflow">
           <ol class="workflow-steps" aria-label="Field survey steps">

@@ -49,6 +49,7 @@
     busyPlan: false,
     pollTimer: null,
     fittedKey: null,
+    lastPanels: "",
   };
 
   function setStepStates() {
@@ -76,6 +77,14 @@
       item.classList.toggle("active", key === current);
       item.classList.toggle("done", Boolean(doneMap[key]) && key !== current);
     });
+    const panelsKey = `${hasGeo}:${hasMission}`;
+    if (state.lastPanels !== panelsKey) {
+      state.lastPanels = panelsKey;
+      for (const [title, open] of [["arReviewTitle", hasGeo], ["arPlanTitle", hasGeo], ["arExecTitle", hasMission]]) {
+        const panel = document.querySelector(`[data-ar-panel="${title}"]`);
+        if (panel) panel.open = open;
+      }
+    }
   }
 
   function renderRobotStatus() {
@@ -141,6 +150,7 @@
     cancelBtn.disabled = !running;
 
     if (!sess) {
+      if ($("arAnchorStatus")) $("arAnchorStatus").hidden = true;
       statusEl.textContent = "Ready to start adaptive headland reconnaissance.";
       statusEl.className = "job-status";
       barEl.style.width = "0%";
@@ -158,7 +168,11 @@
         : Math.max(running ? 8 : 0, Math.min(95, Math.round((obs / Math.max(1, maxViews)) * 100)));
     barEl.style.width = `${pct}%`;
 
-    const summary = `Status: ${sess.status} · Views: ${obs} · Travel: ${travel.toFixed(2)} m · Rows: ${rows} (bilateral ${bilateral})`;
+    const waitingGnss = sess.status === "waiting_gnss" || prog.status === "waiting_for_geographic_anchor";
+    const remaining = Number(prog.anchor_timeout_remaining_s);
+    const summary = waitingGnss
+      ? `Waiting for a valid GNSS/IMU geographic anchor${Number.isFinite(remaining) ? ` · ${Math.ceil(remaining)} s remaining` : ""} · Views: ${obs} · Travel: ${travel.toFixed(2)} m`
+      : `Status: ${sess.status} · Views: ${obs} · Travel: ${travel.toFixed(2)} m · Rows: ${rows} (bilateral ${bilateral})`;
     statusEl.textContent = sess.reason ? `${summary} — ${sess.reason}` : summary;
     statusEl.className =
       sess.status === "completed"
@@ -168,6 +182,17 @@
         : sess.status === "cancelled"
         ? "job-status warn"
         : "job-status";
+    const anchorEl = $("arAnchorStatus");
+    if (anchorEl) {
+      const evidence = (running ? prog.longitudinal || state.geometry?.longitudinal : state.geometry?.longitudinal || prog.longitudinal);
+      const endpoint = evidence?.endpoint_state;
+      const labels = { observed: "Observed", estimated: "Estimated", unknown: "Unknown", out_of_range: "Out of range" };
+      anchorEl.hidden = !endpoint;
+      if (endpoint) {
+        anchorEl.className = `ar-anchor-status ${endpoint === "observed" ? "ok" : "warn"}`;
+        anchorEl.textContent = `Row endpoint: ${labels[endpoint] || endpoint} · Adaptive views: ${obs}/${maxViews}${evidence.reason ? ` · ${evidence.reason}` : ""}`;
+      }
+    }
   }
 
   function syncGeometryInputsFromState(geo, { resetEdits = false } = {}) {
@@ -175,12 +200,53 @@
     if ($("arDirectionDeg")) $("arDirectionDeg").value = Number(geo.row_direction_deg).toFixed(2);
     if ($("arRowLengthM")) $("arRowLengthM").value = Number(geo.row_length_m).toFixed(2);
     if (resetEdits || !state.editedPitches || state.editedPitches.length !== geo.pitches_m.length) {
+      if ($("arConfirmLength")) $("arConfirmLength").checked = false;
       state.editedPitches = geo.pitches_m.map(v => Number(v));
       state.disabledAisles = new Set(
         (geo.aisles || []).filter(a => !a.enabled).map(a => Number(a.aisle_index))
       );
     }
     renderAislesTable();
+    renderLengthStatus();
+  }
+
+  function longitudinalState() {
+    return state.geometry?.longitudinal || state.session?.decision?.longitudinal || { status: "indeterminate", reason: "No observed row length is available." };
+  }
+
+  function lengthNeedsConfirmation() {
+    if (!state.geometry) return false;
+    const baseline = Number(state.geometry.row_length_m);
+    const current = Number($("arRowLengthM")?.value);
+    const changed = Number.isFinite(current) && Number.isFinite(baseline) && Math.abs(current - baseline) > 0.005;
+    const status = longitudinalState().status;
+    return changed || !["confirmed_observed", "operator_confirmed"].includes(status);
+  }
+
+  function renderLengthStatus() {
+    const info = longitudinalState();
+    const status = $("arLongitudinalStatus");
+    const confirmRow = $("arConfirmLengthRow");
+    const source = $("arLengthSource");
+    const checkbox = $("arConfirmLength");
+    if (!status || !confirmRow) return;
+    const needsConfirmation = lengthNeedsConfirmation();
+    const length = info.observed_length_m == null ? NaN : Number(info.observed_length_m);
+    status.hidden = !state.geometry;
+    status.className = `ar-length-status ${needsConfirmation ? "warn" : "ok"}`;
+    status.textContent = !state.geometry ? "" : needsConfirmation
+      ? (info.status === "indeterminate"
+        ? `Row length is indeterminate. ${info.reason || "Provide field evidence and confirm the length before planning."}`
+        : `The row length differs from the observed value (${Number.isFinite(length) ? `${length.toFixed(2)} m` : "unknown"}). Confirm the operator-provided value before planning.`)
+      : `Row length ${Number.isFinite(length) ? `${length.toFixed(2)} m` : `${Number(state.geometry.row_length_m).toFixed(2)} m`} · ${info.reason || "Observed geometry confirmed."}`;
+    confirmRow.hidden = !state.geometry || !needsConfirmation;
+    if (source) {
+      source.hidden = !state.geometry;
+      source.textContent = `Length evidence: ${info.status || "indeterminate"}${info.reason ? ` — ${info.reason}` : ""}`;
+    }
+    if (checkbox && !needsConfirmation) checkbox.checked = false;
+    const planBtn = $("arGeneratePlanBtn");
+    if (planBtn) planBtn.disabled = !state.geometry || state.busyPlan || Boolean(state.session && state.session.running) || (needsConfirmation && !checkbox?.checked);
   }
 
   function renderAislesTable() {
@@ -194,6 +260,7 @@
         '<div class="empty-state">Complete automatic reconnaissance to inspect and edit reconstructed crop rows and variable spacings.</div>';
       if (restoreBtn) restoreBtn.disabled = true;
       if (planBtn) planBtn.disabled = true;
+      renderLengthStatus();
       return;
     }
     if (restoreBtn) restoreBtn.disabled = false;
@@ -225,7 +292,12 @@
     container.innerHTML = rowsHtml;
 
     container.querySelectorAll(".ar-pitch-input").forEach(input => {
-      input.addEventListener("input", invalidateMission);
+      input.addEventListener("input", () => {
+        const idx = Number(input.dataset.aisleIdx);
+        const val = Number(input.value);
+        if (input.value && Number.isFinite(val) && val >= 0.3) state.editedPitches[idx] = val;
+        invalidateMission();
+      });
       input.addEventListener("change", () => {
         const idx = Number(input.dataset.aisleIdx);
         const val = Number(input.value);
@@ -236,13 +308,14 @@
       });
     });
     container.querySelectorAll(".ar-aisle-toggle").forEach(box => {
-      box.addEventListener("change", invalidateMission);
       box.addEventListener("change", () => {
         const idx = Number(box.dataset.aisleIdx);
         if (box.checked) state.disabledAisles.delete(idx);
         else state.disabledAisles.add(idx);
+        invalidateMission();
       });
     });
+    renderLengthStatus();
   }
 
   function collectPlanRequest() {
@@ -251,7 +324,13 @@
     const lenVal = Number($("arRowLengthM")?.value);
     const edits = {};
     if (Number.isFinite(dirVal)) edits.row_direction_deg = dirVal;
-    if (Number.isFinite(lenVal) && lenVal >= 0.5) edits.row_length_m = lenVal;
+    const longitudinal = longitudinalState();
+    const baselineLength = Number(geo?.row_length_m);
+    const lengthChanged = Number.isFinite(lenVal) && Number.isFinite(baselineLength) && Math.abs(lenVal - baselineLength) > 0.005;
+    if (Number.isFinite(lenVal) && lenVal >= 0.5 && (lengthChanged || !["confirmed_observed", "operator_confirmed"].includes(longitudinal.status))) {
+      edits.row_length_m = lenVal;
+      edits.confirm_length = Boolean($("arConfirmLength")?.checked);
+    }
     if (Array.isArray(state.editedPitches) && state.editedPitches.length) {
       edits.pitches_m = state.editedPitches.map(Number);
     }
@@ -329,6 +408,53 @@
         : "job-status";
   }
 
+  // Local tangent plane preview for edits. The server remains the source of the final mission.
+  function previewGeometry(geo) {
+    if (!state.planDirty || !geo?.rows?.length || !geo.rows[0].endpoints_wgs84?.length) return geo;
+    const first = geo.rows[0].endpoints_wgs84;
+    const lat0 = first[0][0], lon0 = first[0][1];
+    const rad = Math.PI / 180;
+    const e2 = 6.6943799901413165e-3, a = 6378137;
+    const w = Math.sqrt(1 - e2 * Math.sin(lat0 * rad) ** 2);
+    const eastScale = a / w * Math.cos(lat0 * rad) * rad;
+    const northScale = a * (1 - e2) / w ** 3 * rad;
+    const en = p => [(p[1] - lon0) * eastScale, (p[0] - lat0) * northScale];
+    const ll = p => [lat0 + p[1] / northScale, lon0 + p[0] / eastScale];
+    const end = en(first[1]);
+    const psi = Math.atan2(end[1], end[0]);
+    const bearing = Number($("arDirectionDeg")?.value);
+    const rotation = Number.isFinite(bearing) ? (Number(geo.row_direction_deg) - bearing) * rad : 0;
+    const length = Number($("arRowLengthM")?.value);
+    const scale = Number.isFinite(length) && length >= 0.5 ? length / Number(geo.row_length_m) : 1;
+    const c = Math.cos(psi), s = Math.sin(psi), cn = Math.cos(psi + rotation), sn = Math.sin(psi + rotation);
+    const oldP = geo.pitches_m || [], newP = state.editedPitches || oldP;
+    let shift = 0;
+    const offsets = [0];
+    for (let i = 0; i < oldP.length; i++) {
+      shift += Number(newP[i] ?? oldP[i]) - Number(oldP[i]);
+      offsets.push(shift);
+    }
+    const rows = geo.rows.map((row, i) => {
+      const endpoints = row.endpoints_wgs84.map(p => {
+        const [e, n] = en(p);
+        const along = e * c + n * s;
+        const across = -e * s + n * c + (offsets[i] || 0);
+        const newAlong = (along - Math.hypot(...end) / 2) * scale;
+        const center = Math.hypot(...end) / 2;
+        return ll([center * c + newAlong * cn - across * sn, center * s + newAlong * sn + across * cn]);
+      });
+      return { ...row, endpoints_wgs84: endpoints };
+    });
+    const aisles = (geo.aisles || []).map((aisle, i) => ({
+      ...aisle, width_m: Number(newP[i] ?? aisle.width_m), enabled: !state.disabledAisles.has(i),
+      centerline_wgs84: rows[i] && rows[i + 1] ? rows[i].endpoints_wgs84.map((p, j) =>
+        p.map((v, k) => (v + rows[i + 1].endpoints_wgs84[j][k]) / 2)) : aisle.centerline_wgs84,
+    }));
+    const polygon = rows.length > 1 ? [rows[0].endpoints_wgs84[0], rows[0].endpoints_wgs84[1],
+      rows[rows.length - 1].endpoints_wgs84[1], rows[rows.length - 1].endpoints_wgs84[0]] : geo.polygon_wgs84;
+    return { ...geo, rows, aisles, polygon_wgs84: polygon };
+  }
+
   function renderMapOverlay({ fit = false } = {}) {
     if (!state.hooks || !state.hooks.layer) return;
     const layer = state.hooks.layer;
@@ -341,7 +467,7 @@
 
     // 1. Live progress or completed reconnaissance views
     const prog = state.session?.progress;
-    const geo = state.mission?.geometry || state.geometry;
+    const geo = previewGeometry(state.mission?.geometry || state.geometry);
     const views = geo?.views_wgs84 || prog?.views_wgs84 || [];
     if (views.length >= 2) {
       Lref.polyline(views, { color: "#475569", weight: 2, dashArray: "4 4", opacity: 0.85 }).addTo(layer);
@@ -558,6 +684,7 @@
         body: JSON.stringify(payload),
       });
       state.sessionId = sess.session_id;
+      state.planDirty = false;
       state.session = sess;
       state.geometry = sess.geometry || null;
       state.mission = null;
@@ -598,6 +725,9 @@
   async function generateMission() {
     if (!state.sessionId || !state.geometry) {
       throw new Error("Complete automatic reconnaissance before generating a GPS mission.");
+    }
+    if (lengthNeedsConfirmation() && !$("arConfirmLength")?.checked) {
+      throw new Error("Confirm the operator-provided row length before planning.");
     }
     state.busyPlan = true;
     renderAll();
@@ -695,6 +825,11 @@
       sessionId: state.sessionId,
       hasGeometry: Boolean(state.geometry),
       hasMission: Boolean(state.mission),
+      hasRows: Boolean(state.geometry?.rows?.length),
+      hasAisles: Boolean(state.geometry?.aisles?.length),
+      hasViews: Boolean((state.geometry?.views_wgs84 || state.session?.progress?.views_wgs84 || []).length),
+      hasHeadlands: Boolean(state.mission?.coverage?.headland_paths?.length),
+      hasTrace: Boolean(state.execution?.trace_wgs84?.length),
       busy: state.busyPlan,
       reconRunning: Boolean(state.session && state.session.running),
       execRunning: Boolean(state.execution && state.execution.running),
@@ -704,7 +839,11 @@
   function invalidateMission() {
     state.planDirty = true;
     state.mission = null;
+    renderLengthStatus();
     renderExportsAndExecution();
+    setStepStates();
+    renderMapOverlay();
+    if (state.hooks?.onStateChange) state.hooks.onStateChange(getPublicState());
   }
 
   function bindUiEvents() {
@@ -712,6 +851,14 @@
       "arClearanceM", "arExitMarginM", "arRobotKind", "arStartCorner"]) {
       $(id)?.addEventListener("input", invalidateMission);
     }
+    $("arRowLengthM")?.addEventListener("input", () => {
+      if ($("arConfirmLength")) $("arConfirmLength").checked = false;
+      renderLengthStatus();
+    });
+    $("arConfirmLength")?.addEventListener("change", () => {
+      renderLengthStatus();
+      renderAislesTable();
+    });
     $("arRestoreDetectedBtn")?.addEventListener("click", invalidateMission);
     $("arConnectBtn")?.addEventListener("click", () => connectRobot());
     $("arRefreshBtn")?.addEventListener("click", () => {

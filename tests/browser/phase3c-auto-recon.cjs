@@ -37,6 +37,7 @@ anchor = {
 }
 decision = {
     "status": "provisional_geometry",
+    "longitudinal": {"status": "confirmed_observed", "endpoint_state": "observed", "reason": "synthetic observed", "observed_length_m": 7.0},
     "reason": "stable bilateral observed support and confirmed outer edges",
     "observations": 7,
     "travel_m": 6.4,
@@ -118,6 +119,7 @@ def fake_start_recon(recon_dir: Path, meta: dict):
     def run_complete(stop_ev):
         (recon_dir / "progress.json").write_text(json.dumps({
             "status": "running", "reason": "observation_3", "observations": 3, "max_views": 44,
+        "longitudinal": {"status": "indeterminate", "endpoint_state": "estimated", "reason": "Synthetic endpoint estimate"},
             "travel_m": 3.1, "detected_rows_count": 3, "bilateral_rows_count": 2,
             "live_pose_wgs84": origin, "views_wgs84": [origin],
         }))
@@ -256,6 +258,9 @@ test("Phase 3C Studio auto-recon end-to-end flow: connect, cancel, recon, edit i
     assert.equal(await page.locator("#arPitch_0").inputValue(), "1.00");
     assert.equal(await page.locator("#arPitch_1").inputValue(), "1.02");
     assert.equal(await page.locator("#arPitch_2").inputValue(), "1.47");
+    assert.match(await page.locator("#arAnchorStatus").textContent(), /Observed/);
+    assert.match(await page.locator("#legendBody").textContent(), /Crop rows/);
+    assert.match(await page.locator("#legendBody").textContent(), /Aisle centre lines/);
     await saveShot(page, "phase3c-ui-02-reconstructed");
 
     // Step 3: Edit geometry and verify Restore detected works cleanly
@@ -266,8 +271,12 @@ test("Phase 3C Studio auto-recon end-to-end flow: connect, cancel, recon, edit i
     assert.equal(await page.locator("#arPitch_1").inputValue(), "1.02");
 
     // Apply a clean operator review edit (length 7.2 m)
+    const originalRowPath = await page.locator('path[stroke="#15803d"]').first().getAttribute("d");
     await page.locator("#arRowLengthM").fill("7.2");
     await page.locator("#arRowLengthM").press("Tab");
+    assert.notEqual(await page.locator('path[stroke="#15803d"]').first().getAttribute("d"), originalRowPath);
+    assert.ok(await page.locator("#arGeneratePlanBtn").isDisabled());
+    await page.locator("#arConfirmLength").check();
 
     // Step 4: Generate WGS84 GPS mission via original GeoZigZag planner
     await page.locator("#arGeneratePlanBtn").click();
@@ -290,7 +299,9 @@ test("Phase 3C Studio auto-recon end-to-end flow: connect, cancel, recon, edit i
 
     await page.locator("#arRowLengthM").fill("7.3");
     assert.ok(await page.locator("#arExecuteBtn").isDisabled());
-    await page.locator("#arRowLengthM").fill("7.2");
+    await page.locator("#arRowLengthM").fill("7.4");
+    assert.ok(await page.locator("#arGeneratePlanBtn").isDisabled());
+    await page.locator("#arConfirmLength").check();
     await page.locator("#arGeneratePlanBtn").click();
     await page.locator("#arExportLinks a.download").first().waitFor();
 
@@ -300,6 +311,45 @@ test("Phase 3C Studio auto-recon end-to-end flow: connect, cancel, recon, edit i
     assert.match(await page.locator("#arExecStatus").textContent(), /completed/);
     assert.match(await page.locator("#arExecStatus").textContent(), /12\/12/);
     await saveShot(page, "phase3c-ui-04-executed");
+
+    // Exercise the new evidence states without starting a robot or modifying stored sessions.
+    const sid = await page.evaluate(() => window.GeoZigZagAutoRecon.getState().sessionId);
+    const sessionUrl = `**/api/auto-recon/sessions/${sid}`;
+    await page.route(sessionUrl, async route => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      payload.mission = null;
+      payload.execution = null;
+      payload.geometry.longitudinal = { status: "indeterminate", endpoint_state: "out_of_range", reason: "Synthetic endpoint outside sensor range", observed_length_m: null };
+      await route.fulfill({ response, json: payload });
+    });
+    await page.evaluate(id => window.GeoZigZagAutoRecon.refreshSession(id, { resetEdits: true }), sid);
+    assert.match(await page.locator("#arAnchorStatus").textContent(), /Out of range/);
+    assert.match(await page.locator("#arLongitudinalStatus").textContent(), /indeterminate/);
+    assert.ok(await page.locator("#arGeneratePlanBtn").isDisabled());
+    await page.locator("#arConfirmLength").check();
+    assert.ok(await page.locator("#arGeneratePlanBtn").isEnabled());
+    await page.locator("#arRowLengthM").fill("8.0");
+    assert.equal(await page.locator("#arConfirmLength").isChecked(), false);
+    assert.ok(await page.locator("#arGeneratePlanBtn").isDisabled());
+    await page.unroute(sessionUrl);
+
+    await page.route(sessionUrl, async route => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      payload.status = "waiting_gnss";
+      payload.running = true;
+      payload.geometry = null;
+      payload.mission = null;
+      payload.execution = null;
+      payload.reason = "geographic_anchor_pending";
+      payload.progress = { status: "waiting_for_geographic_anchor", anchor_timeout_remaining_s: 23, observations: 0 };
+      await route.fulfill({ response, json: payload });
+    });
+    await page.evaluate(id => window.GeoZigZagAutoRecon.refreshSession(id, { resetEdits: true }), sid);
+    assert.match(await page.locator("#arReconStatus").textContent(), /Waiting for a valid GNSS\/IMU/);
+    assert.match(await page.locator("#arReconStatus").textContent(), /23 s remaining/);
+    await page.unroute(sessionUrl);
 
     // Switch back to manual mode and verify untouched compatibility
     await page.locator("#manualSourceBtn").click();

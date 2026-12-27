@@ -189,8 +189,17 @@ function updateLegend() {
       if (runData?.trajectory_wgs84?.length) items.push(["phase2-trajectory", "Survey trajectory"]);
     }
   } else if (appMode === "coverage") {
-    if (currentCoveragePolygon()) items.push(["poly", "Field boundary"]);
-    if (currentWaypoints.length) {
+    const auto = window.GeoZigZagAutoRecon?.getState();
+    if (auto?.active) {
+      if (auto.hasRows) items.push(["coverage", "Crop rows"]);
+      if (auto.hasRows) items.push(["auto-boundary", "Field boundary"]);
+      if (auto.hasAisles) items.push(["auto-aisle", "Aisle centre lines"]);
+      if (auto.hasViews) items.push(["auto-views", "Reconnaissance views"]);
+      if (auto.hasMission) items.push(["coverage", "Mission row legs"]);
+      if (auto.hasHeadlands) items.push(["headland", "Headland turns"]);
+      if (auto.hasTrace) items.push(["auto-trace", "Executed GPS trace"]);
+    } else if (currentCoveragePolygon()) items.push(["poly", "Field boundary"]);
+    if (!auto?.active && currentWaypoints.length) {
       items.push(["coverage", "Crop rows"]);
       items.push(["headland", "Headland turns"]);
     }
@@ -4221,7 +4230,10 @@ function init() {
         updateDownloads();
       },
       onStateChange() {
-        if (isAutoReconActive()) renderGenerateControl();
+        if (isAutoReconActive()) {
+          renderGenerateControl();
+          updateLegend();
+        }
       },
       onError(message) {
         setRunState("err", "GPS mission error", message);

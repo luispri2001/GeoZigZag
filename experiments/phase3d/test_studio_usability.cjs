@@ -11,7 +11,7 @@ const { join, resolve } = require("node:path");
 const { chromium } = require("playwright");
 
 const repoRoot = resolve(__dirname, "../..");
-const outDir = process.env.OUT_DIR || "/media/robotica/2TB/geozigzag_phase3d_runs/ui_usability";
+const outDir = process.env.OUT_DIR || "/media/robotica/2TB/geozigzag_phase3d_consolidation/ui";
 const chromePath = process.env.CHROME_PATH || "/usr/bin/google-chrome";
 
 async function startHarnessServer(sessionsDir) {
@@ -39,6 +39,7 @@ def proj_rows(s_end):
 
 decision = {
     "status": "provisional_geometry",
+    "longitudinal": {"status": "confirmed_observed", "endpoint_state": "observed", "reason": "synthetic observed", "observed_length_m": 9.2},
     "reason": "stable bilateral observed support and confirmed outer edges",
     "observations": 10,
     "travel_m": 5.8,
@@ -249,8 +250,12 @@ server.serve_forever()
     // 4. Geometry review & manual editing (row length 9.2 -> 18.0 m, pitch edit, disable 1 aisle, restore)
     assert.equal(await page.locator("#arAislesTable .ar-aisle-row").count(), 3);
     const origLen = await page.locator("#arRowLengthM").inputValue();
+    const originalRowPath = await page.locator('path[stroke="#15803d"]').first().getAttribute("d");
     await page.locator("#arRowLengthM").fill("18.0");
     await page.locator("#arRowLengthM").press("Tab");
+    assert.notEqual(await page.locator('path[stroke="#15803d"]').first().getAttribute("d"), originalRowPath);
+    assert.ok(await page.locator("#arGeneratePlanBtn").isDisabled());
+    await page.locator("#arConfirmLength").check();
     await page.locator("#arPitch_1").fill("1.10");
     await page.locator("#arPitch_1").press("Tab");
     // Disable aisle 2 and verify generated plan has 2 aisles instead of 3!
@@ -328,18 +333,18 @@ server.serve_forever()
       }
     }
 
-    // Record honest UX observations for the report
+    // Record viewport measurements and the checks exercised by this mock session.
     const deskScroll = report.viewports["1440x900"];
     if (deskScroll.sidebarScrollHeight > deskScroll.sidebarClientHeight * 1.4) {
       report.ux_observations.push(
-        `Sidebar height (${deskScroll.sidebarScrollHeight}px vs ${deskScroll.sidebarClientHeight}px viewport) requires scrolling between Step 1-2 and Step 3-5; collapsible/auto-scrolling step cards would improve single-screen ergonomics.`
+        `Sidebar content (${deskScroll.sidebarScrollHeight}px) exceeds the ${deskScroll.sidebarClientHeight}px viewport. Workflow cards can be collapsed.`
       );
     }
     report.ux_observations.push(
-      "Editing geometry in Step 3 updates the Leaflet map only after clicking Generate GPS mission (Step 4); live preview of edited row length/bearing before planning would further clarify beyond-range edits."
+      "The local map preview changed after editing the row length, before generating the mission."
     );
     report.ux_observations.push(
-      "Map Legend stays minimal ('Field boundary') in Auto recon mode and does not enumerate the green crop rows, teal aisles, amber headland turns, and blue GNSS execution trace."
+      "The Auto recon legend identifies displayed rows, aisles, reconnaissance views, mission turns and execution trace."
     );
 
     assert.deepEqual(report.page_errors, []);
