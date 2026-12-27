@@ -1,0 +1,23 @@
+# Phase 3D continuity log
+
+Branch `phase3d/consolidation`. Preserve the original audit and experimental branches.
+The integration at d330f44 contains 74226fd and 6404b88. d12d6e4 gates planning
+and dispatch on longitudinal evidence or recorded operator confirmation.
+Offline replay confirmed D01–D10 and withheld D11/D12. No live validation yet.
+The recovered runner stages a blind archived session and requires identical GPS bytes.
+D01_r2, D02, D06 and D09 matched offline. Use the existing 2 TB consolidation
+directory, never overwrite a run. One Gazebo, domain 221 on localhost, no hardware.
+
+## Recovery on December 27
+
+C2 UI, C3 clearance and C4 GNSS resumed in separate worktrees after quota interruption.
+The main worktree remains untouched. Follow the earlier REPORT.md ownership split.
+Neon's historical D09 analysis reports 980 s of command silence after local clearing
+and a 1.675 rad heading error. The causal mechanism is unverified in a new run.
+Next run M1a on D09 with bounded monitoring, then isolate costmap recovery and Goal 0.
+Compare D01/D02/D06 at (3.5,2), (1.8,2), (3.5,0) before selecting any configuration.
+In parallel extend endpoint observability and safe adaptive views for D10/D10b/D11/D12.
+M4a needs ten cold starts on D04/D11. A complete representative campaign precedes
+separate robustness arms. A safe refusal never counts as a completed mission.
+No experiments active at recovery. Neon could independently check planner attribution
+from captured bags once available. No external agent launch required.

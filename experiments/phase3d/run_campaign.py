@@ -1,6 +1,6 @@
 """Single-Gazebo Phase 3D frozen-configuration experimental validation runner.
 
-Executes every scenario through the frozen ee2bcac stack (zero algorithm edits):
+Uses a versioned Studio stack, optionally replaying a fixed sensor-only plan:
   GeoZigZag Studio HTTP API -> Active Recon -> Original WGS84 Coverage & Export -> Stock Nav2 (/fromLL).
 Preserves ALL outcomes (successes and failures), Studio screenshots, 3-layer metrics,
 per-aisle margin profiles, and 1-to-1 frame-synchronized videos on the 2 TB drive.
@@ -43,6 +43,9 @@ def run_phase3d_scenario(
     sim_base: Path,
     *,
     run_suffix: str = "",
+    record_navigation: bool = False,
+    spacing: float = 3.5,
+    frozen: Path | None = None,
 ) -> dict[str, Any]:
     runs_root = Path(runs_root).resolve()
     sim_base = Path(sim_base).resolve(strict=True)
@@ -65,12 +68,16 @@ def run_phase3d_scenario(
 
     run_dir.mkdir(parents=True, exist_ok=False)
     spawn_yaml = run_dir / "spawn_sim_only.yaml"
+    sessions_dir = run_dir / "studio_sessions"
+    session_id = f"p3d-{spec.run_id}"
+    spawn = dict(spawn_x_m=spec.spawn_x_m,spawn_y_m=spec.spawn_y_m,spawn_yaw_deg=spec.spawn_yaw_deg)
+    if frozen:
+        from .frozen import stage
+        spawn=stage(frozen,sessions_dir/session_id)
     spawn_meta = _write_simulator_spawn_yaml(
         scene_dir,
         spawn_yaml,
-        spawn_x_m=spec.spawn_x_m,
-        spawn_y_m=spec.spawn_y_m,
-        spawn_yaw_deg=spec.spawn_yaw_deg,
+        **spawn,
     )
     scene_meta = json.loads((scene_dir / "scene.json").read_text(encoding="utf-8"))
     sessions_dir = run_dir / "studio_sessions"
@@ -94,7 +101,9 @@ def run_phase3d_scenario(
         "gaps": [list(g) for g in spec.field.gaps],
         "spawn": spawn_meta["robot_pose"],
         "operator_edits": spec.operator_edits or {},
-        "frozen_config_commit": "ee2bcac",
+        "frozen_config_commit": sp.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),
+        "frozen_source":str(frozen) if frozen else None,
+        "spacing_m":spacing,
         "scene_dir": str(scene_dir),
         "session_id": session_id,
         "single_gazebo_no_restart": True,
@@ -116,7 +125,7 @@ def run_phase3d_scenario(
         GZZ3_CONTACTS=str(sim_base / "libcontacts.so"),
     )
 
-    sim = vid = nav2 = srv = display = None
+    sim = vid = nav2 = srv = display = recorder = None
     exec_start_sim_s: float | None = None
     started_wall = time.time()
 
@@ -240,31 +249,34 @@ def run_phase3d_scenario(
         _save()
 
         # 4. Run active automatic reconnaissance with FROZEN budgets (44 views, 13.0 m, 300 s)
-        sess = _api_json(
-            f"{base_url}/api/auto-recon/sessions",
-            method="POST",
-            body={
-                "session_id": session_id,
-                "max_views": 44,
-                "max_travel_m": 13.0,
-                "max_elapsed_s": 300.0,
-            },
-        )
-        recon_deadline = time.monotonic() + 340.0
-        live_shot_taken = False
-        while sess.get("running"):
-            if sim.poll() is not None:
-                raise RuntimeError("Gazebo exited during automatic reconnaissance")
-            if time.monotonic() > recon_deadline:
-                _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/cancel", method="POST")
-                raise RuntimeError("Reconnaissance exceeded wall deadline")
-            prog = sess.get("progress") or {}
-            if not live_shot_taken and int(prog.get("observations") or 0) >= 3:
-                if _capture_studio_screenshot(f"{base_url}/web/index.html", session_id, run_dir / "studio_recon_live.png"):
-                    rec["studio_recon_live_png"] = str(run_dir / "studio_recon_live.png")
-                live_shot_taken = True
-            time.sleep(1.0)
+        if frozen:
             sess = _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}")
+        else:
+            sess = _api_json(
+                f"{base_url}/api/auto-recon/sessions",
+                method="POST",
+                body={
+                    "session_id": session_id,
+                    "max_views": 44,
+                    "max_travel_m": 13.0,
+                    "max_elapsed_s": 300.0,
+                },
+            )
+            recon_deadline = time.monotonic() + 340.0
+            live_shot_taken = False
+            while sess.get("running"):
+                if sim.poll() is not None:
+                    raise RuntimeError("Gazebo exited during automatic reconnaissance")
+                if time.monotonic() > recon_deadline:
+                    _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/cancel", method="POST")
+                    raise RuntimeError("Reconnaissance exceeded wall deadline")
+                prog = sess.get("progress") or {}
+                if not live_shot_taken and int(prog.get("observations") or 0) >= 3:
+                    if _capture_studio_screenshot(f"{base_url}/web/index.html", session_id, run_dir / "studio_recon_live.png"):
+                        rec["studio_recon_live_png"] = str(run_dir / "studio_recon_live.png")
+                    live_shot_taken = True
+                time.sleep(1.0)
+                sess = _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}")
         rec["stages"]["reconnaissance"] = sess.get("status")
         rec["recon_reason"] = sess.get("reason")
         _save()
@@ -298,7 +310,8 @@ def run_phase3d_scenario(
             err_msg = http_exc.read().decode("utf-8", errors="replace")
             rec["stages"]["gps_planning"] = "REJECTED"
             rec["failure"] = f"Planner rejected mission ({http_exc.code}): {err_msg}"
-            rec["status"] = "PLAN_REJECTED"
+            rec["status"] = "SAFE_REJECTION" if "Indeterminate row length" in err_msg else "PLAN_REJECTED"
+            _capture_studio_screenshot(f"{base_url}/web/index.html",session_id,run_dir/"studio_mission.png")
             _save()
             return rec
 
@@ -327,6 +340,11 @@ def run_phase3d_scenario(
             rec["studio_mission_png"] = str(run_dir / "studio_mission.png")
 
         # 6. Bring up stock robot_localization + Nav2 on the SAME live Gazebo
+        if frozen and (sessions_dir/session_id/"mission/waypoints.yaml").read_bytes()!=next(frozen.glob("studio_sessions/*/mission/waypoints.yaml")).read_bytes():
+            raise ValueError("Paired GPS YAML changed")
+        if record_navigation:
+            from .navigation import capture
+            recorder=capture(run_dir,sim_base,spacing)
         nav2 = _start_nav2()
         wait_for(nav2, run_dir / "nav2.log", "Managed nodes are active", 45)
         nav2_ready_deadline = time.monotonic() + 25.0
@@ -346,9 +364,12 @@ def run_phase3d_scenario(
         time.sleep(2.0)
         rec["stages"]["nav2_stack"] = "ACTIVE"
 
+        if recorder:
+            for topic in ("/global_odom","/plan","/cmd_vel_nav","/wildboar_sim/cmd_vel"):
+                wait_for(recorder,run_dir/"navigation/record.log",f"Subscribed to topic '{topic}'",10)
         decision_path = sessions_dir / session_id / "recon" / "decision.json"
         dec_data = json.loads(decision_path.read_text(encoding="utf-8"))
-        if dec_data.get("history"):
+        if not frozen and dec_data.get("history"):
             exec_start_sim_s = float(dec_data["history"][-1].get("stamp_s", 0.0)) + 1.0
         _save()
 
@@ -359,7 +380,7 @@ def run_phase3d_scenario(
             method="POST",
             body={
                 "executor": "nav2",
-                "min_spacing_m": 3.5,
+                "min_spacing_m": spacing,
                 "timeout_s": exec_timeout_s - 20.0,
             },
         )
@@ -367,12 +388,17 @@ def run_phase3d_scenario(
         while ex.get("running"):
             if sim.poll() is not None:
                 raise RuntimeError("Gazebo exited during Nav2 GPS execution")
+            if (recorder and recorder.poll() is not None) or shutil.disk_usage(run_dir).free<16*GIB:
+                _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution/cancel",method="POST")
+                raise RuntimeError("Storage or recorder failure")
             if time.monotonic() > exec_deadline:
                 _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution/cancel", method="POST")
                 raise RuntimeError(f"Nav2 GPS execution exceeded {exec_timeout_s:.0f} s wall ceiling")
             time.sleep(1.5)
             ex = _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution")
 
+        if (ex.get("result") or {}).get("dispatch_ns"):
+            exec_start_sim_s=ex["result"]["dispatch_ns"]*1e-9
         rec["stages"]["nav2_execution"] = ex.get("raw_status") or ex.get("status")
         rec["execution_api_summary"] = {
             "status": ex.get("status"),
@@ -397,6 +423,8 @@ def run_phase3d_scenario(
         rec["failure"] = str(exc)
         _save()
     finally:
+        if recorder:
+            rec.setdefault("process_rc",{})["recorder"]=stop(recorder)
         for name, proc in [("nav2", nav2), ("studio_server", srv), ("video", vid), ("gazebo", sim), ("xvfb", display)]:
             rec.setdefault("process_rc", {})[name] = stop(proc)
         rec["total_wall_s"] = round(time.time() - started_wall, 2)
@@ -428,6 +456,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs-root", type=Path, default=Path("/media/robotica/2TB/geozigzag_phase3d_runs"))
     parser.add_argument("--sim-base", type=Path, default=Path("/media/robotica/2TB/geozigzag_phase3d_runs/sim_base"))
     parser.add_argument("--suffix", default="")
+    parser.add_argument("--record-navigation",action="store_true")
+    parser.add_argument("--spacing",type=float,choices=[1.8,3.5],default=3.5)
+    parser.add_argument("--frozen",type=Path)
     args = parser.parse_args(argv)
 
     all_specs = build_phase3d_specs()
@@ -437,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     summaries = []
     for spec in selected:
         print(f"=== PHASE 3D: {spec.run_id} ({spec.title}) ===", flush=True)
-        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix)
+        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen)
         ev = rec.get("evaluation") or {}
         summary = {
             "run_name": rec["run_name"],

@@ -191,7 +191,7 @@ def build_phase3d_specs() -> list[Scenario3D]:
             ),
             spawn_y_m=-0.15,
             spawn_yaw_deg=-4.0,
-            operator_edits={"row_length_m": 18.0},
+            operator_edits={"row_length_m": 18.0, "confirm_length": True},
             scene_alias="D11_long18_beyond_sensor_blind",
         ),
     ]
