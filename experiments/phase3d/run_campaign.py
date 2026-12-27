@@ -152,6 +152,9 @@ def run_phase3d_scenario(
         if config.count("w_traversal_cost: 2.0") != 1 or spacing != 3.5:
             raise ValueError("Unexpected ThetaStar baseline")
         config = config.replace("w_traversal_cost: 2.0", "w_traversal_cost: 0.0")
+    if arm in ("recovery", "distance"):
+        from .recovery import configure
+        config = configure(config, run_dir, arm)
     params.write_text(config)
     _save()
 
@@ -400,7 +403,7 @@ def run_phase3d_scenario(
         last_goal = 0
         changed = time.monotonic()
         while ex.get("running"):
-            completed = int(ex.get("completed_goals") or 0)
+            completed = int(ex.get("current_waypoint", ex.get("completed_goals")) or 0)
             if completed > last_goal:
                 last_goal, changed = completed, time.monotonic()
             log_text = (run_dir / "nav2.log").read_text(errors="replace")
@@ -484,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--record-navigation",action="store_true")
     parser.add_argument("--spacing",type=float,choices=[1.8,3.5],default=3.5)
     parser.add_argument("--frozen",type=Path)
-    parser.add_argument("--arm",choices=["baseline","zero-cost"],default="baseline")
+    parser.add_argument("--arm",choices=["baseline","zero-cost","recovery","distance"],default="baseline")
     args = parser.parse_args(argv)
 
     all_specs = build_phase3d_specs()

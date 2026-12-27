@@ -21,3 +21,15 @@ M4a needs ten cold starts on D04/D11. A complete representative campaign precede
 separate robustness arms. A safe refusal never counts as a completed mission.
 No experiments active at recovery. Neon could independently check planner attribution
 from captured bags once available. No external agent launch required.
+
+## M1a live checkpoint
+
+Published d3d2b16. M1a started from 7c1ebff at nav/e2e/D09_rows8_reg_wide_M1a,
+replaying D09's GPS bytes from the estimated end of survey. All requested topics
+subscribed. Goal 0 was (-0.03, 0.24) in map. Progress failure after 29.44 wall
+seconds, local clear and repeated FollowPath aborts reproduced. Await bag analysis.
+The running API reports current_waypoint, whereas completed_goals is terminal.
+Use the live key for the 120 s guard. M1b substitutes a one-second Wait at both
+empty local clears only. M1c additionally triggers replanning after 0.15 m of
+translation (the progress radius), retaining the original goal tolerances.
+These simulation-only trees do not apply to a sensor-backed costmap.
