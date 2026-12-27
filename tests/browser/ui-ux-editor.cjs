@@ -31,7 +31,7 @@ async function enterCoverageSurvey(page) {
 
 async function selectRun(page, runId) {
   await enterCoverageSurvey(page);
-  const details = page.locator(".previous-runs");
+  const details = page.locator(".previous-runs:has(#surveyRunSelect)");
   if (!await details.evaluate(el => el.open)) {
     await details.locator("summary").click();
   }

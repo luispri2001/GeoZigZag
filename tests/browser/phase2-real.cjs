@@ -114,7 +114,7 @@ test("ROBUST reference runs preserve status, source, geometry and frame", async 
     await page.goto(url,{waitUntil:"domcontentloaded"});
     await page.locator("#coverageTab").click();
     await page.locator("#surveyTab").click();
-    await page.locator(".previous-runs summary").click();
+    await page.locator(".previous-runs:has(#surveyRunSelect) > summary").click();
     const runs = await (await page.request.get(new URL("/api/phase2/runs",url).href)).json();
     for (const [bag,mode,status,source,waypoints] of cases) {
       const match = runs.runs.find(run => run.run_id.endsWith(`geozigzag_${bag}__${mode}`));

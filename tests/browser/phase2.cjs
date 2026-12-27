@@ -233,7 +233,7 @@ test("Phase 2 imports, validates, reviews, plans and exports a local-metric miss
     await page.locator("#phase2CancelBtn").click();
     await page.locator("#phase2JobStatus").getByText(/cancelled/i).waitFor();
 
-    await page.locator(".previous-runs summary").click();
+    await page.locator(".previous-runs:has(#surveyRunSelect) > summary").click();
     await page.locator("#surveyRunSelect option").nth(1).waitFor({ state: "attached" });
     await page.selectOption("#surveyRunSelect", runId);
     await page.locator("#surveyParamsList .parameter-review-row[data-parameter='row_anchor_xy_odom_m']").waitFor();
@@ -294,7 +294,7 @@ async function withPhase2Page(run) {
 
 async function openSavedRun(page, id = runId) {
   await openCoverageSurvey(page);
-  await page.locator(".previous-runs summary").click();
+  await page.locator(".previous-runs:has(#surveyRunSelect) > summary").click();
   await page.selectOption("#surveyRunSelect", id);
   await page.locator("#parameterInput-row_spacing_m").waitFor();
 }
