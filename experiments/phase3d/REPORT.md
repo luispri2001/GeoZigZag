@@ -5,6 +5,47 @@ The [independent audit](AUDIT_74226fd.md) and [frozen campaign](NEON_6404b88.md)
 | ID | Owner | Dependency | Acceptance and evidence | Status |
 |---|---|---|---|---|
 | C1 | Root | Branch integration | Endpoint gate, GPS provenance, single simulator, campaign and final regression in geozigzag_phase3d_consolidation | Active |
-| C2 | Frontend | Branch integration | Studio states, live edits, responsive panel, legend, browser tests and screenshots in ui | Ready |
-| C3 | Offline validation | Historical runs | Twelve-scene clearance table, explicit margin, reproducible evaluator under experiments/phase3d | Ready |
-| C4 | Sensors | Audit safeguards | Fresh coherent GNSS/IMU gate, waiting, cancellation and cold-start tests under experiments/phase3b and tests | Ready |
+| C2 | Frontend | Branch integration | Studio states, live edits, responsive panel, legend, browser tests and screenshots in ui | Integrated |
+| C3 | Offline validation | Historical runs | Twelve-scene clearance table, explicit margin, reproducible evaluator under experiments/phase3d | Integrated |
+| C4 | Sensors | Audit safeguards | Fresh coherent GNSS/IMU gate, waiting, cancellation and cold-start tests under experiments/phase3b and tests | Integrated |
+
+## Directed experiments on the consolidation branch
+
+These are simulations. The unmodified D09 agricultural YAML (175 points,
+SHA256 dcbbe91fad10d4bcb2e9fe26d53d31269b784979f7067c639b151e3e946ccff5)
+produced 40 goals. Each run replayed the same sensor-derived start and
+GPS export. The 1 Hz rate trigger in Humble was replaced in M1c by a stock
+DistanceController at 0.15 m, the existing progress radius. All cases kept
+the stateful goal checker (0.06 m, 0.12 rad), 20 s progress timeout,
+RotationShim, RPP collision detection, costmap dimensions and velocity limits.
+
+| Run | Commit | Single change from preceding arm | Outcome |
+|---|---|---|---|
+| M1a | 7c1ebff | Instrumented baseline | 0/40, progress failure then local clear, repeated aborts, controller shutdown -9 |
+| M1b | 13a6df2 | Replace empty local clears with one-second Wait | 0/40, control resumed after failure, global clear then planner shutdown -9 |
+| M1c | 5f28592 | Replan by translation | 40/40, 7/7 aisles, zero recorded crop contacts, 515.59 wall seconds in executor |
+
+M1a and M1b show the failure moving from controller to planner after changing
+the local recovery. They support a costmap currency problem. Neither directly
+measures the internal InflationLayer flag. M1c avoided the progress failure
+on this run. A separate global recovery test is still needed. The first
+waypoint entered XY tolerance before yaw converged. The stateful checker
+can latch XY, so simultaneous satisfaction in sampled EKF data is a separate
+test from action success. Fourteen TF extrapolation messages requested data
+1–2 ms ahead of the latest transform. Preserve these warnings in simulation
+evidence and recheck timing before deployment.
+
+Over 102,800 poses in the M1c action interval, including finite stem radii,
+minimum gaps were −18.74 mm for the historical disk, −10.79 mm for the
+historical Nav2 polygon and +126.78 mm for the URDF hull. The legacy
+center-based disk metric of −9.7 mm excludes stem radius. Mean aisle RMSE
+was 118.2 mm. Successful completion alone cannot establish acceptable tracking.
+See the [historical envelope study](CLEARANCES.md) for model limitations.
+
+Five D04 and five D11 cold starts at 5f28592 each recorded one stationary,
+anchored gnss_imu observation and zero mover invocations. These runs
+test view zero only. The archived rigid-frame check covered 217 views
+from all twelve usable sessions. The maximum absolute XYZ discrepancy
+between independently transformed local clouds and stored survey points
+was 1.396 micrometres. Three transformed frames preserved endpoint decisions
+and evidence counts. See PHASE3D_HANDOFF.md for ongoing experiments.

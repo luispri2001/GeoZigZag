@@ -156,10 +156,21 @@ def audit_one(code: str, run: Path, reference_root: Path):
     session = run / "studio_sessions" / metadata["session_id"]
     decision = json.loads((session / "recon/decision.json").read_text())
     execution = json.loads((session / "execution/execution_result.json").read_text())
-    boundary_s = float(decision["history"][-1]["stamp_s"]) + 1.0
+    # Frozen replays have an independent clock. Their archived observation
+    # timestamps cannot delimit the execution in the current world.
+    if metadata.get("frozen_source") and not execution.get("dispatch_ns"):
+        raise ValueError("Frozen replay requires a recorded dispatch timestamp")
+    boundary_s = (execution["dispatch_ns"] * 1e-9 if execution.get("dispatch_ns")
+                  else float(decision["history"][-1]["stamp_s"]) + 1.0)
     poses = read_pose_rows(run / "world/poses.csv", boundary_s)
+    if execution.get("terminal_ns"):
+        poses = poses[poses[:, 0] <= execution["terminal_ns"] * 1e-9]
+        if len(poses) < 2:
+            raise ValueError("No execution poses in action interval")
     stems, stem_radii, names = stems_from_world(run / "world/track.world")
     nav_cfg = reference_root / "sim_base/install/geozigzag_gazebo/share/geozigzag_gazebo/config/nav2/phase3c_nav2.yaml"
+    if (run / "navigation/phase3c_nav2.yaml").exists():
+        nav_cfg = run / "navigation/phase3c_nav2.yaml"
     import yaml
     config = yaml.safe_load(nav_cfg.read_text())
     raw_xy = config["local_costmap"]["local_costmap"]["ros__parameters"]["footprint"]

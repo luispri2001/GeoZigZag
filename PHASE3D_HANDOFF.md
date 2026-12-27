@@ -108,3 +108,13 @@ historical sessions. The maximum absolute XYZ discrepancy was 1.396 micrometres.
 Three rigid frame changes per scene preserved all evidence counts and decisions.
 Saved in rigid_frames.json. Reproduce with python3 -m experiments.phase3d.frame_check
 followed by the individual run directories. M1c passed goal 25 of 40 at this checkpoint.
+
+## M1c completion
+
+M1c 40/40 goals, 7/7 aisles, zero recorded contacts, mean aisle RMSE
+118.2 mm. All 102800 execution poses give minima −18.74/−10.79/+126.78 mm
+(disk/Nav2/URDF including stem radii). 4838 of 5141 estimates associated
+to directed legs, registration residual 0.815 mm. Fourteen 1–2 ms TF future
+extrapolations. See REPORT.md. M4a complete and inactive voxel generator
+published at 3475e60. adaptive11 reached lateral convergence at view 14,
+14.812 m estimated, zero in-range views. Exterior survey in progress.
