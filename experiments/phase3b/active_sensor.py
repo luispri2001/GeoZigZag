@@ -65,6 +65,9 @@ GEOD = Geod(ellps="WGS84")
 MAX_SYNC_NS = 40_000_000
 MAX_POSE_AGE_NS = 200_000_000
 MAX_SENSOR_AGE_NS = 500_000_000
+MAX_GNSS_IMU_SKEW_NS = 250_000_000
+MAX_ANCHOR_SOURCE_AGE_NS = 500_000_000
+MAX_ANCHOR_WALL_AGE_S = 1.0
 MAX_WALL_WAIT_S = 15.0
 MAX_STATIONARY_SPEED_MPS = 0.03
 MAX_STATIONARY_YAW_RATE_RADPS = 0.05
@@ -78,6 +81,47 @@ BASE_LINK_GROUND_HEIGHT_M = 0.20755
 def _stamp_ns(message: Any) -> int:
     stamp = message.header.stamp
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def geographic_inputs_ready(gnss, imu, ros_now_ns: int, wall_now_s: float) -> tuple[bool, str]:
+    """Check recent fix/IMU samples can establish an ENU anchor without fallback."""
+    if ros_now_ns <= 0:
+        return False, "waiting_for_ros_clock"
+    valid_fixes = [sample for sample in gnss if valid_fix(sample[2])]
+    if len(valid_fixes) < 2:
+        return False, "waiting_for_two_valid_gnss_fixes"
+    latest = valid_fixes[-1]
+    fix_ns, fix_wall, fix = latest
+    imu_ns, imu_wall, imu_msg = imu[-1] if imu else (0, 0.0, None)
+    if not fix.header.frame_id:
+        return False, "gnss_frame_id_missing"
+    if not imu_msg or not imu_msg.header.frame_id:
+        return False, "imu_frame_id_missing"
+    if fix_ns <= 0 or imu_ns <= 0:
+        return False, "waiting_for_nonzero_sensor_stamps"
+    for label, stamp_ns, wall_s in (("gnss", fix_ns, fix_wall), ("imu", imu_ns, imu_wall)):
+        ros_age = ros_now_ns - stamp_ns
+        wall_age = wall_now_s - wall_s
+        if ros_age < -100_000_000 or ros_age > MAX_ANCHOR_SOURCE_AGE_NS:
+            return False, f"{label}_stamp_not_recent"
+        if wall_age < 0 or wall_age > MAX_ANCHOR_WALL_AGE_S:
+            return False, f"{label}_receive_not_recent"
+    if abs(fix_ns - imu_ns) > MAX_GNSS_IMU_SKEW_NS:
+        return False, "gnss_imu_timestamp_skew"
+    matching = [sample for sample in valid_fixes if sample[2].header.frame_id == fix.header.frame_id
+                and 0 <= fix_ns - sample[0] <= MAX_ANCHOR_SOURCE_AGE_NS
+                and 0 <= wall_now_s - sample[1] <= MAX_ANCHOR_WALL_AGE_S]
+    if len({sample[0] for sample in matching}) < 2:
+        return False, "waiting_for_coherent_gnss_samples"
+    try:
+        orientation = np.asarray((imu_msg.orientation.x, imu_msg.orientation.y,
+                                  imu_msg.orientation.z, imu_msg.orientation.w), dtype=float)
+        norm = float(np.linalg.norm(orientation))
+    except (AttributeError, TypeError, ValueError):
+        return False, "invalid_imu_orientation"
+    if not math.isfinite(norm) or norm < 1e-12:
+        return False, "invalid_imu_orientation"
+    return True, "geographic_reference_ready"
 
 
 def _wrap(angle: float) -> float:
@@ -232,6 +276,8 @@ class Sensor(Node):
         self._gnss_origin_ll: tuple[float, float] | None = None
         self._gnss_lever: np.ndarray | None = None
         self._imu_mount: np.ndarray | None = None
+        self._gnss_frame_id: str | None = None
+        self._imu_frame_id: str | None = None
         self.geographic_anchor: dict[str, Any] | None = None
         self._tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=False)
@@ -268,16 +314,24 @@ class Sensor(Node):
         self._append(self._odom, message)
         stamp_ns = _stamp_ns(message)
         p = message.pose.pose.position
-        odom_yaw = _yaw(_quat_matrix(message.pose.pose.orientation))
+        try:
+            odom_yaw = _yaw(_quat_matrix(message.pose.pose.orientation))
+        except ValueError:
+            return
         curr = (float(p.x), float(p.y), odom_yaw)
         imu_item = self._nearest_before(self._imu, stamp_ns)
         if self._imu_mount is None and imu_item is not None:
             try:
                 self._ensure_imu_mount(imu_item[2].header.frame_id)
-            except TransformException:
+            except (TransformException, ValueError):
                 pass
         if imu_item is not None and self._imu_mount is not None and stamp_ns - imu_item[0] <= MAX_POSE_AGE_NS:
-            imu_yaw = self._imu_base_yaw(imu_item[2])
+            if imu_item[2].header.frame_id != self._imu_frame_id:
+                return
+            try:
+                imu_yaw = self._imu_base_yaw(imu_item[2])
+            except ValueError:
+                return
             if self._odom_imu_offset is None:
                 self._odom_imu_offset = _wrap(odom_yaw - imu_yaw)
                 self._int_x, self._int_y, self._int_yaw = curr[0], curr[1], odom_yaw
@@ -301,6 +355,55 @@ class Sensor(Node):
             self._append(self._gnss, message)
         else:
             self._gnss.clear()
+
+    def wait_for_geographic_anchor(
+        self, *, timeout_s: float, is_cancelled=None, on_wait=None,
+    ) -> bool:
+        """Wait for fresh, frame-coherent GNSS/IMU and an exact antenna/base TF."""
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("anchor timeout must be a positive finite duration")
+        deadline = time.monotonic() + timeout_s
+        next_report = 0.0
+        reason = "waiting_for_gnss_imu"
+        while time.monotonic() < deadline:
+            if is_cancelled is not None and is_cancelled():
+                return False
+            rclpy.spin_once(self, timeout_sec=0.05)
+            now_wall = time.monotonic()
+            ready, reason = geographic_inputs_ready(
+                self._gnss, self._imu, self.get_clock().now().nanoseconds, now_wall
+            )
+            if ready:
+                fix_ns, _, fix = self._gnss[-1]
+                imu_item = self._nearest_before(self._imu, max(fix_ns, self._imu[-1][0]))
+                if imu_item is not None:
+                    try:
+                        self._ensure_imu_mount(imu_item[2].header.frame_id)
+                        pose = self._gnss_imu_global_pose(fix_ns, imu_item[2])
+                    except (TransformException, ValueError) as exc:
+                        reason = f"waiting_for_geographic_tf: {exc}"
+                    else:
+                        if pose is not None and all(math.isfinite(float(v)) for v in pose):
+                            self._origin_pose = pose
+                            self._pose_mode = "gnss_imu"
+                            anchor_lat, anchor_lon = xy_to_ll(
+                                float(pose[0]), float(pose[1]),
+                                float(self._gnss_origin_ll[0]), float(self._gnss_origin_ll[1]),
+                            )
+                            self.geographic_anchor = {
+                                "datum": "WGS84", "frame": "ENU",
+                                "origin_wgs84": [float(anchor_lat), float(anchor_lon)],
+                                "origin_yaw_enu_rad": float(pose[2]),
+                                "pose_source": "gnss_imu",
+                                "gnss_topic": self._topics["gnss"],
+                                "imu_topic": self._topics["imu"],
+                            }
+                            return True
+                        reason = "waiting_for_aligned_gnss_imu_pose"
+            if on_wait is not None and now_wall >= next_report:
+                on_wait(reason, max(0.0, deadline - now_wall))
+                next_report = now_wall + 0.5
+        return False
 
     @staticmethod
     def _nearest_before(items: deque, stamp_ns: int) -> tuple[int, float, Any] | None:
@@ -342,10 +445,13 @@ class Sensor(Node):
         return None
 
     def _ensure_imu_mount(self, imu_frame: str) -> None:
+        if not imu_frame or (self._imu_frame_id is not None and imu_frame != self._imu_frame_id):
+            raise ValueError("IMU frame missing or changed")
         if self._imu_mount is not None:
             return
         transform = self._tf_buffer.lookup_transform(BASE_FRAME, imu_frame, Time(), timeout=Duration(seconds=0.5))
         self._imu_mount = _quat_matrix(transform.transform.rotation)
+        self._imu_frame_id = imu_frame
 
     def _imu_base_yaw(self, imu: Imu) -> float:
         if self._imu_mount is None:
@@ -356,7 +462,7 @@ class Sensor(Node):
 
     def _gnss_imu_global_pose(self, target_ns: int, imu_msg: Imu) -> tuple[float, float, float] | None:
         """Stationary GNSS+IMU base_link pose in local ENU (eliminates skid-steer turn creep)."""
-        if self._imu_mount is None:
+        if self._imu_mount is None or imu_msg.header.frame_id != self._imu_frame_id:
             return None
         recent = [
             item for item in self._gnss
@@ -367,12 +473,20 @@ class Sensor(Node):
         # Average up to 5 recent stationary fixes (robot is stationary during observe()).
         selected = recent[-5:]
         frame_id = selected[-1][2].header.frame_id
+        if (not frame_id or any(item[2].header.frame_id != frame_id for item in selected)
+                or (self._gnss_frame_id is not None and frame_id != self._gnss_frame_id)
+                or time.monotonic() - selected[-1][1] > MAX_ANCHOR_WALL_AGE_S):
+            return None
         if self._gnss_lever is None and frame_id:
             try:
                 tr = self._tf_buffer.lookup_transform(
                     BASE_FRAME, frame_id, Time(), timeout=Duration(seconds=0.3),
                 ).transform.translation
                 self._gnss_lever = np.asarray((float(tr.x), float(tr.y), float(tr.z)), dtype=np.float64)
+                if not np.all(np.isfinite(self._gnss_lever)):
+                    self._gnss_lever = None
+                    return None
+                self._gnss_frame_id = frame_id
             except TransformException:
                 return None
         if self._gnss_lever is None:
@@ -413,27 +527,36 @@ class Sensor(Node):
         self._pose_history.append((odom_item[0], self._int_x, self._int_y, self._int_yaw))
         return self._int_x, self._int_y, self._int_yaw
 
-    def observe(self, index: int) -> dict[str, Any]:
+    def observe(self, index: int, *, is_cancelled=None) -> dict[str, Any]:
         if type(index) is not int or index < 0:
             raise ValueError("observation index must be a nonnegative integer")
         archive = self.output_dir / f"view_{index:02d}.npz"
         if archive.exists():
             raise FileExistsError(f"refusing to overwrite observation archive: {archive}")
+        if self._pose_mode != "gnss_imu" or self.geographic_anchor is None:
+            raise RuntimeError("GNSS/IMU geographic anchor must be established before RGB-D acquisition")
         deadline = time.monotonic() + MAX_WALL_WAIT_S
-        # On the first observation, if a GNSS publisher exists, wait briefly so View 0
-        # does not race ahead on wheel_imu (odom frame) before gnss_imu (ENU frame).
-        if self._pose_mode is None and self.count_publishers(self._topics["gnss"]) > 0:
-            gnss_wait = time.monotonic() + 2.5
-            while time.monotonic() < gnss_wait and len(self._gnss) < 2:
-                rclpy.spin_once(self, timeout_sec=0.05)
         bundle = None
+        gnss_pose = None
         while time.monotonic() < deadline:
+            if is_cancelled is not None and is_cancelled():
+                raise InterruptedError("cancelled_while_waiting_for_sensor_bundle")
             rclpy.spin_once(self, timeout_sec=0.05)
             bundle = self._select_bundle()
             if bundle is not None:
-                break
+                candidate_imu = bundle[-1][2]
+                candidate_stamp = max(_stamp_ns(bundle[0]), _stamp_ns(bundle[1]))
+                try:
+                    self._ensure_imu_mount(candidate_imu.header.frame_id)
+                    gnss_pose = self._gnss_imu_global_pose(candidate_stamp, candidate_imu)
+                except (TransformException, ValueError):
+                    gnss_pose = None
+                if gnss_pose is not None:
+                    break
         if bundle is None:
             raise TimeoutError("no fresh stationary synchronized RGB-D/CameraInfo/odom/IMU bundle")
+        if gnss_pose is None:
+            raise TimeoutError("no fresh GNSS fix aligned with RGB-D exposure and IMU")
         rgb, depth, rgb_info, depth_info, odom_item, imu_item = bundle
         target_ns = max(_stamp_ns(rgb), _stamp_ns(depth))
         if rgb.header.frame_id != depth.header.frame_id:
@@ -454,19 +577,12 @@ class Sensor(Node):
             self._ensure_imu_mount(imu_item[2].header.frame_id)
         except TransformException as exc:
             raise RuntimeError(f"exact sensor/base TF unavailable at exposure: {exc}") from exc
-        gnss_pose = self._gnss_imu_global_pose(target_ns, imu_item[2])
-        if not self._use_sim_time and gnss_pose is None:
-            raise RuntimeError("Real reconnaissance requires a fresh GNSS+IMU pose and antenna TF")
-        if self._pose_mode is None:
-            self._pose_mode = "gnss_imu" if gnss_pose is not None else "wheel_imu"
-        if self._pose_mode == "gnss_imu":
-            if gnss_pose is None:
-                raise RuntimeError("GNSS+IMU pose lost after locking gnss_imu reconnaissance frame")
-            global_pose = gnss_pose
-            pose_source = "gnss_imu"
-        else:
-            global_pose = self._causal_global_pose(target_ns)
-            pose_source = "wheel_imu"
+        # Re-evaluate the exact exposure after frame checks. Never lock a geographic
+        # reconnaissance session to wheel odometry when a fix is late or unavailable.
+        global_pose = self._gnss_imu_global_pose(target_ns, imu_item[2])
+        if global_pose is None:
+            raise RuntimeError("GNSS+IMU pose lost at RGB-D exposure")
+        pose_source = "gnss_imu"
         if self._origin_pose is None:
             self._origin_pose = global_pose
             if pose_source == "gnss_imu" and self._gnss_origin_ll is not None:

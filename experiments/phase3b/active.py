@@ -238,6 +238,7 @@ def run(
     fov_half_tan=0.78,
     robot_ns=None,
     use_sim_time=None,
+    anchor_timeout_s=30.0,
 ):
     import rclpy
     from .active_sensor import Sensor, _env_use_sim_time
@@ -246,6 +247,8 @@ def run(
     from .terrain_drive import _validate_simulation_environment
 
     sim_time = _env_use_sim_time() if use_sim_time is None else bool(use_sim_time)
+    if not math.isfinite(float(anchor_timeout_s)) or anchor_timeout_s <= 0:
+        raise ValueError("anchor_timeout_s must be a positive finite duration")
     if sim_time:
         _validate_simulation_environment()
     out = Path(out).resolve()
@@ -275,7 +278,8 @@ def run(
         final_fit=None,
         geographic_anchor=None,
         policy="committed_adaptive_bilateral_sweep",
-        budgets=dict(max_views=max_views, max_travel=max_travel, max_elapsed=max_elapsed),
+        budgets=dict(max_views=max_views, max_travel=max_travel, max_elapsed=max_elapsed,
+                     anchor_timeout_s=min(float(anchor_timeout_s), float(max_elapsed))),
     )
     progress_path = out / "progress.json"
 
@@ -294,6 +298,7 @@ def run(
             "elapsed_wall_s": round(time.monotonic() - start, 3),
             "max_elapsed_s": max_elapsed,
             "geographic_anchor": sensor.geographic_anchor,
+            "anchor_timeout_remaining_s": (evidence_dict or {}).get("anchor_timeout_remaining_s"),
             "live_pose_wgs84": last_view.get("pose_wgs84") if last_view else None,
             "live_yaw_enu_rad": last_view.get("yaw_enu_rad") if last_view else None,
             "views_wgs84": views_ll,
@@ -313,15 +318,34 @@ def run(
     heading = 0.0
     last_step = 0.0
     confirm_turns = 0
-    _emit_progress("running", "initializing_sensors")
+    _emit_progress("waiting_for_geographic_anchor", "waiting_for_gnss_imu")
     try:
+        anchor_ready = sensor.wait_for_geographic_anchor(
+            timeout_s=min(float(anchor_timeout_s), float(max_elapsed)),
+            is_cancelled=lambda: cancel_flag[0],
+            on_wait=lambda reason, remaining: _emit_progress(
+                "waiting_for_geographic_anchor", reason,
+                evidence_dict={"anchor_timeout_remaining_s": round(remaining, 3)},
+            ),
+        )
+        if cancel_flag[0] or not anchor_ready:
+            if cancel_flag[0]:
+                raise _ReconCancelled("cancelled_while_waiting_for_geographic_anchor")
+            raise TimeoutError("GNSS/IMU geographic anchor unavailable before timeout")
+        report["geographic_anchor"] = sensor.geographic_anchor
+        _emit_progress("running", "geographic_anchor_ready")
         while not limits(
             len(views), travel, time.monotonic() - start,
             max_views=max_views, max_travel=max_travel, max_elapsed=max_elapsed,
         ):
             if cancel_flag[0]:
                 raise _ReconCancelled("cancelled_by_operator")
-            v = sensor.observe(len(views))
+            try:
+                v = sensor.observe(len(views), is_cancelled=lambda: cancel_flag[0])
+            except InterruptedError:
+                if cancel_flag[0]:
+                    raise _ReconCancelled("cancelled_while_waiting_for_sensor_bundle")
+                raise
             if views:
                 travel += math.dist(v["pose"][:2], views[-1]["pose"][:2])
             views.append(v)
@@ -542,6 +566,7 @@ def _cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-views", type=int, default=44)
     parser.add_argument("--max-travel", type=float, default=13.0)
     parser.add_argument("--max-elapsed", type=float, default=300.0)
+    parser.add_argument("--anchor-timeout", type=float, default=30.0)
     parser.add_argument("--robot-ns", default=None)
     args = parser.parse_args(argv)
     run(
@@ -550,6 +575,7 @@ def _cli(argv: list[str] | None = None) -> int:
         max_travel=args.max_travel,
         max_elapsed=args.max_elapsed,
         robot_ns=args.robot_ns,
+        anchor_timeout_s=args.anchor_timeout,
     )
     return 0
 
