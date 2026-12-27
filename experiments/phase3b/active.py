@@ -305,7 +305,9 @@ def run(
             "detected_rows_count": len(offsets),
             "bilateral_rows_count": sum(1 for flag in bilateral if flag),
             "edge_coverage": (evidence_dict or {}).get("edge_coverage", [0.0, 0.0]),
-            "ready": bool((evidence_dict or {}).get("ready", False)),
+            "longitudinal": report.get("longitudinal"),
+            "ready": bool((evidence_dict or {}).get("ready", False)
+                          and (report.get("longitudinal") or {}).get("status") == "confirmed_observed"),
             "current_rows_wgs84": _project_rows_wgs84(current_fit or {}, sensor.geographic_anchor),
         }
         _write_json_atomic(progress_path, payload)
@@ -318,6 +320,7 @@ def run(
     heading = 0.0
     last_step = 0.0
     confirm_turns = 0
+    flank = None
     _emit_progress("waiting_for_geographic_anchor", "waiting_for_gnss_imu")
     try:
         anchor_ready = sensor.wait_for_geographic_anchor(
@@ -424,7 +427,37 @@ def run(
             if sim_time and os.environ.get("GZZ_VIEW_ZERO_ONLY") == "1":
                 report.update(status="diagnostic_only", reason="stationary_view_zero")
                 break
-            if evidence["ready"]:
+            if evidence["ready"] or flank is not None:
+                from geozigzag.longitudinal import assess
+                from .active_sensor import DEPTH_MAX_M
+                from .flank import Flank
+
+                endpoint = assess(current, views, DEPTH_MAX_M)
+                item["longitudinal"] = report["longitudinal"] = endpoint
+                if (flank is None and sim_time and os.environ.get("GZZ_FLANK") == "1"
+                        and endpoint["status"] != "confirmed_observed"):
+                    flank = Flank.begin(current, v["pose"])
+                    report["policy"] = "adaptive_exterior_survey"
+                if flank is not None:
+                    action = flank.action(
+                        v, current, endpoint, max_travel - travel,
+                        min_observable_x_m=min_observable_x_m, fov_half_tan=fov_half_tan,
+                        ground_z_tol_m=ground_z_tol_m,
+                    )
+                    item["exterior_action"] = action
+                    _emit_progress("running", action["reason"], current, evidence)
+                    if action.get("complete"):
+                        if evidence["ready"] and endpoint["status"] == "confirmed_observed":
+                            report.update(status="provisional_geometry", reason="observed_end_and_returned")
+                        else:
+                            report["reason"] = "unconfirmed_after_return"
+                        break
+                    if "step_m" not in action or len(views) >= max_views:
+                        report["reason"] = action["reason"] if "step_m" not in action else "view_budget"
+                        break
+                    move(sensor, out, len(views), action["turn_rad"], action["step_m"],
+                         start + max_elapsed, cancel_flag=cancel_flag)
+                    continue
                 report.update(
                     status="provisional_geometry",
                     reason="stable bilateral observed support and confirmed outer edges",

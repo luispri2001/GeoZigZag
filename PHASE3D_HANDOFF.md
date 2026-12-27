@@ -56,3 +56,14 @@ absolute XY difference between active_fit(local, pose) preprocessing and the
 survey cloud is 9.45e-7 m. No second pose transform belongs in assess.
 Replayed usable archives D01–D10 remain observed. D11_r2 and D12 have zero
 in-range views and zero ground points beyond. Live flank validation pending.
+
+## Adaptive implementation
+
+Published 0ca6d71 including 0d4e67c, C2, C3, C4 and the Goal 0 evaluator.
+The opt-in --adaptive simulation arm retains the existing bilateral readiness
+test. If the end remains unverified, choose the nearer exterior, check each
+translation against fresh depth and reserve return travel. Refit after each
+view. Require the end to remain confirmed after returning to the headland.
+The independent budget ceiling is 80 views, 35 m, 700 wall seconds, with a
+0.85 m single-step cap. No fixed field length, ground truth or camera extension.
+58 targeted offline tests passed. Next run D11 --survey recon --adaptive.

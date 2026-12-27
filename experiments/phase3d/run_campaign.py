@@ -49,6 +49,7 @@ def run_phase3d_scenario(
     arm: str = "baseline",
     survey: str = "full",
     stride: int = 3,
+    adaptive: bool = False,
 ) -> dict[str, Any]:
     runs_root = Path(runs_root).resolve()
     sim_base = Path(sim_base).resolve(strict=True)
@@ -110,6 +111,7 @@ def run_phase3d_scenario(
         "arm":arm,
         "survey":survey,
         "stride":stride,
+        "adaptive":adaptive,
         "scene_dir": str(scene_dir),
         "session_id": session_id,
         "single_gazebo_no_restart": True,
@@ -182,6 +184,7 @@ def run_phase3d_scenario(
 
     def _start_studio_server() -> sp.Popen:
         srv_env = os.environ.copy()
+        srv_env["GZZ_FLANK"] = "1" if adaptive else "0"
         srv_env["GZZ_VIEW_ZERO_ONLY"] = "1" if survey == "anchor" else "0"
         srv_env["GZZ_DENSE_DEPTH"] = "1" if stride == 1 else "0"
         srv_env["PYTHONPATH"] = f"{ROOT}:{srv_env.get('PYTHONPATH', '')}".rstrip(":")
@@ -278,12 +281,12 @@ def run_phase3d_scenario(
                 method="POST",
                 body={
                     "session_id": session_id,
-                    "max_views": 44,
-                    "max_travel_m": 13.0,
-                    "max_elapsed_s": 300.0,
+                    "max_views": 80 if adaptive else 44,
+                    "max_travel_m": 35.0 if adaptive else 13.0,
+                    "max_elapsed_s": 700.0 if adaptive else 300.0,
                 },
             )
-            recon_deadline = time.monotonic() + 340.0
+            recon_deadline = time.monotonic() + (740.0 if adaptive else 340.0)
             live_shot_taken = False
             while sess.get("running"):
                 if sim.poll() is not None:
@@ -513,8 +516,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arm",choices=["baseline","zero-cost","recovery","distance"],default="baseline")
     parser.add_argument("--survey", choices=["full", "anchor", "recon"], default="full")
     parser.add_argument("--stride", type=int, choices=[1, 3], default=3)
+    parser.add_argument("--adaptive", action="store_true")
     args = parser.parse_args(argv)
-    if args.frozen and (args.survey != "full" or args.stride != 3):
+    if args.frozen and (args.survey != "full" or args.stride != 3 or args.adaptive):
         parser.error("Archived navigation cannot be used for a live sensor test")
 
     all_specs = build_phase3d_specs()
@@ -526,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     summaries = []
     for spec in selected:
         print(f"=== PHASE 3D: {spec.run_id} ({spec.title}) ===", flush=True)
-        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen,arm=args.arm,survey=args.survey,stride=args.stride)
+        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen,arm=args.arm,survey=args.survey,stride=args.stride,adaptive=args.adaptive)
         ev = rec.get("evaluation") or {}
         summary = {
             "run_name": rec["run_name"],
