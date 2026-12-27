@@ -118,3 +118,13 @@ to directed legs, registration residual 0.815 mm. Fourteen 1–2 ms TF future
 extrapolations. See REPORT.md. M4a complete and inactive voxel generator
 published at 3475e60. adaptive11 reached lateral convergence at view 14,
 14.812 m estimated, zero in-range views. Exterior survey in progress.
+
+## adaptive11 completed
+
+D11 at 6c1d14b confirmed 17.703 m automatically and returned to the near
+headland, 37 views, 21.446 m, 185.893 s, minimum URDF gap 1.061 m, zero
+contact rows. One view supplied all 15 ground returns. See survey/e2e/
+D11_long18_beyond_sensor_blind_adaptive11 and REPORT.md. Replay generated
+87 GPS points with no dispatch. D-NAV started D01 A at 5f28592. Next
+check every triplet against paired_metrics, then run D10, D10b (both
+strides), D12 and the remaining recovery arms before selecting a candidate.

@@ -49,3 +49,28 @@ from all twelve usable sessions. The maximum absolute XYZ discrepancy
 between independently transformed local clouds and stored survey points
 was 1.396 micrometres. Three transformed frames preserved endpoint decisions
 and evidence counts. See PHASE3D_HANDOFF.md for ongoing experiments.
+
+## D11 beyond the initial depth horizon
+
+Live simulation at 6c1d14b, seed 2111. Use D11_long18_beyond_sensor_blind
+with --survey recon --adaptive and a fresh output root. No length edit.
+At view 14 the bilateral sweep converged laterally, with inferred length
+14.812 m and zero views in range of the far headland. This was insufficient
+for dispatch. The survey selected the nearest exterior side and processed
+new stationary observations after each checked movement. At view 27 the
+estimate reached 17.703 m. Four views were within range and **one** supplied
+15 ground returns beyond the end. Terminal crop counts were 25, 2 and 2.
+The evidence survived the return to the near headland at view 37. The
+15 m depth limit and stride 3 were unchanged. The fitted end spread was
+0.789 m. A shared observed end does not establish centimetric accuracy per row.
+
+The 18 m nominal length was used only for scoring. Signed length error was
+−0.297 m, bearing error −0.0244°, lateral MAE 3.66 mm and pitch MAE 1.08 mm.
+Observed low-band support averaged 92.13% of 0.25 m bins. The survey took
+185.893 wall seconds and travelled 21.446 m by estimated poses. Across
+36,854 simulated poses between first and last view the minimum finite stem
+gap to the URDF hull was 1.061 m. Zero crop contact rows were recorded.
+Original and transformed evidence matched across all 37 views to within
+1.404 micrometres in XYZ. Offline replay produced four export formats and
+87 GPS waypoints, reduced to 14 or 24 Nav2 goals at 3.5 or 1.8 m. This was
+a survey and offline planning experiment. No action was sent for this run.
