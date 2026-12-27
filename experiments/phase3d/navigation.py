@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 
 TOPICS = {
+    "/local_costmap/costmap_raw": "nav2_msgs/msg/Costmap",
     "/clock": "rosgraph_msgs/msg/Clock",
     "/plan": "nav_msgs/msg/Path",
     "/received_global_plan": "nav_msgs/msg/Path",
@@ -52,7 +53,7 @@ def capture(run, sim_base, spacing):
     args = record_args(folder / "bag")
     installed = sim_base / "install/geozigzag_gazebo/share/geozigzag_gazebo"
     files = [
-        installed / "config/nav2/phase3c_nav2.yaml",
+        run / "phase3c_nav2.yaml" if (run / "phase3c_nav2.yaml").exists() else installed / "config/nav2/phase3c_nav2.yaml",
         installed / "launch/phase3c_nav2.launch.py",
         run / "spawn_sim_only.yaml",
         next(run.glob("studio_sessions/*/mission/waypoints.yaml")),

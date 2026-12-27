@@ -46,6 +46,7 @@ def run_phase3d_scenario(
     record_navigation: bool = False,
     spacing: float = 3.5,
     frozen: Path | None = None,
+    arm: str = "baseline",
 ) -> dict[str, Any]:
     runs_root = Path(runs_root).resolve()
     sim_base = Path(sim_base).resolve(strict=True)
@@ -104,6 +105,7 @@ def run_phase3d_scenario(
         "frozen_config_commit": sp.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),
         "frozen_source":str(frozen) if frozen else None,
         "spacing_m":spacing,
+        "arm":arm,
         "scene_dir": str(scene_dir),
         "session_id": session_id,
         "single_gazebo_no_restart": True,
@@ -143,6 +145,16 @@ def run_phase3d_scenario(
                 start_new_session=True,
             )
 
+    params = run_dir / "phase3c_nav2.yaml"
+    original = sim_base / "install/geozigzag_gazebo/share/geozigzag_gazebo/config/nav2/phase3c_nav2.yaml"
+    config = original.read_text()
+    if arm == "zero-cost":
+        if config.count("w_traversal_cost: 2.0") != 1 or spacing != 3.5:
+            raise ValueError("Unexpected ThetaStar baseline")
+        config = config.replace("w_traversal_cost: 2.0", "w_traversal_cost: 0.0")
+    params.write_text(config)
+    _save()
+
     def _start_nav2() -> sp.Popen:
         nav2_cmd = (
             f"set -eo pipefail; "
@@ -150,7 +162,7 @@ def run_phase3d_scenario(
             f"source /opt/ros/humble/setup.bash; "
             f"source {sim_base}/install/local_setup.bash; "
             f"export ROS_LOG_DIR={run_dir}/log; "
-            f"exec ros2 launch geozigzag_gazebo phase3c_nav2.launch.py use_sim_time:=True"
+            f"exec ros2 launch geozigzag_gazebo phase3c_nav2.launch.py use_sim_time:=True params_file:={params}"
         )
         with (run_dir / "nav2.log").open("x") as log:
             return sp.Popen(
@@ -385,7 +397,20 @@ def run_phase3d_scenario(
             },
         )
         exec_deadline = time.monotonic() + exec_timeout_s
+        last_goal = 0
+        changed = time.monotonic()
         while ex.get("running"):
+            completed = int(ex.get("completed_goals") or 0)
+            if completed > last_goal:
+                last_goal, changed = completed, time.monotonic()
+            log_text = (run_dir / "nav2.log").read_text(errors="replace")
+            retries = log_text.rsplit("Received request to clear entirely the local_costmap", 1)
+            stuck = len(retries) == 2 and retries[-1].count("[follow_path] [ActionServer] Aborting handle") >= 25
+            if stuck or time.monotonic() - changed > 120:
+                rec["watchdog"] = dict(completed=completed, pending_abort_loop=stuck)
+                _save()
+                _api_json(f"{base_url}/api/auto-recon/sessions/{session_id}/execution/cancel", method="POST")
+                raise RuntimeError("Nav2 stalled after local clear" if stuck else "No completed goal for 120 wall seconds")
             if sim.poll() is not None:
                 raise RuntimeError("Gazebo exited during Nav2 GPS execution")
             if (recorder and recorder.poll() is not None) or shutil.disk_usage(run_dir).free<16*GIB:
@@ -459,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--record-navigation",action="store_true")
     parser.add_argument("--spacing",type=float,choices=[1.8,3.5],default=3.5)
     parser.add_argument("--frozen",type=Path)
+    parser.add_argument("--arm",choices=["baseline","zero-cost"],default="baseline")
     args = parser.parse_args(argv)
 
     all_specs = build_phase3d_specs()
@@ -468,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     summaries = []
     for spec in selected:
         print(f"=== PHASE 3D: {spec.run_id} ({spec.title}) ===", flush=True)
-        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen)
+        rec = run_phase3d_scenario(spec, args.runs_root, args.sim_base, run_suffix=args.suffix,record_navigation=args.record_navigation,spacing=args.spacing,frozen=args.frozen,arm=args.arm)
         ev = rec.get("evaluation") or {}
         summary = {
             "run_name": rec["run_name"],
