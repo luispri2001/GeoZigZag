@@ -8,10 +8,10 @@ Use Ubuntu 22.04 with the target's approved ROS 2 Humble environment, Python 3.1
 
 ```bash
 set -e
-rev=38bf0473cc5d92b00b374e9ca02657006a1ea304
+rev=11eed3ce3b3f63256ca924f62e1d8efb55aa1606
 dest="$HOME/geozigzag-audit-$rev"
 test ! -e "$dest"
-git clone --single-branch --branch phase3d/technical-audit git@github.com:luispri2001/GeoZigZag.git "$dest"
+git clone --single-branch --branch phase3d/consolidation git@github.com:luispri2001/GeoZigZag.git "$dest"
 cd "$dest"
 git switch --detach "$rev"
 test "$(git rev-parse HEAD)" = "$rev"
@@ -27,6 +27,12 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /usr/bin/python3 -m pytest -q tests/test_phase3
 ```
 
 If Git access or binary wheels are unavailable, stage an approved checkout and wheelhouse offline, verifying the same revision and dependencies. Stop on any import or ABI error. Studio children explicitly run /usr/bin/python3 after sourcing Humble. Activating a venv alone is insufficient. Preserve the environment, installed versions, unit ID, software revisions, TF calibration and baseline launch configuration privately. No Gazebo overlay or Phase 3C simulation launch is required. The installed ROS imports and CLI were checked on the audit host only. The clean install and all target steps are unverified.
+
+The revision above is a research checkpoint for inhibited rehearsal only.
+Keep GZZ_FLANK, GZZ_DENSE_DEPTH and GZZ_VIEW_ZERO_ONLY unset. The exterior
+survey and modified behavior trees are simulation experiments. Never copy
+the inflation-only configuration to a robot. Use its approved obstacle sources,
+controller, command arbitration and navigation bringup.
 
 ## 2. Establish the interface contract with drive power inhibited
 
@@ -75,6 +81,16 @@ done
 
 Recon alone does not require active Nav2. For mission dispatch require exactly one intended global /fromLL (robot_localization/srv/FromLL), one global /follow_waypoints (nav2_msgs/action/FollowWaypoints) server and all three lifecycle nodes active on real time. Namespaced-only actions or TF require reviewed integration before proceeding. The namespace field alone cannot redirect these endpoints. Avoid duplicate EKFs, multiple map publishers and concurrent velocity sources. Do not launch phase3c_nav2.launch.py on hardware.
 
+Measure the loaded unit in the base_link frame. Record wheel extremes, camera
+brackets, antenna, bumper, cables and implements at all relevant heights and
+steering positions. Measure the turning envelope and braking distance under
+the intended load and surface. Compare the measured polygon to both live
+costmaps, padding and the independent collision monitor. The simulated hull
+(0.425 × 0.298 m), historical Nav2 rectangle (0.60 × 0.56 m), 0.30 m radius
+and 0.05 m diagnostic threshold are separate quantities. None certifies
+operational clearance. Require a reviewed allowance for pose and crop errors,
+latency and stopping distance before choosing an aisle.
+
 Verify map → odom → base_link and base_link → each actual sensor frame with `ros2 run tf2_ros tf2_echo base_link "$FRAME"` for each observed frame. Verify antenna lever arm, base height (code assumes 0.20755 m), wheel footprint, IMU sign, declination and optical alignment independently. Check a surveyed east and north baseline by calling /fromLL on three known points with drive disabled, substituting verified decimal coordinates.
 
 ```bash
@@ -97,6 +113,8 @@ from experiments.phase3b.active_sensor import Sensor
 rclpy.init(args=[])
 sensor = Sensor(os.environ["RUN_DIR"], robot_ns=os.environ["ROBOT_NS"], use_sim_time=False)
 try:
+    if not sensor.wait_for_geographic_anchor(timeout_s=30.0):
+        raise RuntimeError("No valid geographic anchor")
     view = sensor.observe(0)
     assert sensor.geographic_anchor["pose_source"] == "gnss_imu"
     print(view["archive"], view["stamp_s"], view["yaw_enu_rad"], view["points"].shape)
@@ -122,7 +140,10 @@ Start Studio only on loopback, outside any shared browser session. Keep unrelate
 1. Open http://127.0.0.1:19847/ locally. In Coverage → Auto recon manually confirm namespace, verified domain and **simulated time unchecked** before Connect. Do not press Start on the strength of the probe alone. Start can immediately command motion.
 2. With traction physically isolated and outputs routed to a verified test sink, rehearse cancellation, publisher loss, invalid GNSS, out-of-date stamps, IMU/odom loss, process death and network loss. Inject faults only in an isolated bench environment. Verify zero velocity downstream, cancellation result, actual actuator inactivity, watchdog deadline and rearming requirements. A failed or unconfirmed stop requires the physical stop and inspection. No automatic retry.
 3. Before any powered test require separate approval, a proven independent velocity watchdog and physical stop, exclusive command arbitration, calibrated collision protection including turns, measured stopping distance and sufficient clearance for uncertainty. Record authorized limits. Stop if unavailable. The 3C costmaps have no obstacle source. Never use E03/E10 as initial field trials.
-4. Only after these gates, begin with a cleared headland, a stationary oblique view spanning several rows, a spotter outside the swept envelope and an approved small travel budget. Start reconnaissance, verify cancellation first and inspect the standstill before a fresh session. Review decision.json, observed support, aisle widths, crop ends and field boundaries. Abstention, GNSS degradation, unexpected drift or inadequate margin ends the trial. A provisional fit grants no motion permission.
+4. Only after these gates, begin with a cleared headland, a stationary oblique view spanning several rows, a spotter outside the swept envelope and an approved small travel budget. Start reconnaissance, verify cancellation first and inspect the standstill before a fresh session. Review decision.json, observed support, aisle widths, crop ends and field boundaries. Abstention, GNSS degradation, unexpected drift or inadequate margin ends the trial. A provisional fit grants no motion permission. Check the first view uses gnss_imu.
+   Treat unknown, estimated or out-of-range ends as unresolved. Record any
+   independently surveyed operator length and its provenance separately.
+   A visible patch of ground between rows cannot certify the full turn area.
 5. Generate and review the GPS mission separately. Verify first approach, turns, each swept footprint and final exit. Require a separate mission authorization before Send & execute. Record action results, planned and local paths, command arbitration input/output, odometry, TF, GNSS quality and independent measured positions. Never substitute GNSS trace for truth.
 
 **Rollback.** Inhibit drive, request cancellation, confirm action termination and measured standstill, then stop only this Studio process. If confirmation fails, keep the emergency stop engaged. Restore the approved baseline launch and topic routing, close the isolated shell, retain the checkout and all logs, verify no new command publisher remains and obtain release from the responsible operator. Do not restart autonomous control as part of rollback.

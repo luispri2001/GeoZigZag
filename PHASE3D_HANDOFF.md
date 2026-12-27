@@ -89,3 +89,12 @@ Studio browser regression initially had six ambiguous saved-run selectors.
 e292783 scopes those tests to the panel containing surveyRunSelect. All 22
 tests passed on rerun including manual and automatic planning. Historical
 rosbag browser tests and the complete Python suite are separate and running.
+
+## Operator procedure
+
+Published 11eed3c. The eight additional archived browser cases passed, including
+the raw Roundtrip 1 offline replay and structured manual editing. This brings
+the browser total to 30/30. Inputs remained separate from the new jobs.
+JABALI.md pins the consolidation checkpoint, waits for the anchor before any
+stationary frame and distinguishes physical measurement from simulation.
+The real acquisition freeze remains in effect.
