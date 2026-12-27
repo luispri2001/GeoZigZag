@@ -98,3 +98,13 @@ the browser total to 30/30. Inputs remained separate from the new jobs.
 JABALI.md pins the consolidation checkpoint, waits for the anchor before any
 stationary frame and distinguishes physical measurement from simulation.
 The real acquisition freeze remains in effect.
+
+## Archive-wide coordinate checks
+
+The Python/ROS suite launched at 676a5ea finished with 635 passed in 286.44 s.
+Later paired/survey tests passed separately (10). frame_check reproduced
+the active_fit preprocessing over 217 NPZ views across all twelve usable
+historical sessions. The maximum absolute XYZ discrepancy was 1.396 micrometres.
+Three rigid frame changes per scene preserved all evidence counts and decisions.
+Saved in rigid_frames.json. Reproduce with python3 -m experiments.phase3d.frame_check
+followed by the individual run directories. M1c passed goal 25 of 40 at this checkpoint.
