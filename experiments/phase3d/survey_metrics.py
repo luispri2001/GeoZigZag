@@ -125,8 +125,8 @@ def observed_support(files, anchor, scene, world_origin, bin_m=0.25):
             "mean_fraction": float(hits.mean())}
 
 
-def recognition_safety(run, decision, footprint, sample_s=0.1):
-    """Sample recorded physical poses during the first to last observation only."""
+def recognition_safety(run, decision, footprint, sample_s=0.0):
+    """Evaluate all recorded simulator poses from the first to last view by default."""
     world = run / "world"
     poses_path = world / "poses.csv"
     history = decision.get("history") or []
@@ -207,7 +207,8 @@ def main():
     report = evaluate(args.run, read_json(args.footprint) if args.footprint.is_file() else None)
     text = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.output:
-        args.output.write_text(text, encoding="utf-8")
+        with args.output.open("x", encoding="utf-8") as output:
+            output.write(text)
     else:
         print(text, end="")
 

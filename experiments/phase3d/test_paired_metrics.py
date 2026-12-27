@@ -28,9 +28,19 @@ def make_run(root, status="MISSION_COMPLETE"):
     meta = dict(scenario_id="D01", stage="V6", rows=2, length_m=3,
                 pitches_m=[1], heading_deg=0, seed=10, missing_fraction=0,
                 gaps=[], spawn={}, operator_edits={}, status=status)
+    spacing = 1.8 if root.name == "b" else 3.5
+    meta.update(session_id="test", frozen_config_commit="abc", frozen_source="archived", spacing_m=spacing)
     write_json(root / "result.json", meta)
     w = [dict(phase="row", action="drive") for _ in range(4)]
     (n / "waypoints.yaml").write_text(yaml.safe_dump(dict(waypoints=w)))
+    for folder in ("mission", "execution"):
+        d = root / "studio_sessions/test" / folder
+        d.mkdir(parents=True)
+        (d / "waypoints.yaml").write_bytes((n / "waypoints.yaml").read_bytes())
+    write_json(d / "execution_result.json", dict(min_spacing_m=spacing))
+    write_json(n / "capture.json", dict(min_spacing_m=spacing, commit="abc", sha256={}))
+    write_json(n / "phase3c_nav2.yaml", dict(planner_server=dict(ros__parameters=dict(
+        GridBased=dict(w_traversal_cost=0.0 if root.name == "c" else 2.0)))))
     np.savetxt(a / "gps_enu.csv", [[0, 0], [1, 0], [2, 0], [3, 0]],
                delimiter=",", header="east_m,north_m", comments="")
     write_json(a / "quality.json", dict(offset_m=[0, 0], issues=[]))
@@ -98,3 +108,13 @@ def test_missing_plan_is_not_zero_error(tmp_path):
     assert result["unassigned_estimates"] == 2
     assert result["rows"]["0"]["truth_xte_m"]["rmse"] is None
     assert "incomplete agricultural edge-bin coverage" in result["issues"]
+
+
+def test_pairing_rejects_byte_change_and_wrong_arm(tmp_path):
+    a, b, c = [make_run(tmp_path / x) for x in "abc"]
+    with pytest.raises(ValueError, match="wrong spacing"):
+        compare({"D01": dict(A=str(b), B=str(a), C=str(c))})
+    with (a / "navigation/waypoints.yaml").open("a") as out:
+        out.write("\n")
+    with pytest.raises(ValueError, match="Dispatched mission"):
+        compare({"D01": dict(A=str(a), B=str(b), C=str(c))})

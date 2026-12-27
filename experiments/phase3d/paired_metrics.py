@@ -16,7 +16,7 @@ associated odometry samples. Command smoothness uses received velocity commands.
 from __future__ import annotations
 
 import argparse
-import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -298,6 +298,36 @@ def analyze(run):
                 cmd_smoothness=smoothness(cmd), rows=rows, issues=issues), (route-offset, w)
 
 
+def lock_arm(run, arm):
+    """Verify the dispatched input and normalize only the intended variable."""
+    nav = run / "navigation"
+    meta = read_json(run / "result.json")
+    capture = read_json(nav / "capture.json")
+    config = yaml.safe_load((nav / "phase3c_nav2.yaml").read_text())
+    planner = config["planner_server"]["ros__parameters"]["GridBased"]
+    cost = planner["w_traversal_cost"]
+    spacing = 1.8 if arm == "B" else 3.5
+    expected_cost = 0.0 if arm == "C" else 2.0
+    if cost != expected_cost or meta["spacing_m"] != spacing or capture["min_spacing_m"] != spacing:
+        raise ValueError(f"{arm}: wrong spacing or traversal cost")
+    if meta["frozen_config_commit"] != capture["commit"] or not meta["frozen_source"]:
+        raise ValueError("Missing or inconsistent frozen source")
+    for filename, digest in capture["sha256"].items():
+        if hashlib.sha256((nav / filename).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Changed snapshot {filename}")
+    gps = (nav / "waypoints.yaml").read_bytes()
+    session = run / "studio_sessions" / meta["session_id"]
+    result = read_json(session / "execution/execution_result.json")
+    if result["min_spacing_m"] != spacing or any(
+        (session / folder / "waypoints.yaml").read_bytes() != gps for folder in ("mission", "execution")
+    ):
+        raise ValueError("Dispatched mission differs from capture")
+    planner["w_traversal_cost"] = 2.0
+    return dict(gps_sha256=hashlib.sha256(gps).hexdigest(),
+                normalized_config_sha256=hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
+                commit=capture["commit"], source=meta["frozen_source"])
+
+
 def compare(manifest):
     output = {}
     for scenario, arms in manifest.items():
@@ -308,15 +338,17 @@ def compare(manifest):
         baseline = None
         output[scenario] = {}
         for arm in ("A", "B", "C"):
-            report, (route, w) = analyze(Path(arms[arm]))
+            run = Path(arms[arm])
+            report, (route, w) = analyze(run)
+            report["identity"]["lock"] = lock_arm(run, arm)
             if report["identity"]["scenario_id"] != scenario:
                 raise ValueError(f"{scenario}/{arm}: scenario ID mismatch")
             if baseline is None:
                 baseline = (report["identity"], route, w)
             else:
                 ident, ref, rw = baseline
-                if report["identity"] != ident or len(w) != len(rw) or not np.allclose(route, ref, atol=.05, rtol=0):
-                    raise ValueError(f"{scenario}/{arm}: incompatible scenario or GPS route (> 5 cm)")
+                if report["identity"] != ident or len(w) != len(rw) or not np.allclose(route, ref, atol=1e-6, rtol=0):
+                    raise ValueError(f"{scenario}/{arm}: incompatible scenario, settings or GPS route")
                 if [(x.get("phase"), x.get("action")) for x in w] != [(x.get("phase"), x.get("action")) for x in rw]:
                     raise ValueError(f"{scenario}/{arm}: incompatible route phases")
             output[scenario][arm] = report

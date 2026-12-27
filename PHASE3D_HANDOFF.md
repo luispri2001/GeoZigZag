@@ -76,3 +76,16 @@ finite pose, with no mover invocation. This does not estimate reliability
 on real hardware. M1c running. D11 adaptive11 queued after M1c at 6c1d14b.
 For the newly observed global-clear failure use --arm recovery-both as an
 isolated comparison against M1b. Exclude sensor-backed maps from these arms.
+
+## Analysis and regression checkpoint
+
+M1c passed Goal 0 with unchanged 0.06 m / 0.12 rad goal tolerances and
+20 s progress allowance. Await the complete trajectory. D-NAV A/B/C queued
+after adaptive11 in detached 5f28592. Each run writes an independent analysis
+directory. Require identical exported and dispatched GPS bytes, source,
+commit and normalized parameters across the triplet. Validate recorded
+spacing and traversal cost. Compare against all recorded reconnaissance poses.
+Studio browser regression initially had six ambiguous saved-run selectors.
+e292783 scopes those tests to the panel containing surveyRunSelect. All 22
+tests passed on rerun including manual and automatic planning. Historical
+rosbag browser tests and the complete Python suite are separate and running.
