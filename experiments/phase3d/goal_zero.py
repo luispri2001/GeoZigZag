@@ -48,6 +48,8 @@ def log_events(text):
             label = "navigate_begin"
         elif "clear entirely the local_costmap" in line:
             label = "local_clear"
+        elif "clear entirely the global_costmap" in line:
+            label = "global_clear"
         elif "[follow_path]" in line and "Aborting handle" in line:
             label = "follow_path_abort"
         elif "Client requested to cancel" in line:
@@ -180,7 +182,10 @@ def analyze(run):
     if begins and cancels and clear and begins[0] <= clear[0] <= cancels[0]:
         clear_ns = wall_to_sim(clear[0], begins[0], cancels[0], start, end)
     (db,) = (nav / "bag").glob("*.db3")
-    streams = read_bag(db, start, end)
+    # The first feedback for a subsequent goal bounds the Goal 0 interval.
+    goal_end = next((t["observed_ns"] for t in result.get("goal_transitions", [])
+                     if t["index"] > 0), end)
+    streams = read_bag(db, start, goal_end)
     truth = []
     with (run / "world/poses.csv").open(newline="") as f:
         for r in csv.DictReader(f):
@@ -193,11 +198,11 @@ def analyze(run):
     checker = config["controller_server"]["ros__parameters"]["goal_checker"]
     tolerances = (float(checker["xy_goal_tolerance"]), float(checker["yaw_goal_tolerance"]))
     return dict(run=run.name, status=result.get("status"), completed_goals=result.get("completed_goals"),
-                goal_index=0, goal_map=[gx, gy, goal_yaw], map_translation_m=offset.tolist(),
+                goal_index=0, goal_end_ns=goal_end, goal_map=[gx, gy, goal_yaw], map_translation_m=offset.tolist(),
                 map_translation_residual_m=residual, local_clear_sim_ns_estimate=clear_ns,
                 clock_alignment="linear interpolation between logged navigation begin and cancel; approximate",
                 log_event_counts={k: sum(label == k for _, label in events) for k in
-                                  ("navigate_begin", "local_clear", "follow_path_abort", "cancel", "follow_path_result_error", "stop_deadline")},
+                                  ("navigate_begin", "local_clear", "global_clear", "follow_path_abort", "cancel", "follow_path_result_error", "stop_deadline")},
                 pose=compare_pose(odom, truth, offset, [gx, gy, goal_yaw], tolerances=tolerances),
                 commands={k: command_summary(streams[k], clear_ns) for k in ("/cmd_vel_nav", "/wildboar_sim/cmd_vel")},
                 plan_messages={k: len(streams[k]) for k in ("/plan", "/received_global_plan")})

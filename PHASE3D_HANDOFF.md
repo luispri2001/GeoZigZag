@@ -67,3 +67,12 @@ view. Require the end to remain confirmed after returning to the headland.
 The independent budget ceiling is 80 views, 35 m, 700 wall seconds, with a
 0.85 m single-step cap. No fixed field length, ground truth or camera extension.
 58 targeted offline tests passed. Next run D11 --survey recon --adaptive.
+
+## Cold starts completed
+
+M4a from 5f28592 passed 10/10 stationary first views, five each on D04
+and D11 (anchor/e2e/*M4a*). All used gnss_imu, a geographic anchor and a
+finite pose, with no mover invocation. This does not estimate reliability
+on real hardware. M1c running. D11 adaptive11 queued after M1c at 6c1d14b.
+For the newly observed global-clear failure use --arm recovery-both as an
+isolated comparison against M1b. Exclude sensor-backed maps from these arms.

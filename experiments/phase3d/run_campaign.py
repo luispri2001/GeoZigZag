@@ -158,7 +158,7 @@ def run_phase3d_scenario(
         if config.count("w_traversal_cost: 2.0") != 1 or spacing != 3.5:
             raise ValueError("Unexpected ThetaStar baseline")
         config = config.replace("w_traversal_cost: 2.0", "w_traversal_cost: 0.0")
-    if arm in ("recovery", "distance"):
+    if arm in ("recovery", "distance", "recovery-both", "distance-both"):
         from .recovery import configure
         config = configure(config, run_dir, arm)
     params.write_text(config)
@@ -513,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--record-navigation",action="store_true")
     parser.add_argument("--spacing",type=float,choices=[1.8,3.5],default=3.5)
     parser.add_argument("--frozen",type=Path)
-    parser.add_argument("--arm",choices=["baseline","zero-cost","recovery","distance"],default="baseline")
+    parser.add_argument("--arm",choices=["baseline","zero-cost","recovery","distance","recovery-both","distance-both"],default="baseline")
     parser.add_argument("--survey", choices=["full", "anchor", "recon"], default="full")
     parser.add_argument("--stride", type=int, choices=[1, 3], default=3)
     parser.add_argument("--adaptive", action="store_true")

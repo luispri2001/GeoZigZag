@@ -14,3 +14,12 @@ def test_recovery_keeps_global_clear_and_progress_retries():
         assert tree.find("./DistanceController/ComputePathToPose" if distance else "./RateController/ComputePathToPose") is not None
     with pytest.raises(ValueError):
         recovery_tree("<root/>")
+
+
+def test_empty_global_arm_preserves_retries():
+    local = '<ClearEntireCostmap service_name="local_costmap/clear_entirely_local_costmap"/>'
+    glob = '<ClearEntireCostmap service_name="global_costmap/clear_entirely_global_costmap"/>'
+    xml = f'<root><RateController hz="1.0"/>{local}{local}{glob}{glob}</root>'
+    tree = ET.fromstring(recovery_tree(xml, empty_global=True))
+    assert len(tree.findall("Wait")) == 4
+    assert tree.find("RateController").get("hz") == "1.0"
