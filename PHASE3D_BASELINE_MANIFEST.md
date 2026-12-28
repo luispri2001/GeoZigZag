@@ -15,7 +15,7 @@ Branch `phase3d/consolidation`. Protected runtime `e86270aef6d41bf2d18f5d90a9ebf
 | `R/rigid_frames.json`, `R/baseline/clearances.json` | Historical twelve-session checks |
 | `R/survey/endpoint_support/<run_name>-final-endpoint.json` | Single-view and omission evidence, optional refit |
 | `R/survey_metrics/D11_plan_a033402` | Offline mission export from adaptive11 |
-| `R/{regression676.log,regressionFinal.log,browser659b.log,browserarchived-e292.log}` | Regression logs. Earlier browser659.log retained separately |
+| `R/{regression676.log,regressionFinal.log,regressionPinned.log,browser659b.log,browserarchived-e292.log}` | Regression logs. Earlier browser659.log retained separately |
 | `R/ui` | Captured Studio evidence |
 
 Paths in the ledger are absolute. Beneath each run inspect `studio_sessions/<session_id>/recon/{view_*.npz,decision.json,progress.json}`, `mission/mission.json`, `mission/waypoints.yaml` and `execution/execution_result.json` within that session. Inspect `world/{track.world,poses.csv,contacts.csv}`, `nav2.log`, `navigation/{capture.json,phase3c_nav2.yaml,phase3c_nav2.launch.py,waypoints.yaml,bag/metadata.yaml}` and `analysis/{dispatch.json,quality.json,gps_enu.csv,truth.csv,*.jsonl}` at run level. Availability depends on stage. The capture manifest records the rosbag command and file checksums. The ledger hashes the generated world and optional recovery tree. File hashes include embedded paths. Use normalized settings and GPS bytes for paired comparisons.

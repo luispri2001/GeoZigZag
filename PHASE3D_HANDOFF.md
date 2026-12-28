@@ -155,3 +155,13 @@ Both returned in 39 observations, no recorded contacts during observation
 windows. Guarded D12 underway. Next run the blind D11 full pipeline,
 then recover the invalid D02 A and D06 C registrations as separate controls.
 Original D-NAV locks verified. Preserve old failures. No Neon work required.
+
+## Integral validation in progress
+
+At 86d99f4, regressionPinned.log records 662 passes, zero skips. Earlier
+regressionFinal.log contained one conditional skip before the local test
+was pinned. D12 guarded12 at e86270a used explicit 18 m operator input,
+14/14 goals and 2/2 aisles, 114.4 mm mean RMSE, 1.905 mm registration
+and zero stem rows. auto11 observed 17.797 m, 31 points from two views
+and returned at view 39. Dispatch began with 24 goals. Await completion,
+then compare protected navigation controls and the regular D04 pipeline.
