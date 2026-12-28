@@ -14,7 +14,7 @@ from geozigzag import nav2_gps_executor as nav
 
 @pytest.mark.parametrize(
     "fault",
-    ["ok", "rejection", "missed", "loss", "transient", "stale", "exception", "cancel"],
+    ["ok", "rejection", "missed", "loss", "transient", "stale", "exception", "cancel", "wrong_axes"],
 )
 def test_humble_mission(monkeypatch, tmp_path, fault):
     helper, navigator = Mock(), Mock()
@@ -27,7 +27,14 @@ def test_humble_mission(monkeypatch, tmp_path, fault):
     response = NS(current_state=NS(label="active"), map_point=NS(x=1.0, y=2.0))
     future = helper.create_client.return_value.call_async.return_value
     future.done.return_value = True
-    future.result.return_value = response
+    def convert(request):
+        if hasattr(request, "ll_point") and fault != "wrong_axes":
+            ll = request.ll_point
+            x, y = nav.ll_to_xy(ll.latitude, ll.longitude, 42., -5.)
+            return NS(map_point=NS(x=1. + x, y=2. + y))
+        return response
+
+    future.result.side_effect = lambda: convert(helper.create_client.return_value.call_async.call_args.args[0])
     navigator.getFeedback.return_value = None
     navigator.followWaypoints.return_value = fault != "rejection"
     navigator.isTaskComplete.side_effect = (
@@ -63,6 +70,11 @@ def test_humble_mission(monkeypatch, tmp_path, fault):
     path = tmp_path / "waypoints.yaml"
     path.write_text("waypoints: [{latitude: 42, longitude: -5, yaw: 0}]")
     result = nav.execute_nav2_gps_mission(path, tmp_path, use_sim_time=False)
+    if fault == "wrong_axes":
+        assert result["status"] == "FAILED" and "ENU" in result["reason"]
+        navigator.followWaypoints.assert_not_called()
+        helper.destroy_node.assert_called_once()
+        return
     if fault in ("loss", "transient", "stale"):
         assert "GNSS" in result["reason"]
     assert result["status"] == {"ok": "MISSION_COMPLETE", "cancel": "CANCELLED"}.get(

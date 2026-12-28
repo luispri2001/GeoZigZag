@@ -28,6 +28,35 @@ from .motion_health import fresh, sample_time, valid_fix
 from .geometry import ll_to_xy, normalize_angle, yaw_to_quaternion
 
 
+def verify_map_alignment(goals):
+    """Require the map axes assumed by ENU quaternion export, without world truth.
+
+    A translation is arbitrary. Use the same 1 cm residual limit as the
+    Phase 3D offline registration gate. This does not verify absolute origin.
+    """
+    from statistics import median
+
+    if len(goals) < 2:
+        raise ValueError("Insufficient GPS targets to verify ENU alignment")
+    origin = goals[0]
+    shifts = []
+    baseline = 0.0
+    for goal in goals:
+        east, north = ll_to_xy(goal["latitude"], goal["longitude"],
+                               origin["latitude"], origin["longitude"])
+        dx, dy = goal["map_x"] - east, goal["map_y"] - north
+        if not math.isfinite(dx) or not math.isfinite(dy):
+            raise ValueError("Non-finite ENU registration")
+        shifts.append((dx, dy))
+        baseline = max(baseline, math.hypot(east, north))
+    offset = tuple(map(median, zip(*shifts)))
+    error = max(math.dist(shift, offset) for shift in shifts)
+    if baseline <= 0.01 or error > 0.01:
+        raise ValueError(f"/fromLL map inconsistent with ENU (residual {error:.6f} m). "
+                         "Check datum and EKF orientation before dispatch.")
+    return error
+
+
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -352,7 +381,15 @@ def execute_nav2_gps_mission(
 
         # Convert every WGS84 goal via /fromLL exactly like Wildboar's logged_waypoint_follower.py
         pose_goals: list[PoseStamped] = []
-        for g in goals:
+        probes = []
+        if len(goals) == 1:
+            # A single mapped point has no direction. Probe both axes without
+            # adding any waypoint to the mission or the dispatched poses.
+            from .geometry import xy_to_ll
+            for east, north in ((2., 0.), (0., 2.)):
+                lat, lon = xy_to_ll(east, north, goals[0]["latitude"], goals[0]["longitude"])
+                probes.append(dict(latitude=lat, longitude=lon, goal_index=-1))
+        for g in goals + probes:
             check_stop()
             req = FromLL.Request()
             req.ll_point.latitude = float(g["latitude"])
@@ -370,6 +407,9 @@ def execute_nav2_gps_mission(
                 math.isfinite(resp.map_point.x) and math.isfinite(resp.map_point.y)
             ):
                 raise RuntimeError(f"/fromLL returned non-finite map coordinates for goal {g['goal_index']}")
+            if g["goal_index"] == -1:
+                g.update(map_x=resp.map_point.x, map_y=resp.map_point.y)
+                continue
             pose = PoseStamped()
             pose.header.frame_id = "map"
             pose.header.stamp = helper.get_clock().now().to_msg()
@@ -396,6 +436,7 @@ def execute_nav2_gps_mission(
                 }
             )
 
+        summary["enu_registration_max_m"] = verify_map_alignment(map_goals_meta + probes)
         _emit("connecting", 0, "Waiting for fresh GNSS", map_goals_meta)
         deadline = time.monotonic() + fromll_timeout_s
         while not healthy():
