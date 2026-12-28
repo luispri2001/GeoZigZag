@@ -63,7 +63,7 @@ def project_segments(point, route, indices):
     return int(indices[k]), float(t[k]), float(signed), float(dist[k])
 
 
-def reference_peaks(points, route, indices, labels):
+def reference_peaks(points, route, indices, labels, *, lateral=False):
     """Maximum finite-segment distance per agricultural row in this leg."""
     indices = np.asarray(indices, dtype=int)
     if not len(indices):
@@ -79,6 +79,10 @@ def reference_peaks(points, route, indices, labels):
     t = np.clip(np.sum(v*d, axis=2) / norm, 0, 1)
     distances = np.linalg.norm(v - t[:, :, None]*d, axis=2)
     nearest = np.argmin(distances, axis=1)
+    if lateral:
+        # Keep association by nearest finite edge. Project onto its normal
+        # only afterwards, excluding purely longitudinal approach error.
+        distances = abs(d[None, :, 0]*v[:, :, 1] - d[None, :, 1]*v[:, :, 0]) / np.sqrt(norm)
     result = {}
     for row in np.unique(labels[indices[nearest]]):
         if row >= 0:
@@ -171,7 +175,7 @@ def analyze(run):
     goalxy = np.array([[g["map_x"], g["map_y"]] for g in goals])
     src = [g["source_indices"][0] for g in goals]
     bins = {int(i): dict(estimate=[], truth=[], localization=[], yaw=[], clearance=[],
-                         local=[], local_plan=[], global_track=[], global_plan=[],
+                         local=[], local_plan=[], global_track=[], global_plan=[], global_xte=[], local_xte=[],
                          covered=set(), samples=0) for i in np.unique(labels) if i >= 0}
     plan_cache = {}
     transitions = dispatch.get("goal_transitions", [])
@@ -191,7 +195,7 @@ def analyze(run):
         if p is None or p.get("frame") != "map" or len(p["path"]) < 2:
             unmatched += 1
             continue
-        rev = p["receive_ns"]
+        rev = pi
         if rev not in plan_cache:
             path = np.asarray(p["path"])[:, :2]
             hits = np.flatnonzero(np.linalg.norm(goalxy - path[-1], axis=1) <= .06)
@@ -204,12 +208,12 @@ def analyze(run):
                     plan_cache[rev] = None
                 else:
                     peak = reference_peaks(path, route, ix, labels)
-                    plan_cache[rev] = (ix, peak, k)
+                    plan_cache[rev] = (ix, peak, k, reference_peaks(path, route, ix, labels, lateral=True))
         match = plan_cache[rev]
         if match is None:
             unmatched += 1
             continue
-        ix, peak, endpoint = match
+        ix, peak, endpoint, cross = match
         # A published plan can outlive its action goal. Require observed action
         # feedback to agree with the endpoint before attributing a leg.
         ti = int(np.searchsorted(transition_times, o["receive_ns"], side="right")) - 1
@@ -233,6 +237,7 @@ def analyze(run):
             b["global_track"].append(tracking[3])
         if row in peak:
             b["global_plan"].append(peak[row])
+            b["global_xte"].append(cross[row])
         lr = latest(local, lt, o["receive_ns"])
         if lr and len(lr["path"]) >= 2 and lr["frame"] in ("map", "base_link"):
             lp = np.asarray(lr["path"])[:, :2]
@@ -253,6 +258,7 @@ def analyze(run):
                 peaks = reference_peaks(lp, route, ix, labels)
                 if row in peaks:
                     b["local_plan"].append(peaks[row])
+                    b["local_xte"].append(reference_peaks(lp, route, ix, labels, lateral=True)[row])
         t = o["stamp_ns"]
         j = int(np.searchsorted(truth[:, 0], t))
         candidates = truth[max(0, j-1):min(len(truth), j+1)]
@@ -283,6 +289,8 @@ def analyze(run):
                             local_plan_peak_m=stats(b["local_plan"]),
                             global_track_distance_m=stats(b["global_track"]),
                             global_plan_peak_m=stats(b["global_plan"]),
+                            global_lateral_peak_m=stats(b["global_xte"]),
+                            local_lateral_peak_m=stats(b["local_xte"]),
                             min_gap_m=min(b["clearance"]) if b["clearance"] else None)
     issues = list(q.get("issues", []))
     if any(r["observed_edge_bin_fraction"] < 1 for r in rows.values()):

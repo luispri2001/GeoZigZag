@@ -118,3 +118,9 @@ def test_pairing_rejects_byte_change_and_wrong_arm(tmp_path):
         out.write("\n")
     with pytest.raises(ValueError, match="Dispatched mission"):
         compare({"D01": dict(A=str(a), B=str(b), C=str(c))})
+
+
+def test_longitudinal_approach_is_not_cross_track_error():
+    args = ([[-.2, 0], [.5, .03]], np.array([[0, 0], [1, 0]]), [0], np.array([0]))
+    assert reference_peaks(*args)[0] == pytest.approx(.2)
+    assert reference_peaks(*args, lateral=True)[0] == pytest.approx(.03)

@@ -128,3 +128,16 @@ D11_long18_beyond_sensor_blind_adaptive11 and REPORT.md. Replay generated
 87 GPS points with no dispatch. D-NAV started D01 A at 5f28592. Next
 check every triplet against paired_metrics, then run D10, D10b (both
 strides), D12 and the remaining recovery arms before selecting a candidate.
+
+## December 28 recovery
+
+Recovered a033402 and the uncommitted lateral peak / triplet tools. All
+three worker branches finished. No simulator remained active. Nine D-NAV
+attempts completed including four failures. E03 C reached 10/10 with
+32.3 mm mean aisle RMSE. D02 A and D06 C failed map registration at
+3.585 and 6.448 m with contact records. Do not pool them into tracking
+results. D06 B stopped on stale/invalid GNSS, D02 C stalled at Goal 0.
+B12 completed with a manual 18 m edit. B11_gate rejected as required.
+repeat11 running at a033402 to assess sensor evidence reproducibility.
+Next guard ENU consistency before dispatch, test changed starting poses
+and validate automatic end-to-end operation. No Phase 4 implementation.
