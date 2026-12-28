@@ -141,3 +141,17 @@ B12 completed with a manual 18 m edit. B11_gate rejected as required.
 repeat11 running at a033402 to assess sensor evidence reproducibility.
 Next guard ENU consistency before dispatch, test changed starting poses
 and validate automatic end-to-end operation. No Phase 4 implementation.
+
+## Protected validation checkpoint
+
+Runtime e86270a on the isolated checkout. 1d2ac2c rejects misaligned
+map axes before dispatch. Historical B12, although 14/14 after an operator
+edit, failed registration at 2.765 m. Preserve it as invalid. Analysis
+9fa7abd confirms adaptive11 loses confirmation on omission of NPZ 23,
+24, 25 or 26 independently, with either fixed or refitted geometry.
+repeat11 yielded 17.801 m, 35 ground points in two views, critical view
+27. shifted11 yielded 17.765 m, 32 in two views, critical views 23 and 27.
+Both returned in 39 observations, no recorded contacts during observation
+windows. Guarded D12 underway. Next run the blind D11 full pipeline,
+then recover the invalid D02 A and D06 C registrations as separate controls.
+Original D-NAV locks verified. Preserve old failures. No Neon work required.
