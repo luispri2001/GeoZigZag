@@ -10,7 +10,7 @@ Branch `phase3d/consolidation`. Protected runtime `e86270aef6d41bf2d18f5d90a9ebf
 | `/media/robotica/2TB/geozigzag_phase3d_runs` (N) | Independent historical data, e2e sessions and installed sim_base |
 | `/media/robotica/2TB/geozigzag_phase3d_consolidation` (R) | Consolidation, including failures |
 | `R/{nav,survey,anchor}/e2e/<run_name>/result.json` | Exact code, scenario, seed, generated scene path, spawn, settings, process returns, stages and evaluator |
-| `R/ledger/<run_name>.json` | Derived metrics including per-aisle tracking, evidence hashes and sampled gaps as applicable |
+| `R/ledger_final/<run_name>.json` | Derived metrics including per-aisle tracking, evidence hashes and sampled gaps as applicable |
 | `R/dnav_D01_final/{manifest.json,triplet.json,comparison.png}` | Strict E03 comparison |
 | `R/rigid_frames.json`, `R/baseline/clearances.json` | Historical twelve-session checks |
 | `R/survey/endpoint_support/<run_name>-final-endpoint.json` | Single-view and omission evidence, optional refit |
@@ -87,3 +87,7 @@ Check result.json after every attempt. A process exit code does not establish mi
 | Safety | Stateful goal checker 0.06 m and 0.12 rad, progress radius 0.15 m and 20 s, collision checks retained. No obstacle-layer claim |
 
 Implementation paths are relative to the branch root. See `experiments/phase3d/{run_campaign,frozen,recovery,navigation,diagnose,paired_metrics,clearance_campaign,baseline_results}.py`, `experiments/phase3b/{active,active_fit,active_sensor,active_safety,flank}.py`, `geozigzag/{longitudinal,auto_recon,nav2_gps_executor}.py` and [recording contract](experiments/phase3d/REVALIDATION.md). Configuration changes apply only to generated simulation variants. Arming and cancellation remain operator responsibilities outside the isolated simulator.
+
+## Archive integrity note
+
+The preliminary `R/ledger` and `R/first.csv` include a shifted11 snapshot captured before final evaluation. They are retained as intermediate evidence only. Use `R/ledger_final` and `R/final.csv`. The independent check uses `R/independent_ledger` and `R/verified.csv`. A terminal-looking status can appear before teardown. The exporter now requires the final total_wall_s field and rejects changes to result.json. The `watchdog_completed` column preserves discrepancies with the executor's completed count. Action time is simulated, while trial and survey wall times are elapsed host time.

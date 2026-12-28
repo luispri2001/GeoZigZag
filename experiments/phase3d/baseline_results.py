@@ -99,6 +99,8 @@ def export_row(data, run):
                    near_extent_error_m=obs["endpoint_errors_m"][0],
                    far_extent_error_m=obs["endpoint_errors_m"][1])
     row.update(failure=meta.get("failure"), scene=meta["scene_dir"],
+               trial_wall_s=meta.get("total_wall_s"), eval_error=meta.get("eval_error"),
+               watchdog_completed=(meta.get("watchdog") or {}).get("completed"),
                world_sha256=digest(run / "world/track.world"),
                bt_sha256=digest(run / "recovery.xml"),
                decision_sha256=digest(run / "studio_sessions" / meta["session_id"] / "recon/decision.json"))
@@ -115,7 +117,7 @@ def main():
     for file in sorted(args.archive.glob("*/e2e/*/result.json")):
         run = file.parent
         meta = read(file)
-        if meta["status"] == "RUNNING":
+        if meta["status"] == "RUNNING" or "total_wall_s" not in meta:
             raise ValueError(f"Unfinished run {run}")
         if "_DNAV_" in run.name:
             lock = lock_arm(run, run.name[-1])
