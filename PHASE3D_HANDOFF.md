@@ -165,3 +165,11 @@ was pinned. D12 guarded12 at e86270a used explicit 18 m operator input,
 and zero stem rows. auto11 observed 17.797 m, 31 points from two views
 and returned at view 39. Dispatch began with 24 goals. Await completion,
 then compare protected navigation controls and the regular D04 pipeline.
+
+## D11 integrated result
+
+auto11 completed 24/24 from 87 points, all four exports, registration
+1.545 mm, aisle RMSE 38.7 mm, disk/polygon/hull 124.7/135.1/272.2 mm,
+zero stem rows. Index 27 remained critical. Total 530.81 s wall. Protected
+E10 A replay started after clean simulator teardown. Complete remaining
+controls, verify ledger regeneration and publish without merging.

@@ -77,3 +77,27 @@ The default window remains 44 views, 13 m and 300 s. The explicitly enabled exte
 These survey windows had zero recorded crop contacts. Coverage of the complete motion outside the first and last observation is a separate question. D10b shows why an apparently accurate dense estimate still cannot authorize a turn. In D11 gate the far extent fell 2.165 m short. In adaptive11, repeat11 and shifted11 the corresponding errors were −0.274, −0.213 and −0.215 m. Initial lateral and heading settings changed together from −0.15 m and −4° to +0.25 m and +6°. These are correlated tests on seed 2111. Terminal spread reached 1.781 m on repeat11. Confirmation of a shared end does not certify every row.
 
 At view 14 of adaptive11 there were zero in-range views and the estimate was 14.812 m. Evidence at view 27 survived the return through view 37. The final estimate produced 87 GPS points offline. That run sent no action. In zero-based NPZ order, views 23 and 24 each supplied one terminal return for row two, 25 supplied both for row three, and 26 supplied all 15 ground points. No individual view confirmed the field. Removing any one of these four changed the result to indeterminate with both fixed and refitted geometry. In repeat11 only index 27 was critical, in shifted11 indices 23 and 27, in adaptive D10b index 16. The omission analysis holds the acquired sequence and fit-selection rule fixed. It cannot predict how a live policy would resample. Point counts within one image do not establish independent evidence. No threshold was changed to obtain these outcomes.
+
+## Protected integral validation
+
+On the same irregular 18 m field (seed 2111, pitch 1.08 and 1.15 m, −12°), auto11 used the adaptive scan and guarded12 used a separately acquired near-headland scan and explicit edit. Both used distance-both. These differ in several factors, so the following comparison cannot isolate a spacing effect.
+
+| Measured simulation output | D11 auto11 | D12 guarded12 |
+|---|---:|---:|
+| Observed / commissioned length m |17.797 / 17.797|15.136 indeterminate / 18 manual|
+| Views / travel m / survey wall s |39 / 23.170 / 206.211|14 / 4.390 / 60.126|
+| Survey hull minimum m |1.041|1.621|
+| Row MAE / pitch MAE mm |17.4 / 3.1|15.9 / 6.5|
+| Bearing error deg |−0.272|−0.261|
+| GPS points / target spacing m / goals reached |87 / 1.8 / 24 of 24|89 / 3.5 / 14 of 14|
+| GPS RMS / map residual mm |30.5 / 1.545|33.4 / 1.905|
+| Global / controller reference peak mm |101.4 / 114.3|280.1 / 298.4|
+| Estimate to global / local RMS mm |13.6 / 17.4|13.7 / 17.1|
+| Localization / executed GPS XTE RMS mm |2.88 / 27.77|3.03 / 109.49|
+| Mean aisle RMSE mm |38.7|114.4|
+| Aisles / minimum coverage fraction |2 of 2 / 0.9999|2 of 2 / 0.9999|
+| Action s simulated / whole trial s wall |298.4 / 530.81|257.3 / 345.52|
+| Disk / polygon / hull minimum mm |124.7 / 135.1 / 272.2|−17.7 / −7.5 / 129.5|
+| Execution poses / recorded stem rows |59,680 / 0|51,460 / 0|
+
+Both original mission, execution and captured YAML triplets matched internally, with corresponding 24 and 14 success messages. Both produced all four export formats. The fresh D11 near and far extent errors were −0.182 and −0.205 m. The planned far turn reached field x = 9.557 m for a nominal end at 9 m. Two views supplied 31 positive ground returns. Removing index 27 alone defeated confirmation under both ablations. The earlier unprotected truncated D11 failure remains relevant. The successful action does not erase the observability risk. D12 had zero in-range views and required the recorded confirmation. Both runs logged 68 control-rate misses and respectively seven and nine TF extrapolation messages. No real-time guarantee follows.
