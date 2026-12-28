@@ -91,3 +91,5 @@ Implementation paths are relative to the branch root. See `experiments/phase3d/{
 ## Archive integrity note
 
 The preliminary `R/ledger` and `R/first.csv` include a shifted11 snapshot captured before final evaluation. They are retained as intermediate evidence only. Use `R/ledger_final` and `R/final.csv`. The independent check uses `R/independent_ledger` and `R/verified.csv`. A terminal-looking status can appear before teardown. The exporter now requires the final total_wall_s field and rejects changes to result.json. The `watchdog_completed` column preserves discrepancies with the executor's completed count. Action time is simulated, while trial and survey wall times are elapsed host time.
+
+The final export at tool revision 4d79bf2 and independent recomputation both produced 39 data rows and SHA-256 `028e678e41243663e312ba08b0acf2d224a6527f968d252c130bb0b1b8f95afa`. The two builds used the same archived sensor streams and evaluator. This verifies replay consistency, without providing an independent validation of the measurement model.

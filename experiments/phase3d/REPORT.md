@@ -4,7 +4,7 @@ The [independent audit](AUDIT_74226fd.md) and [frozen campaign](NEON_6404b88.md)
 
 | ID | Owner | Dependency | Acceptance and evidence | Status |
 |---|---|---|---|---|
-| C1 | Root | Branch integration | Endpoint gate, GPS provenance, single simulator, campaign and final regression in geozigzag_phase3d_consolidation | Active |
+| C1 | Root | Branch integration | Endpoint gate, GPS provenance, single simulator, campaign and final regression in geozigzag_phase3d_consolidation | [Closed report](../../PHASE3D_FINAL_REPORT.md) |
 | C2 | Frontend | Branch integration | Studio states, live edits, responsive panel, legend, browser tests and screenshots in ui | Integrated |
 | C3 | Offline validation | Historical runs | Twelve-scene clearance table, explicit margin, reproducible evaluator under experiments/phase3d | Integrated |
 | C4 | Sensors | Audit safeguards | Fresh coherent GNSS/IMU gate, waiting, cancellation and cold-start tests under experiments/phase3b and tests | Integrated |
@@ -28,7 +28,7 @@ RotationShim, RPP collision detection, costmap dimensions and velocity limits.
 M1a and M1b show the failure moving from controller to planner after changing
 the local recovery. They support a costmap currency problem. Neither directly
 measures the internal InflationLayer flag. M1c avoided the progress failure
-on this run. A separate global recovery test is still needed. The first
+on this run. The subsequent M1b_global control still stalled at goal zero. The first
 waypoint entered XY tolerance before yaw converged. The stateful checker
 can latch XY, so simultaneous satisfaction in sampled EKF data is a separate
 test from action success. Fourteen TF extrapolation messages requested data

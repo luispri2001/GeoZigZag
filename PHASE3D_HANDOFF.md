@@ -173,3 +173,23 @@ auto11 completed 24/24 from 87 points, all four exports, registration
 zero stem rows. Index 27 remained critical. Total 530.81 s wall. Protected
 E10 A replay started after clean simulator teardown. Complete remaining
 controls, verify ledger regeneration and publish without merging.
+
+## Protected navigation controls
+
+E10 A recovered valid registration, then stalled after the local clear.
+R/guarded_D02_A_goal0.json reports zero nonzero upstream commands after
+the estimated clear. D06 C and B completed at 16.1 and 46.2 mm respectively
+without contacts. Input locks differ from the archived A only by commit.
+D04 regular full trial is the last simulation. Next freeze its metrics,
+regenerate the ledger in a second clean cache and verify the remote branch.
+
+## Stop point after Phase 3D
+
+Protected runtime e86270a, final offline tools 4d79bf2, branch
+phase3d/consolidation. No active trial or delegated work. D04 completed
+14/14 with 22.6 mm aisle RMSE, zero stem rows and 293 mm hull gap.
+The two independent CSV builds matched byte for byte. The earlier preliminary
+shifted11 cache is superseded, retained and documented. See PHASE3D_FINAL_REPORT.md
+and PHASE3D_BASELINE_MANIFEST.md for paths, 39 outcomes, open issues and test scope.
+Further work requires a decision on the next phase. No outstanding assignment
+to Neon. Do not start research, deploy or merge automatically.

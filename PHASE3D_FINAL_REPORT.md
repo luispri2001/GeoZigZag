@@ -101,3 +101,43 @@ On the same irregular 18 m field (seed 2111, pitch 1.08 and 1.15 m, −12°), au
 | Execution poses / recorded stem rows |59,680 / 0|51,460 / 0|
 
 Both original mission, execution and captured YAML triplets matched internally, with corresponding 24 and 14 success messages. Both produced all four export formats. The fresh D11 near and far extent errors were −0.182 and −0.205 m. The planned far turn reached field x = 9.557 m for a nominal end at 9 m. Two views supplied 31 positive ground returns. Removing index 27 alone defeated confirmation under both ablations. The earlier unprotected truncated D11 failure remains relevant. The successful action does not erase the observability risk. D12 had zero in-range views and required the recorded confirmation. Both runs logged 68 control-rate misses and respectively seven and nine TF extrapolation messages. No real-time guarantee follows.
+
+## Protected navigation controls
+
+Replayed the invalid E10 A and D06 C registrations and the early D06 B GNSS interruption under e86270a. Original failures stay in the denominator of their own cohort. The paired input locks differ from the original controls only by runtime commit. These are supplementary controls, not a fully randomized replication. Correctly registered E10 C already provided a valid stall observation.
+
+| Control | Goals | Action s | Aisle RMSE mm | Global / local peaks mm | EKF to global / local RMS mm | Localization / truth XTE RMS mm | Disk / polygon / hull mm |
+|---|---:|---:|---:|---:|---:|---:|---|
+| D06 A historical |16/16|203.1|109.6|229.4 / 248.2|9.1 / 13.9|2.9 / 96.2|−23.6 / −13.9 / 125.8|
+| D06 B protected |22/22|217.3|46.2|120.1 / 128.6|10.0 / 14.7|2.5 / 42.1|91.2 / 93.2 / 232.9|
+| D06 C protected |16/16|205.2|16.1|67.4 / 74.4|13.4 / 16.7|2.1 / 16.6|140.9 / 156.6 / 288.8|
+
+All three listed D06 traversals visited 3/3 aisles with minimum fraction 0.9998 and zero stem rows. Angular command variation per second was 0.0639, 0.0834 and 0.0794. B and C retained the original GPS RMS of 4.4 mm, with 0.658 and 0.689 mm registration residuals. The two protected arms change both spacing and weight relative to each other. A cross-version pattern supports investigating both factors, without establishing an obstacle-aware optimum.
+
+E10 A under guard now registered to 0.883 mm and still failed after local clearing with 0/22 and no crop contact. In `R/guarded_D02_A_goal0.json` 624 synchronized estimates had median localization distance 0.655 mm. Four samples met both position and heading tolerances. There were 28 follow-path abort markers and no nonzero upstream velocity after the estimated clear time. Two residual downstream nonzero samples remained. Time interpolation is approximate. This does not establish a missed checker update. E10 B reached 30/30 in 324.0 s with 31.3 mm aisle RMSE, versus 22/22 in 307.6 s and 68.6 mm with M1c_control. Their disk/polygon/hull gaps were 73.5/76.5/220.2 and 24.5/40.4/172.7 mm. The behavior trees differ. E10 has no valid three-way precision ranking.
+
+## Regular-field control and accounting
+
+D04 auto04 used the same protected candidate as auto11, including adaptive eligibility, on seed 2103, 7 m, 1.08 m regular pitch, +88° field, −1.10 m lateral spawn and +24° yaw. Near-headland evidence sufficed in 13 views and 3.458 m, with 13 ground points across two views. The observed length was 6.922 m. Row MAE was 9.0 mm, GPS RMS 9.3 mm and registration 0.746 mm. All 14 goals from 45 points and both aisles completed with minimum coverage fraction 0.9999. Mean aisle RMSE was 22.6 mm and GPS truth XTE RMS 19.6 mm. Action duration was 136.5 simulated seconds, total wall time 222.06 s. Disk, polygon and hull minima were 143.1, 160.4 and 293.0 mm. Zero stem records occurred.
+
+The two directed protected blind integral trials completed 2/2 with 38/38 goals and 4/4 aisles. The protected assisted control completed 1/1. This is a feasibility demonstration with very small denominators. Across all 39 consolidation records there are ten stationary anchor checks, seven survey-only provisional geometries, one planning refusal and 21 navigation attempts. Of these 21, 13 returned completion, 12 also passed registration and eight failed execution or watchdog checks. One of the 13 completions was geographically invalid. Two failed attempts produced simulated contacts. Frozen replays, different revisions, recovery tests and edits prevent interpreting the aggregate as a deployment success probability. A rejected or unobserved endpoint is never counted as completed coverage.
+
+## Regression and consistency
+
+* Recovered logs contain 635 Python/ROS passes and browser runs of 22 and 8 passes. The later full run in regressionPinned.log recorded 662 passes, zero skips. The first 661-pass run had an optional checkout-dependent skip, now removed by using the repository assessor. A subsequent offline-only teardown fixture exposed early caching of shifted11. After the fix at 4d79bf2 all 45 Phase 3D tests passed, including this new case. These suites overlap.
+* All ten stationary checks recorded one GNSS/IMU view and zero survey travel without a mover invocation. These establish cold-start behavior only. Neither those checks nor the synthetic gate fixtures establish continuous sensor health in the field.
+* The final ledger uses the finalized attempt records and action timestamps. Earlier frozen-window classifications and the provisional shifted11 cache remain archived. Inspect raw logs when the executor reports an operator cancellation caused by the harness. No simulation needs to be rerun to recover the metrics.
+
+## Baseline selection, transfer limits and readiness
+
+Keep the original fixed sweep, gated fixed sweep and adaptive flank policy distinguishable. Use the protected deterministic survey with stride 3, 15 m maximum depth, explicit adaptive budgets and mandatory return for the next simulation comparison. Use 1.8 m goal spacing and traversal weight 2 with distance-both only on the tested empty maps. Keep the 3.5 m reference and zero-weight diagnostic. This is a versioned experimental choice. Defaults for the physical fleet remain unchanged. The E03 accuracy and clearance gains and the protected D04/D11 trials support it, while time, angular variation and occasional stalls argue against a universal recommendation.
+
+| Corrected or contained now | Remaining experimental limit or prerequisite |
+|---|---|
+| Relative range and common cloud frames, archived frame checks, endpoint abstention | Simulated registered depth is a simplified ZED 2i proxy. A 15 m clip does not imply usable 15 m returns. Stereo texture, illumination, invalid pixels, calibration, occlusion and canopy motion need measured characterization. |
+| Cold-start anchor wait, cancellation, stale-fix inhibition and ENU preflight | Simulated GNSS and IMU are quasi-ideal. Multipath, RTK transitions, mount bias, clock drift and a rotated initial datum need independent tests. The guard contains inconsistent targets without diagnosing the startup cause. |
+| Finite-radius replay, separate contact records, distinct envelopes | Static generated maize with gaps and simplified rigid stem collisions cannot represent leaf interactions, damage, deformability, uneven ground or wheel slip. Measure payload and perimeter on an authorized unit before transfer. |
+| Instrumented global and local references, bounded watchdog and stock BT variants | All 42 extracted costmap streams reported zero occupied and unknown cells. Inflation alone cannot perceive plants. The inactive voxel configuration in `experiments/phase3d/voxel_arm.py` is unvalidated. Require observed sensor topics, transforms, freshness, clearing, obstacle-stop tests, command arbitration and independently verified stop behavior before populated-map or physical use. |
+| Hash-locked inputs, action clocks and finalization guard | Recorded wall time, callback ordering, TF warnings and progress stalls are runtime dependent. Fixed seed does not imply identical simulated time series. Sampled clearance and command variation cannot certify safety. |
+
+For a future review see [inhibited commissioning requirements](experiments/phase3d/JABALI.md). That historical procedure pins an earlier revision. Requalify the protected executor and deployed dependencies before any hardware decision. The baseline is ready for offline comparison and independently reviewed simulation design. It remains unsuitable for unattended real operation. The [technical handoff](PHASE4_TECHNICAL_HANDOFF.md) separates reusable acquisition, planning and evaluation interfaces from proposed uncertainty, risk, view selection and stopping modules. No Phase 4 method or 1,050-run campaign has been started.
