@@ -1,6 +1,5 @@
 """Offline endpoint ablation tests using synthetic archives."""
 import json
-import os
 from pathlib import Path
 
 import numpy as np
@@ -54,10 +53,8 @@ def test_reject_changed_archive(tmp_path):
 
 
 def test_real_assessor_on_synthetic_evidence(tmp_path):
-    root = os.environ.get("GEOZIGZAG_MATRIX_ROOT")
-    if not root:
-        pytest.skip("Set GEOZIGZAG_MATRIX_ROOT to test the consolidation assessor")
-    assess = load_function(Path(root) / "geozigzag/longitudinal.py", "assess")
+    root = Path(__file__).resolve().parents[2]
+    assess = load_function(root / "geozigzag/longitudinal.py", "assess")
     fit = dict(angle_rad=0., spans_m=[[0., 4.], [0., 4.]], offsets_m=[-1., 1.], reliable=True)
     points = np.array([[4., -1., .2], [4., 1., .2], [5., 0., 0.],
                        [5., .1, 0.], [5., -.1, 0.], [5., .2, 0.]])
