@@ -360,11 +360,17 @@ def evaluate_phase3d_run(
     # ------------------------------------------------------------------
     poses = _load_poses_csv(run_dir / "world" / "poses.csv")
     xy_field_all = _enu_to_field(poses[:, 1:3], heading_rad) if len(poses) else np.empty((0, 2), dtype=float)
-    if exec_start_sim_s is None and decision.get("history"):
+    if exec_res.get("dispatch_ns"):
+        exec_start_sim_s = exec_res["dispatch_ns"] * 1e-9
+    elif exec_start_sim_s is None and decision.get("history"):
         exec_start_sim_s = float(decision["history"][-1].get("stamp_s", 0.0)) + 0.5
     if len(poses) and exec_start_sim_s is not None:
         recon_mask = poses[:, 0] <= exec_start_sim_s
         exec_mask = poses[:, 0] >= exec_start_sim_s
+        if exec_res.get("terminal_ns"):
+            exec_mask &= poses[:, 0] <= exec_res["terminal_ns"] * 1e-9
+        if not exec_res or exec_res.get("accepted") is False:
+            exec_mask[:] = False
     else:
         recon_mask = np.zeros(len(poses), dtype=bool)
         exec_mask = np.ones(len(poses), dtype=bool)

@@ -486,6 +486,13 @@ def run_phase3d_scenario(
         lock.close()
         try:
             sess_path = sessions_dir / session_id
+            # A watchdog may bypass the normal API completion branch. Never
+            # slice a replay with timestamps from the archived survey clock.
+            action_file = sess_path / "execution/execution_result.json"
+            if action_file.is_file():
+                action = json.loads(action_file.read_text())
+                if action.get("dispatch_ns"):
+                    exec_start_sim_s = action["dispatch_ns"] * 1e-9
             if (run_dir / "world" / "poses.csv").is_file() and sess_path.is_dir():
                 rec["evaluation"] = evaluate_phase3d_run(
                     run_dir,
@@ -523,7 +530,8 @@ def main(argv: list[str] | None = None) -> int:
 
     all_specs = build_phase3d_specs()
     by_id = {s.run_id: s for s in all_specs}
-    from .scenarios import depth_boundary
+    from .scenarios import depth_boundary, shifted_start
+    by_id["D11b_shifted_start"] = shifted_start()
     by_id["D10b_depth_boundary"] = depth_boundary()
     selected = all_specs if args.scenarios == ["ALL"] else [by_id[s] for s in args.scenarios]
 

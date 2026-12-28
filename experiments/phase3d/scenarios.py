@@ -213,3 +213,12 @@ def depth_boundary():
     source = next(s for s in build_phase3d_specs() if s.run_id.startswith("D10_"))
     return replace(source, run_id="D10b_depth_boundary", title="13.5 m depth boundary",
                    field=replace(source.field, length_m=13.5))
+
+
+def shifted_start():
+    """Same D11 field and seed, independent lateral and heading offset challenge."""
+    from dataclasses import replace
+    source = next(s for s in build_phase3d_specs() if s.run_id.startswith("D11_"))
+    return replace(source, run_id="D11b_shifted_start", scene_alias=source.run_id,
+                   title="Blind long field, changed starting pose",
+                   spawn_y_m=0.25, spawn_yaw_deg=6.0)
