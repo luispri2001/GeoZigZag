@@ -11,3 +11,7 @@ Base 5284751. No ROS graph, hardware, simulation launch, operational changes or 
 | P | coordinator | F | Does a retrospective mission proxy improve information on fixed archives? Compare equal subsets without truth selection | pilot and synthesis | assigned |
 
 Correlated poses, repeated worlds, camera censoring, scene-dependent scheduling and development reuse confound generalization. Record computational cost separately. Synthetic interventions test sensitivity only. Preserve bounded derived tables with code, raw data externally. Review all outputs before publishing.
+
+## Completion log
+
+I, M, U, F and P completed. All worker files reviewed and integrated without a merge. The inventory scope was expanded from selected derived studies to every local GZP2 support directory, and seed fallback was added for scene metadata. A nearly planar auto11 return view exposed an unstable unconstrained optical affine fit. Rigid least squares using all matched rays passed the original 0.1 mm consistency check on every view, without changing any archived cloud. Eight short pose records were reported by the reader. A first regression collection lacked the sourced Humble environment. Sourcing it restored the offline ROS imports. No new measurement or acceptance rule was introduced.

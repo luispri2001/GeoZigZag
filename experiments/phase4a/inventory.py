@@ -106,6 +106,8 @@ def run_record(phase, run):
     if not length and truth.get("rows"):
         length = truth["rows"][0].get("configured_length_m", "")
     seed = d.get("seed", truth.get("seed", ""))
+    if seed == "" and scene:
+        seed = read(scene / "scene.json").get("seed", "")
     commit = d.get("frozen_config_commit", "unknown")
     role = ("historical_evaluation" if phase in ("3C", "3D", "3D-consolidation")
             else "development")

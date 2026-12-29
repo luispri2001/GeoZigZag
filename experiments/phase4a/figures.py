@@ -27,6 +27,8 @@ def save(fig,name):
     out.mkdir(exist_ok=True)
     for ext in ('svg','png','pdf'):
         fig.savefig(out/(name+'.'+ext),dpi=185,bbox_inches='tight')
+    svg=out/(name+'.svg')
+    svg.write_text('\n'.join(line.rstrip() for line in svg.read_text().splitlines())+'\n')
     plt.close(fig)
 
 

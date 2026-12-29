@@ -42,7 +42,7 @@ from the truth sidecar when present, without rehashing the world. Scenario,
 seed and world digests identify shared realizations for grouping. Exact code
 revisions are reported only when recorded in result.json. The historical
 Phase 3C and frozen Phase 3D baseline is identified in
-`experiments/phase3d/NEON_6404b88.md` as ee2bcac, but individual older
+`experiments/phase3d/NEON_6404b88.md` as ee2bcac. The 16 historical 3D rows retain this baseline tag. Some older
 attempts lack a commit field and remain unknown in the CSV.
 
 Sensor configuration paths point to capture manifests or spawn files where
