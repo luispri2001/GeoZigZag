@@ -1,0 +1,16 @@
+# Architecture handoff for review
+
+Phase 4A leaves all operational modules unchanged. The following contracts are proposals only. The [existing interface map](PHASE4_TECHNICAL_HANDOFF.md) describes the deterministic survey, Studio, GPS and ROS boundaries. Retain the protected executable e86270a and release record 5284751 as controls.
+
+| Boundary | Reuse unchanged | Proposed independent work |
+|---|---|---|
+| Observation | `experiments/phase3b/active_sensor.py`, archived NPZ and anchor checks | Adapter emitting view ID, time, pose source, local rays, validity, frame, covariance availability and calibration provenance. Represent unknown covariance explicitly. |
+| Deterministic geometry | `active_fit.fit` consumes local points and poses. `geozigzag.longitudinal.assess` consumes survey points. | Store the deterministic result alongside a separate estimate of common pose, heading, ordered offsets, association failures and side-conditioned residuals. Never transform survey points twice. |
+| End evidence | Existing continuation veto, return and abstention gates | Per-row bounds with contributing view IDs, censoring class, last supported crop, witnessed ground region and possible continuation. Track dependence on individual views and blocks. |
+| Mission | `geozigzag.auto_recon.plan_gps_mission_from_recon` and `generate_robot_coverage` | Separate evaluator of aisle displacement, route exposure and loss under proposed geometry hypotheses. Require paired inputs and preserve edit provenance. |
+| Candidate views | `experiments/phase3b/flank.py` and `active_safety.py` | Rank only admissible, reachable poses. Use no unobserved images, candidate truth, future realized poses or nominal field length. Include sensing, travel, return and opportunity costs. |
+| Stop or abstain | `active.py` remains sole owner of movement, budgets and cancellation | A separate decision record should distinguish insufficient support, unknown safety, return required, geometry ready and operator intervention. No prototype may auto-arm or override a veto. |
+| Integration | Studio, ROS 2, GPS executor, Nav2 and geographic alignment preflight | Add optional read-only diagnostics in a later authorized phase. Preserve manual operation, source timestamps, fresh GNSS, cancellation, command arbitration and refusal on map mismatch. |
+| Evaluation | Existing replay, ledger and Phase 4A tables | Independent process owns labels. Freeze world groups, method versions and parameters. Join outcomes after decisions and count every attempt. Keep geometric and operational losses separate. |
+
+A minimal future comparison would hold the deterministic fit and GPS pipeline fixed and vary only the interpretation of support. Evaluate the original deterministic gate, explicit censoring with grouped residuals, reachable novelty and a mission score under identical candidate and return budgets. Start with passive replay. Treat the archived subset study as a falsification tool. Before considering a closed loop, require a blind interface test with scene truth withheld, frame-change tests, timing and missing-data tests, matched GPS hashes for identical inputs, and explicit abstention on inadmissible motion. Any new experiment or deployment requires separate review.
