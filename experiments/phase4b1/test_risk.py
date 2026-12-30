@@ -115,7 +115,7 @@ def test_fixed_basis_translation_invariance():
 
 def convergence():
     """Known Bernoulli omission probability isolates MC sampling error."""
-    writer = csv.writer(sys.stdout)
+    writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["true_p", "draws", "replicates", "mean", "rmse",
                      "mean_wilson_width", "wilson_coverage"])
     b, m = example()

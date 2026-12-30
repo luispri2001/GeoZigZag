@@ -99,3 +99,12 @@ def test_single_false_ground_cannot_authorize_after_crop_continuation():
     # Explicitly rebuild only from externally verified clean evidence.
     clean = run(views[1:])
     assert clean.epistemic_state == "OBSERVED_CONFIRMED"
+
+
+def test_symmetric_horizon_expansion_leaves_physical_prior_fixed():
+    risks = []
+    for horizon in (35., 100.):
+        cfg = LongitudinalConfig(u_min=-horizon, u_max=horizon)
+        one = ev(0, np.linspace(4, 13.5, 20), np.linspace(13.9, 15.4, 15), upper=15.5)
+        risks.append(run([one], cfg).early_turn_risk(14.35, .35))
+    assert abs(risks[0]-risks[1]) < 1e-6

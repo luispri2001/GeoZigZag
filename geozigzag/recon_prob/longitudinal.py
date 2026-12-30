@@ -17,6 +17,7 @@ class LongitudinalConfig:
     u_max: float = 35.0
     du: float = 0.10
     prior_tail_mass: float = 0.25  # survival at prior_reference_span_m
+    prior_origin_m: float = -35.0  # signed physical prior, independent of storage bounds
     prior_reference_span_m: float = 70.0
     decor_xy_m: float = 0.65
     decor_yaw_rad: float = 0.25
@@ -77,6 +78,7 @@ class RowEvidence:
     incidence_rad: float = 0.0
     ground_plane_residual_m: float | None = None
     frame_id: str = "survey"
+    possible_occlusion_bins: tuple = ()
 
 
 @dataclass
@@ -165,7 +167,9 @@ class RowLongitudinalBelief:
         if any(v["crop"] is not None and v["vis_end"] - v["crop"] <= 0.5
                for v in self.history):
             return "TRUNCATED_BY_RANGE"
-        if self.history and any(v["oblique"] for v in self.history):
+        crop = self.max_crop_u_seen_m
+        if crop is not None and any(self.direction*(i*.1-crop) > .25
+                                    for v in self.history for i in v.get("occlusion_bins", ())):
             return "OCCLUDED"
         return "UNKNOWN_REGION"
 
@@ -202,8 +206,14 @@ def _prior(grid, cfg):
     """
     rate = -math.log(cfg.prior_tail_mass) / cfg.prior_reference_span_m
     edges = np.concatenate(([grid[0]], (grid[:-1] + grid[1:]) / 2, [grid[-1]]))
-    log_survival = -rate * (edges - grid[0])
-    log_mass = log_survival[:-1] + np.log(-np.expm1(np.diff(log_survival)))
+    # Condition on the represented lower limit when the interval is cropped.
+    # Extending storage below the physical prior does not create new evidence.
+    start = max(grid[0], cfg.prior_origin_m)
+    if start >= grid[-1]:
+        raise ValueError("Grid does not intersect the endpoint prior")
+    log_survival = -rate * np.maximum(0., edges - start)
+    cell = -np.expm1(np.diff(log_survival))
+    log_mass = log_survival[:-1] + np.log(np.maximum(cell, np.finfo(float).tiny))
     return log_mass, float(log_survival[-1])
 
 
@@ -333,6 +343,7 @@ def update_belief(belief, evidence, cfg=None):
                    and ge - gs >= cfg.min_confirmation_span_m)
     record = dict(view_id=int(evidence.view_id), pose=list(pose), weight=weight, crop=crop,
                   ground_start=gs, ground_end=ge, ground_confirmable=bool(confirmable),
-                  vis_end=high, oblique=bool(oblique))
+                  vis_end=high, oblique=bool(oblique),
+                  occlusion_bins=list(evidence.possible_occlusion_bins))
     return RowLongitudinalBelief(belief.row_id, d, u.copy(), lp, tail, cfg,
                                  belief.history + [record], score, events)

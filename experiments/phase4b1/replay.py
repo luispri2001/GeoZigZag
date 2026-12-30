@@ -105,6 +105,10 @@ def infer(run, dec, views):
                         q025=lo, median=mid, q975=hi, width=hi-lo if hi > lo else math.inf,
                         tail=math.exp(e.log_tail), state=e.epistemic_state, conflict=e.contradiction_score,
                         ground=e.n_eff_ground_views, terminal=e.n_eff_terminal_views,
+                        support_m=e.max_crop_u_seen_m,
+                        strips=sum(v["ground_start"] is not None for v in e.history),
+                        eligible=sum(v["ground_confirmable"] for v in e.history),
+                        soil_returns=sum(len(v.row_summaries[j].u_ground_pts) for v in b.records),
                         intercept=tr.y_hat_m[j], var=tr.cov_theta_y[j+1,j+1], cross=tr.cov_theta_y[0,j+1]))
         outputs[-1] = out, rows, plan
     return outputs, b
@@ -145,7 +149,8 @@ def evaluate(path, dec, outputs):
             err = r["intercept"]+s*math.tan(delta)-q
             offset = f["offsets_m"][j]
             d_end = f["spans_m"][j][int(far)]*math.cos(det)-offset*math.sin(det)+origin[0]
-            r.update(target=u, error=r["median"]-u, covered=int(r["q025"] <= u <= r["q975"]),
+            r.update(target=u, error=r["median"]-u if math.isfinite(r["median"]) else None,
+                     support_error=r["support_m"]-u if r["support_m"] is not None else None, covered=int(r["q025"] <= u <= r["q975"]),
                      transverse_error=err, transverse_sd=sd, trans_covered=int(abs(err)<=1.96*sd),
                      det_transverse=origin[1]+(offset-origin[0]*math.sin(det))/math.cos(det)-y,
                      det_error=d_end-x)

@@ -133,3 +133,20 @@ def test_planner_success_is_not_geometric_validity():
     report = evaluate_mission_risk(g, mission)
     assert report.hazard_prob_mc["narrow_aisle"] == 1.
     assert report.conditional_geometry_mc == 1.
+
+
+def test_unknown_without_positive_occlusion_evidence():
+    obj = belief.Belief(FIT)
+    obj.append(cloud())
+    assert obj.ends[0].epistemic_state == "UNKNOWN_REGION"
+    assert obj.ends[0].n_eff_ground_views == 0
+
+
+def test_fifty_empty_views_leave_posterior_unchanged():
+    b = fold([evidence(0, ground=False)])
+    from geozigzag.recon_prob.longitudinal import update_belief
+    prior = b
+    for i in range(1, 51):
+        b = update_belief(b, replace(evidence(i), u_crop_pts=(), u_ground_pts=()))
+    np.testing.assert_array_equal(b.log_post, prior.log_post)
+    assert b.log_tail == prior.log_tail

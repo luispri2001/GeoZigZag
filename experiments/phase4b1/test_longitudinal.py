@@ -115,7 +115,8 @@ def test_translation_and_pose_rotation_equivariance(direction):
     # Shift physical u and grid together, keeping the signed coordinate aligned.
     shift = 11.
     cfg = LongitudinalConfig()
-    shifted_cfg = replace(cfg, u_min=cfg.u_min + direction*shift,
+    shifted_cfg = replace(cfg, prior_origin_m=cfg.prior_origin_m + direction*shift,
+                          u_min=cfg.u_min + direction*shift,
                           u_max=cfg.u_max + direction*shift)
     seq = [evidence(i, direction=direction) for i in range(3)]
     base = fold(seq, cfg, direction=direction)

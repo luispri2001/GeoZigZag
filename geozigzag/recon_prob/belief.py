@@ -31,7 +31,8 @@ class Belief:
             e = RowEvidence(b.row_id, view.view_id, (p.x_m, p.y_m, p.yaw_rad),
                             r.u_crop_pts, r.u_ground_pts, r.u_vis_min_m, r.u_vis_max_m,
                             b.direction, view.incidence_yaw_offset_rad,
-                            view.ground_plane_residual_m)
+                            view.ground_plane_residual_m,
+                            possible_occlusion_bins=r.possible_occlusion_bins)
             updated.append(update_belief(b, e))
         self.ends = updated
         self.records.append(view)
