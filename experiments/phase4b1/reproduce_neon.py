@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 
-DEFAULT_SOURCE = Path("/home/robotica/.gemini/antigravity/scratch/geozigzag_phase4_methodology")
+DEFAULT_SOURCE = Path.home()/".gemini/antigravity/scratch/geozigzag_phase4_methodology"
 
 
 def reproduce(source):
@@ -27,10 +27,10 @@ def reproduce(source):
         runner = prototypes / "run_counterexamples_and_benchmarks.py"
         script = runner.read_text()
         # Change only the output directory assignment in the copied runner.
-        original = 'OUT_DIR = "/home/robotica/.gemini/antigravity/scratch/geozigzag_phase4_methodology"'
-        if script.count(original) != 1:
+        assignments = [line for line in script.splitlines() if line.startswith("OUT_DIR = ")]
+        if len(assignments) != 1:
             raise ValueError("Unexpected Neon runner output-directory assignment")
-        runner.write_text(script.replace(original, "OUT_DIR = " + repr(str(root)), 1))
+        runner.write_text(script.replace(assignments[0], "OUT_DIR = " + repr(str(root)), 1))
         subprocess.run([sys.executable, str(runner)], cwd=prototypes,
                        check=True, stdout=subprocess.DEVNULL)
         actual = json.loads((root / "results/prototype_results.json").read_text())

@@ -1,0 +1,19 @@
+{
+  "status": "design_only",
+  "unit": "independent_world",
+  "development": [40001, 40012],
+  "calibration": [41001, 41030],
+  "alarm_stress": [41031, 41036],
+  "pilot": [42001, 42024],
+  "confirmation": [43001, 43060],
+  "alpha_world": 0.10,
+  "alpha_plan_provisional": 0.05,
+  "alpha_component_provisional": 0.02,
+  "blocks": [
+    {"name":"regular_and_irregular","n":8,"lengths_m":[7,13.5]},
+    {"name":"stagger_and_occlusion","n":8,"lengths_m":[16.5,19.5]},
+    {"name":"gaps_and_dropout","n":8,"lengths_m":[10,15],"gaps_m":[0.8,1.2,1.6,2]},
+    {"name":"persistent_yaw","n":6,"lengths_m":[10,16]},
+    {"name":"stress","n":6,"lengths_m":[30,10,12]}
+  ]
+}

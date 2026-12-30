@@ -10,3 +10,17 @@ Base 9e40f57 descends from 5284751. Frozen 4A checksums verified. Scope includes
 | A | coordinator | review and prototype replication | adapters, decision, policy, replay, integration checks, figures and reports | remaining Phase 4B.1 files |
 
 Initial status is review. Core modules consume evidence only. Independent scorer reads labels. No changes to existing behaviors or external sources.
+
+## Recorded decisions, 2026-12-30
+
+* Reproduced CE1–CE5 from an isolated copy. The initial dry-run planner
+  rejected auto at its low-level entry point. Reran matched probes with SW.
+* c210212 integrated the three reviewed components, blind bridge and tests.
+  The first fixed-origin implementation was sensitive to symmetric expansion.
+* eabc64a decoupled physical prior origin and grid storage. Added evidence
+  funnel counters. An unrestricted long soil strip still failed at the clip.
+* eeaa3d2 corrected clipped-strip support and likelihood, incidence, rank and
+  exterior perspective checks. Repeated all prefixes, deletion trials and
+  numerical checks. The absence of far strips persisted. No threshold was
+  fitted on D06 or D11. Preserve the refusal and the adverse geometry results.
+* Stop at offline review. No B.2 generation, physical activity or integration.

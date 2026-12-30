@@ -54,11 +54,11 @@ physical safety guarantee or an anytime-valid frequentist bound.
 
 ## Audit amendments
 
-The initial distribution integrates exponential survival from the signed lower
-bound with 0.25 mass remaining after 70 m. Increasing only the upper grid
+The initial distribution integrates exponential survival from a signed physical
+origin with 0.25 mass remaining after 70 m. Increasing only the upper grid
 limit preserves the law on shared interior cells. Translating the coordinate
 requires translating both bounds. Missing depth has a neutral likelihood.
-The support gate needs a 1.40 m soil strip plus 0.85 m of remaining range.
+The support gate accepts a 2 m continuous strip up to the clip or a 1.40 m soil strip plus 0.85 m of remaining range.
 The latter is range capacity only. It cannot certify unobserved ground.
 Incidence is axial, so a reverse-facing measurement can support a near end.
 Poses within 0.10 m and 0.04 rad of an informative observation add no weight.
