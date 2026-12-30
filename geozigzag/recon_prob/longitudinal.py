@@ -38,6 +38,7 @@ class LongitudinalConfig:
     max_width_m: float = 1.50
     max_incidence_rad: float = math.pi / 4
     max_ground_residual_m: float = 0.055
+    open_span_m: float = 2.0
     min_confirmation_span_m: float = 1.40
     visibility_guard_m: float = 0.85  # Phase 3D horizon margin, provisional
     contradiction_threshold: float = 3.0
@@ -58,7 +59,7 @@ class LongitudinalConfig:
         if not (0 <= self.p_weed < 1 and 0 <= self.p_ground_fp < 1
                 and 0 < self.reset_fraction < 1 and 0 < self.max_tail < 1):
             raise ValueError("Invalid probability")
-        if (self.min_confirmation_span_m <= 0 or self.visibility_guard_m < 0
+        if (self.open_span_m < self.min_confirmation_span_m or self.min_confirmation_span_m <= 0 or self.visibility_guard_m < 0
                 or min(self.min_ground_views, self.min_terminal_views) <= 0):
             raise ValueError("Invalid confirmation support")
         if self.min_crop_points < 2 or self.min_ground_points < 3:
@@ -313,6 +314,10 @@ def update_belief(belief, evidence, cfg=None):
         span = ge - gs
         gamma = 1 / (1 + math.exp(-(span - cfg.ground_span_m) / cfg.gap_scale_m))
         strength = min(cfg.max_neg_llr, 1.45 * math.log1p(len(band))) * gamma * (1 - cfg.p_ground_fp)
+        # A clipped gap cannot exclude continuation. Retain the observation
+        # but apply no negative likelihood until the required strip is seen.
+        if high - ge < cfg.visibility_guard_m and span < cfg.open_span_m:
+            strength = 0.
         ll -= weight * strength * (-np.expm1(-np.minimum(np.maximum(0, u-gs), span+.30) / cfg.gap_decay_m))
         lt = -weight * strength * (-math.expm1(-(span+.30) / cfg.gap_decay_m))
     score = belief.contradiction_score
@@ -339,7 +344,8 @@ def update_belief(belief, evidence, cfg=None):
     # A strip clipped by the visibility limit may be an internal planting gap.
     # Keep its likelihood and provenance, but do not count it as confirmation
     # support without the inherited horizon guard beyond the strip.
-    confirmable = (ge is not None and high - ge >= cfg.visibility_guard_m
+    confirmable = (ge is not None and (high - ge >= cfg.visibility_guard_m
+                                      or ge - gs >= cfg.open_span_m)
                    and ge - gs >= cfg.min_confirmation_span_m)
     record = dict(view_id=int(evidence.view_id), pose=list(pose), weight=weight, crop=crop,
                   ground_start=gs, ground_end=ge, ground_confirmable=bool(confirmable),

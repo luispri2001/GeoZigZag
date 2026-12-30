@@ -25,7 +25,7 @@ class TransverseConfig:
     persistent_yaw_sd: float = .007
     xy_scale: float = .65
     yaw_scale: float = .25
-    min_weight: float = .02
+    min_weight: float = 0.
     stationary_xy_m: float = .10
     stationary_yaw_rad: float = .04
     gross_residual_z: float = 4.5
@@ -105,7 +105,7 @@ def update_transverse_belief(views, det_fit, cfg=None):
             cfg.persistent_v_sd, cfg.persistent_yaw_sd, cfg.stationary_xy_m,
             cfg.stationary_yaw_rad, cfg.gross_residual_z, cfg.residual_alarm)):
         raise ValueError("Positive finite model scales required")
-    if (not 0 < cfg.min_weight <= 1 or not math.isfinite(cfg.range_sd_per_m)
+    if (not 0 <= cfg.min_weight <= 1 or not math.isfinite(cfg.range_sd_per_m)
             or cfg.range_sd_per_m < 0 or not math.isfinite(cfg.b0_mean)
             or not math.isfinite(cfg.b1_mean)):
         raise ValueError("Invalid weight or range noise")
@@ -174,13 +174,17 @@ def update_transverse_belief(views, det_fit, cfg=None):
         row_ids = set()
         for i, row in enumerate(rows):
             j, side, r = row.row_id, row.side, row.median_range_m
+            if getattr(row, "side_eff", None) is not None:
+                side = row.side_eff
+            elif side not in (-1, 1):
+                raise ValueError("Missing incidence weight for ambiguous side")
             u, v = row.median_u_m, row.median_v_m
             if (not isinstance(j, (int, np.integer)) or not 0 <= j < k or j in row_ids
-                    or side not in (-1, 1) or not np.isfinite([r, u, v]).all()
+                    or not -1 <= side <= 1 or not np.isfinite([r, u, v]).all()
                     or r < 0 or row.n_lowband_pts <= 0):
                 raise ValueError("Invalid transverse row summary")
             row_ids.add(j)
-            if w > 0:
+            if w > 0 and abs(side) >= .5:
                 sides[j, int(side > 0)] += 1
             H[i, 0] = u
             H[i, 1+j] = 1.
@@ -222,7 +226,8 @@ def update_transverse_belief(views, det_fit, cfg=None):
                          for H, y, sd_obs in checks)
     rank = int(np.linalg.matrix_rank(np.vstack(data_h)))
     flags = []
-    if rank < p:
+    # The shared bias column equals the sum of row-bias columns.
+    if rank < p-1:
         flags.append("DATA_NONIDENTIFIABLE")
     unilateral = [j for j in range(k) if not np.all(sides[j] > 0)]
     if unilateral:

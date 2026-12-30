@@ -150,3 +150,36 @@ def test_fifty_empty_views_leave_posterior_unchanged():
         b = update_belief(b, replace(evidence(i), u_crop_pts=(), u_ground_pts=()))
     np.testing.assert_array_equal(b.log_post, prior.log_post)
     assert b.log_tail == prior.log_tail
+
+
+def test_head_on_returns_inform_center_without_inventing_a_side():
+    xyz = np.array([[x, 0., .15] for x in [2.01, 2.02, 3.03, 3.04]])
+    v = adapt(0, PoseEstimate(0., 0., 0., 0.), xyz, xyz, 0., [0., 1.],
+              local_frame=LOCAL, points_frame=SURVEY, valid_depth=np.ones(4, bool))
+    b = belief.Belief(FIT)
+    b.append(v)
+    assert b.transverse is not None
+    assert b.transverse.sides_seen_per_row[0] == (0, 0)
+    assert b.transverse.cov_theta_y[1, 1] < b.transverse.cov_theta_y[2, 2]
+
+
+def test_verified_open_headland_and_precision_escalation():
+    from geozigzag.recon_prob.mission_risk import screen_mission
+    g, m = example()
+    m = replace(m, bounds_uv_m=None)
+    assert not screen_mission(g, m).evidence_complete
+    m = replace(m, open_headland_verified=True)
+    assert screen_mission(g, m).evidence_complete
+    assert screen_mission(g, m).p_fail_joint_mc == 0.
+    assert screen_mission(replace(g, outer_omission_prob=.02), m).n_mc == 4096
+
+
+def test_closed_wide_exterior_requires_calibration_and_low_confounding():
+    args = fixture()
+    t = args["transverse"]
+    t.diagnostics.update(calibrated=True, theta_bias_slope_correlation=.1)
+    t.sides_seen_per_row[0] = (0, 3)
+    assert decide(**args, provisional=True).action == "ABSTAIN"
+    assert decide(**args, prospective=True).action == "COMMIT"
+    t.diagnostics["theta_bias_slope_correlation"] = .9
+    assert decide(**args, prospective=True).action == "ABSTAIN"

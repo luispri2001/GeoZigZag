@@ -36,6 +36,7 @@ class MissionGeometry:
     unknown_exposure_prob: Optional[float] = None
     # Permitted centerline envelope, already inset for the effective radius.
     bounds_uv_m: Optional[Tuple[float, float, float, float]] = None
+    open_headland_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -332,7 +333,7 @@ def _evaluate(belief, mission, config, n_mc, seed):
             hazards["coverage"] |= frac < c.min_coverage
     conditional = float(np.logical_or.reduce(list(hazards.values())).mean()) if n_mc else None
     if mission.bounds_uv_m is None:
-        hazards["boundary"][:] = True
+        hazards["boundary"][:] = mission.open_headland_verified is not True
     else:
         u0, u1, q0, q1 = mission.bounds_uv_m
         bad = np.any((path[:, 0] < u0) | (path[:, 0] > u1) |
@@ -366,7 +367,7 @@ def _evaluate(belief, mission, config, n_mc, seed):
             frac[valid] = covered[valid] / (ee[valid]-ss[valid])
             coverage_bound += float(weights[frac < c.min_coverage].sum())
         coverage_bound = min(1., coverage_bound)
-    boundary = float(mission.bounds_uv_m is None or bad)
+    boundary = float(mission.open_headland_verified is not True if mission.bounds_uv_m is None else bad)
     aisle_p = np.minimum(1., aisle_p + np.asarray(narrow_p))
     bound = min(1., float(aisle_p.sum() + end_p.sum() +
                            coverage_bound + boundary + unknown + belief.outer_omission_prob))
@@ -380,4 +381,20 @@ def _evaluate(belief, mission, config, n_mc, seed):
                              sqrt(p*(1-p)/n_mc), _wilson(int(failed.sum()), n_mc),
                              cvar, n_mc, seed,
                              starts is not None and mission.unknown_exposure_prob is not None
-                             and mission.bounds_uv_m is not None, conditional)
+                             and (mission.bounds_uv_m is not None or mission.open_headland_verified is True), conditional)
+
+
+def screen_mission(belief, mission, *, config=RiskConfig(), seed=42):
+    """Escalate borderline diagnostic estimates with fresh independent draws.
+
+    The reported Wilson intervals describe numerical precision only. The
+    sequential screening procedure has no guaranteed simultaneous coverage.
+    """
+    report = evaluate_mission_risk(belief, mission, config=config, n_mc=1024, seed=seed)
+    def overlaps(interval, threshold):
+        return interval[0] <= threshold <= interval[1]
+    if overlaps(report.mc_interval_95, config.alpha_plan) or any(
+            overlaps(_wilson(round(p*report.n_mc), report.n_mc), config.alpha_part)
+            for p in report.hazard_prob_mc.values()):
+        report = evaluate_mission_risk(belief, mission, config=config, n_mc=4096, seed=seed+1)
+    return report

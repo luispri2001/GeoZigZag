@@ -108,3 +108,12 @@ def test_symmetric_horizon_expansion_leaves_physical_prior_fixed():
         one = ev(0, np.linspace(4, 13.5, 20), np.linspace(13.9, 15.4, 15), upper=15.5)
         risks.append(run([one], cfg).early_turn_risk(14.35, .35))
     assert abs(risks[0]-risks[1]) < 1e-6
+
+
+def test_continuous_open_headland_to_clip_vs_short_censored_gap():
+    clear = run([ev(i, np.linspace(.5, 7., 30), np.linspace(7.35, 14.95, 50),
+                    upper=15.) for i in range(4)])
+    assert clear.epistemic_state == "OBSERVED_CONFIRMED"
+    gap = run([ev(i, np.linspace(1., 9., 18), np.linspace(9.25, 10.85, 16),
+                  upper=10.9) for i in range(3)])
+    assert gap.early_turn_risk(9.85, .35) > .05

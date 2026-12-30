@@ -42,7 +42,7 @@ class Belief:
 
     def refresh(self):
         views = [replace(v, row_summaries=tuple(
-            r for r in v.row_summaries if r.side and r.n_lowband_pts >= 3))
+            r for r in v.row_summaries if r.n_lowband_pts >= 3))
             for v in self.records]
         if any(v.row_summaries for v in views):
             self.transverse = update_transverse_belief(views, self.fit, self.t_config)

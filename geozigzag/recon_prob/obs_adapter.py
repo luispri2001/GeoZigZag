@@ -35,6 +35,7 @@ class RowViewSummary:
     # Sparse map. Unlisted cells inside the range are unknown.
     possible_occlusion_bins: tuple
     range_interval_m: tuple | None
+    side_eff: float | None = None
 
     @property
     def last_crop_m(self):
@@ -164,6 +165,6 @@ def adapt(view_id, pose, local, points, basis_rad, offsets_m, *, local_frame,
             len(support), tuple(map(float, observed)), tuple(map(float, floor)),
             min(bounds[0], float(returns.min())) if len(returns) else bounds[0],
             max(bounds[1], float(returns.max())) if len(returns) else bounds[1],
-            tuple(map(int, occluded)), span))
+            tuple(map(int, occluded)), span, float(np.clip((camera[1]-y)/.25, -1., 1.))))
     return ViewRecord(view_id, pose, tuple(summaries), incidence, float(valid.mean()),
                       rms, residual_m, basis_rad)

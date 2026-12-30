@@ -34,8 +34,17 @@ def decide(transverse, endpoints, risk, *, ready, edges_closed, alignment_m,
     k = len(transverse.y_hat_m)
     if k < 2 or len(transverse.sides_seen_per_row) != k:
         missing.append("transverse")
+    bilateral = sum(min(pair) > 0 for pair in transverse.sides_seen_per_row)
     for j, sides in enumerate(transverse.sides_seen_per_row):
-        if min(sides) < 1:
+        # Only prospectively calibrated exterior rows may rely on a verified
+        # closed boundary and an adequately constrained adjacent aisle.
+        exterior_exception = (
+            calibrated and edges_closed and j in (0, k-1) and max(sides) > 0
+            and bilateral >= max(1, k-2) and risk and risk.evidence_complete
+            and len(risk.per_aisle_fail_prob) == k-1
+            and risk.per_aisle_fail_prob[0 if j == 0 else -1] <= cfg.alpha_part
+            and abs(diag.get("theta_bias_slope_correlation", 1.)) <= .5)
+        if min(sides) < 1 and not exterior_exception:
             missing.append(f"perspective/{j}")
     contradiction = False
     if {(b.row_id, b.direction) for b in endpoints} != {
